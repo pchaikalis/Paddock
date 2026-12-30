@@ -23,7 +23,7 @@ showing a folder.*
 - **Double-click the empty desktop** to hide the icons and fences, and again to bring them back.
 - **Auto hide** dims fences while the mouse is elsewhere, after a time you choose.
 - **Auto collapse** shows only a fence's title until you point at it.
-- **Customize** each fence: colors, background opacity and corner radius.
+- **Customize** each fence: colors, title alignment, background opacity and corner radius.
 - **Fences at the bottom of the screen** keep their title at the bottom edge and open upwards.
 - **New fence and New portal** in the desktop's own right-click menu.
 - **Classic right-click menu** switches back to the menu from before Windows 11.
@@ -51,18 +51,25 @@ Start `paddock.exe`. Everything is in the menu of its tray icon and in the setti
 
 ![The settings window](docs/images/settings.png)
 
-Changes apply at once.
+The settings are in three categories. Changes apply at once. The window follows the light or dark theme
+and the accent color of Windows.
 
-| Setting | What it does |
+| General | What it does |
 |---|---|
-| Double-click the desktop... | Off: double-clicking the desktop does nothing. Hide in the tray menu still works |
-| Classic right-click menu | Switches the menu for your user account. Asks before restarting Explorer |
-| "New fence" and "New portal"... | Adds both to the desktop's right-click menu. In the Windows 11 menu they are under "Show more options". On by default |
-| Replace all desktop icons | Hides the normal icons and keeps the fences |
 | Start with Windows | Starts Paddock when you sign in |
+
+| Desktop | What it does |
+|---|---|
+| Hide with a double-click | Off: double-clicking the desktop does nothing. Hide in the tray menu still works |
+| Replace desktop icons | Hides the normal icons and keeps the fences |
+| Classic right-click menu | Switches the menu for your user account. Asks before restarting Explorer |
+| Paddock in the desktop menu | Adds "New fence" and "New portal" to the desktop's right-click menu. In the Windows 11 menu they are under "Show more options". On by default |
+
+| Fences | What it does |
+|---|---|
 | Move desktop items into fences | An item dropped from your desktop is moved to the folder `Paddock items (name of this PC)`, next to your desktop folder. A file from the desktop that all accounts share stays where it is, and only its icon is hidden. Both return when you remove the item, delete the fence, turn this off or close Paddock. On by default |
-| Auto hide | Dims every fence after 1 to 600 seconds, to 10 to 90 % of its normal strength |
 | Auto collapse | Every fence opens when you point at it and closes when you leave. It stays open while its menu, a rename box or a drag is in use. Rolling up by double-click is off meanwhile |
+| Auto hide | Dims every fence after 1 to 60 seconds, to 10 to 90 % of its normal strength |
 
 - Move a fence by its title, resize it by its edges, double-click the title to roll it up.
 - Drop a fence at the bottom edge of a screen to attach it there: the title stays at the bottom, the
@@ -79,7 +86,7 @@ Right-click the title of a fence or portal and choose Customize...
 
 ![A portal and its Customize window](docs/images/customize.png)
 
-Changes show at once and are saved. The opacity is only for the background: icons and text stay solid.
+Changes show at once and are saved. The alignment is for the title only. The opacity is only for the background: icons and text stay solid.
 "Use for all fences" copies this look to the others, and "Reset" goes back to the standard look.
 
 ## Build

@@ -23,7 +23,8 @@ there may land in a private copy.
     returns to its place.
 
 12. Settings window: every switch works and survives a restart. Tab, Space and Esc work. It is
-    sharp after moving it to a monitor with different scaling.
+    sharp after moving it to a monitor with different scaling. Switch Windows between light, dark and
+    high contrast while it is open: it follows. Narrator reads each switch and slider with its name.
 13. Auto hide and auto collapse, on shortcut fences and portals: dims, opens and closes. Stays
     open under its menu, an item menu, a rename box, a drag and a file dragged from Explorer.
 14. "New fence" and "New portal" from the desktop menu, with Paddock running and closed.
@@ -32,7 +33,7 @@ there may land in a private copy.
 16. Drag a file, a folder and a shortcut from the desktop to a fence: each leaves the desktop. Remove
     one, delete the fence, turn the setting off, exit: each time they return. Repeat with a file open
     in a program, with a new file of the same name on the desktop, and after ending Paddock by force.
-17. Customize a fence and a portal: colors, opacity, radius, Use for all fences, Reset, Esc. Restart: same
+17. Customize a fence and a portal: colors, title alignment, opacity, radius, Use for all fences, Reset, Esc. Restart: same
     look. Delete the fence while its window is open. Repeat on a monitor with different scaling.
 18. Drop a fence and a portal at the bottom of every monitor: the title stays at the bottom edge, rolled up
     and open, by hand and with auto collapse. Resize it from the top, reorder items, rename it, drag it away.
@@ -109,3 +110,14 @@ the highest memory use was 10.8 MB. GDI and USER objects did not build up over 1
 
 Also passed: the one-time question about items already in fences, and exit while all icons are hidden.
 Measured with one hidden icon: 3.2 MB private memory (2.7 MB without), no CPU in 8 idle seconds.
+
+### Settings and Customize in the new look
+
+| Check | Result |
+|---|---|
+| 12 | Pass, except: different scaling, Narrator itself and switching the theme while the window is open were not checked. Autostart, classic menu, desktop menu and replacing icons were not switched this time |
+| 17 | Pass with title alignment, except: a monitor with different scaling was not checked |
+
+Light and high contrast were looked at in a test build that pretends them. Windows' accessibility
+interface gives the right name, kind and state for every control that was asked. Memory 3.7 MB with 12
+openings of the settings window, and GDI and USER objects did not build up.

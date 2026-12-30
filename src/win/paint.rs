@@ -2,7 +2,7 @@
 
 use super::{Bitmap, new_dib};
 use crate::layout::{Grid, ICON, Rect, TITLE_H, scale};
-use crate::style::{Rgb, Style, blend, coverage, even_out};
+use crate::style::{Rgb, Style, Align, blend, coverage, even_out, title_span};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
@@ -63,6 +63,15 @@ fn text(dc: HDC, s: &str, mut r: RECT, c: COLORREF, how: DRAW_TEXT_FORMAT) {
     }
 }
 
+fn text_width(dc: HDC, s: &str) -> i32 {
+    let s: Vec<u16> = s.encode_utf16().collect();
+    let mut size = SIZE::default();
+    unsafe {
+        let _ = GetTextExtentPoint32W(dc, &s, &mut size);
+    }
+    size.cx
+}
+
 pub fn font(dpi: u32) -> HFONT {
     // 9 pt is 12 units at 96 DPI.
     unsafe {
@@ -74,8 +83,8 @@ pub fn font(dpi: u32) -> HFONT {
 }
 
 /// A bitmap with its own drawing context.
-struct Layer {
-    dc: HDC,
+pub struct Layer {
+    pub dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
     bits: *mut u8,
@@ -83,7 +92,7 @@ struct Layer {
 }
 
 impl Layer {
-    fn new(w: i32, h: i32) -> Option<Layer> {
+    pub fn new(w: i32, h: i32) -> Option<Layer> {
         let (bmp, bits) = new_dib(w, h)?;
         unsafe {
             let dc = CreateCompatibleDC(None);
@@ -92,7 +101,7 @@ impl Layer {
         }
     }
 
-    fn pixels(&mut self) -> &mut [u8] {
+    pub fn pixels(&mut self) -> &mut [u8] {
         unsafe {
             // GDI may still have drawing to finish.
             let _ = GdiFlush();
@@ -215,7 +224,13 @@ fn draw(dc: HDC, width: i32, height: i32, v: &FenceView) {
     let one_line = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
     let left = if v.back { side } else { s(10) };
     let y = v.title_top;
-    text(dc, v.title, rect(left, y, width - left - if v.arrow { side } else { s(10) }, bar_h), ink, one_line | DT_LEFT);
+    let how = match v.style.align {
+        Align::Left => DT_LEFT,
+        Align::Center => DT_CENTER,
+        Align::Right => DT_RIGHT,
+    };
+    let (from, to) = title_span(width, left, if v.arrow { side } else { s(10) }, text_width(dc, v.title), v.style.align);
+    text(dc, v.title, rect(from, y, to - from, bar_h), ink, one_line | how);
     if v.arrow {
         // Points to where the items appear or go.
         let up = v.rolled_up == v.at_bottom;

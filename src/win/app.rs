@@ -16,7 +16,7 @@ use crate::layout::{self, Edges, Grid, Monitor, Rect, TITLE_H, Zone, scale};
 use crate::model::{Fence, FenceKind, ItemRef, Placement, Settings};
 use crate::portal::display_name;
 use crate::presence::{self, Look, Presence, Rules};
-use crate::shelf::{Failed, Shelf};
+use crate::shelf::{self, Failed, Shelf};
 use crate::store::{self, Loaded};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -148,13 +148,13 @@ pub fn run(first: Option<Action>) -> Result<()> {
             return Ok(());
         }
         let dir = store::settings_dir();
-        let (settings, backup, lost) = match store::load(&dir) {
-            Ok(Loaded::Ok(s)) => (s, None, false),
-            Ok(Loaded::Fresh) => (Settings::default(), None, true),
-            Ok(Loaded::Recovered { backup }) => (Settings::default(), Some(backup), true),
+        let (settings, backup) = match store::load(&dir) {
+            Ok(Loaded::Ok(s)) => (s, None),
+            Ok(Loaded::Fresh) => (Settings::default(), None),
+            Ok(Loaded::Recovered { backup }) => (Settings::default(), Some(backup)),
             Err(e) => {
                 // Starting empty would overwrite the user's fences at the next save.
-                message(&format!("Paddock could not read its settings and will not start.\n\n{e}"), MB_ICONERROR);
+                message(&format!("Paddock could not read its settings and will not start.\n\n{e}\n\nDesktop items that were in a fence may be in the folder \"Paddock items\" next to your desktop folder."), MB_ICONERROR);
                 return Ok(());
             }
         };
@@ -192,7 +192,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
             let name = b.file_name().unwrap_or_default().to_string_lossy();
             app.tray.notify(&format!("The settings file was damaged, so Paddock started empty. The old file was kept as {name}."));
         }
-        app.take_again(lost);
+        app.take_again();
         for id in app.settings.fences.iter().map(|f| f.id).collect::<Vec<_>>() {
             app.open_window(id);
         }
@@ -402,19 +402,9 @@ fn restarting() -> bool {
     running
 }
 
-/// A few names, one per line.
-fn names(items: &Failed) -> String {
-    const MOST: usize = 8;
-    let mut lines: Vec<String> = items.iter().take(MOST).cloned().collect();
-    if items.len() > MOST {
-        lines.push(format!("and {} more", items.len() - MOST));
-    }
-    lines.join("\n")
-}
-
 fn stayed(items: Failed) {
     if !items.is_empty() {
-        message(&format!("These items could not be moved, probably because they are open in a program. Close them and try again.\n\n{}", names(&items)), MB_ICONWARNING);
+        message(&format!("These items could not be moved:\n\n{}\n\nThey are still in this folder:\n{}", shelf::describe(&items), shelf::folders(&items)), MB_ICONWARNING);
     }
 }
 
@@ -423,8 +413,7 @@ fn quit() {
     // During a restart, `run` tries again once Explorer is back.
     let stuck = with(App::put_back).unwrap_or_default();
     if !stuck.is_empty() {
-        let folder = with(|a| a.shelf.as_ref().map(|s| s.folder().display().to_string())).flatten().unwrap_or_default();
-        let text = format!("These items could not go back to your desktop, probably because they are open in a program:\n\n{}\n\nThey are safe in this folder:\n{folder}\n\nClose them, then start and close Paddock again.", names(&stuck));
+        let text = format!("These items could not go back to your desktop:\n\n{}\n\nThey are safe in this folder:\n{}\n\nIf one is open in a program, close it, then start and close Paddock again. You can also move them back yourself.", shelf::describe(&stuck), shelf::folders(&stuck));
         message(&text, MB_ICONWARNING);
     }
     if with(App::wind_down) == Some(false) && !restarting() {
@@ -634,7 +623,7 @@ fn fence_menu(id: u64) {
         ROLL => {
             with(|a| a.toggle_roll(id));
         }
-        DELETE if message("Delete this fence? Your files are kept. Items that came from your desktop go back there.", MB_YESNO | MB_ICONQUESTION) == IDYES => {
+        DELETE if message("Delete this fence? Your files are kept. Items that came from your desktop go back there, unless another fence shows them too.", MB_YESNO | MB_ICONQUESTION) == IDYES => {
             stayed(with(|a| a.delete_fence(id)).unwrap_or_default());
         }
         _ => {}
@@ -1137,7 +1126,7 @@ impl App {
         if self.settings.move_items {
             let failed = self.take(&targets);
             if !failed.is_empty() {
-                self.tray.notify(&format!("Still on your desktop too, probably because it is open in a program: {}", failed.join(", ")));
+                self.tray.notify(&format!("Still on your desktop too:\n{}", shelf::describe(&failed)));
             }
         }
         self.redraw(id);
@@ -1146,39 +1135,40 @@ impl App {
 
     // ---- Items that leave the desktop ----
 
-    /// Runs one of the shelf's jobs, which save as they go.
-    fn move_files(&mut self, job: impl FnOnce(&Shelf, &mut Settings, &mut dyn FnMut(&Settings) -> bool) -> Failed) -> Failed {
-        let Some(shelf) = self.shelf.take() else { return Failed::new() };
+    /// Runs one of the shelf's jobs, which save as they go. None if there is no desktop to move to.
+    fn move_files<T>(&mut self, job: impl FnOnce(&Shelf, &mut Settings, &mut dyn FnMut(&Settings) -> bool) -> T) -> Option<T> {
+        let shelf = self.shelf.take()?;
         let dir = self.dir.clone();
-        let failed = job(&shelf, &mut self.settings, &mut |s| store::save(&dir, s).is_ok());
+        let done = job(&shelf, &mut self.settings, &mut |s| store::save(&dir, s).is_ok());
         self.shelf = Some(shelf);
-        failed
+        Some(done)
     }
 
     fn take(&mut self, targets: &[String]) -> Failed {
-        let failed = self.move_files(|h, s, save| h.take(s, targets, save));
+        let failed = self.move_files(|h, s, save| h.take(s, targets, save)).unwrap_or_default();
         self.check_missing(None);
         self.redraw_all();
         failed
     }
 
     /// At the start, before the fences show.
-    fn take_again(&mut self, record_lost: bool) {
-        if record_lost {
-            let n = self.shelf.as_ref().map_or(0, |h| h.rescue());
-            if n > 0 {
-                self.tray.notify(&format!("Items that were in your fences are back on your desktop: {n}."));
-            }
+    fn take_again(&mut self) {
+        let (n, failed) = self.move_files(|h, s, save| h.start(s, save)).unwrap_or_else(|| (0, shelf::no_desktop(&shelf::stored(&self.settings))));
+        let mut text = Vec::new();
+        if n > 0 {
+            text.push(format!("Items that belong to no fence are back on your desktop: {n}."));
         }
-        let failed = self.move_files(|h, s, save| h.start(s, save));
         if !failed.is_empty() {
-            self.tray.notify(&format!("Could not be moved, probably because it is open in a program: {}", failed.join(", ")));
+            text.push(format!("Could not be moved:\n{}", shelf::describe(&failed)));
+        }
+        if !text.is_empty() {
+            self.tray.notify(&text.join("\n"));
         }
     }
 
     /// At exit: the fences keep their items, but the files go back to the desktop.
     fn put_back(&mut self) -> Failed {
-        self.move_files(|h, s, save| h.put_back(s, &h.stored(s), save))
+        self.move_files(|h, s, save| h.clear(s, save)).unwrap_or_else(|| shelf::no_desktop(&shelf::stored(&self.settings)))
     }
 
     /// Turns the items of one fence, or of all, back into plain links to the desktop.
@@ -1189,10 +1179,11 @@ impl App {
     }
 
     fn let_go_of(&mut self, which: impl Fn(&str) -> bool) -> Failed {
-        let failed = self.move_files(|h, s, save| {
-            let stored: Vec<String> = h.stored(s).into_iter().filter(|t| which(t)).collect();
-            if stored.is_empty() { Failed::new() } else { h.release(s, &stored, save) }
-        });
+        let stored: Vec<String> = shelf::stored(&self.settings).into_iter().filter(|t| which(t)).collect();
+        if stored.is_empty() {
+            return Failed::new();
+        }
+        let failed = self.move_files(|h, s, save| h.release(s, &stored, save)).unwrap_or_else(|| shelf::no_desktop(&stored));
         self.check_missing(None);
         self.redraw_all();
         failed

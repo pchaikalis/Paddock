@@ -82,10 +82,13 @@ What the test on 2026-12-30 showed:
 Built. The user confirmed this choice after the retest below.
 
 - **What moves:** a file, folder or shortcut that lies directly on the user's own desktop and is dropped on a shortcut fence. Items from elsewhere stay links, as now. So do items on the shared desktop, which would need administrator rights, and these keep showing on the desktop.
-- **Where to:** `Paddock items`, a folder next to the desktop folder. It is on the same drive, so a move is an instant rename. Where OneDrive holds the desktop, it keeps holding the files.
+- **Where to:** `Paddock items (name of this PC)`, a folder next to the desktop folder. The name keeps PCs apart that share a desktop through OneDrive. It is on the same drive, so a move is an instant rename. Where OneDrive holds the desktop, it keeps holding the files.
 - **Back to the desktop:** when the item is removed from the fence, the fence is deleted, the setting is turned off, or Paddock closes. Nothing is ever overwritten: if the name is taken, the item returns as `name (2)`.
 - **Safety:** the settings record every move before it happens. The next start compares the record with the disk and finishes or undoes what a crash left half done. Files are only renamed on the same drive, never copied and deleted.
-- **Files in use:** if a file cannot be moved, it stays where it is and the user is told once.
+- **Nothing stays behind:** whatever is in that folder without a record goes to the desktop at the next start or exit.
+- **Only the right file:** names are compared as the file system does, and the creation time tells a file from a newer one with its name.
+- **Never moved:** Paddock's own program and settings, and folders around them.
+- **Files in use:** if a file cannot be moved, it stays where it is, and the user is told which, why and where.
 - **Setting:** "Move desktop items into fences". Items already in fences move only after the user agrees.
 
 Known drawbacks: the path of a file changes while it is in a fence, so recent-file lists and links to it break until it returns. Each start and exit moves the files, which OneDrive syncs. Icons return to the first free spot, not their old one.

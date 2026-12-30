@@ -16,7 +16,9 @@ pub fn shelf() -> Option<Shelf> {
         CoTaskMemFree(Some(p.0 as *const _));
         path
     };
-    Shelf::new(desktop, rename)
+    let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "this PC".into());
+    let own = std::env::current_exe().into_iter().chain([crate::store::settings_dir()]).collect();
+    Shelf::new(desktop, &pc, own, rename)
 }
 
 fn wide(p: &Path) -> Vec<u16> {
@@ -67,6 +69,8 @@ mod tests {
 
     #[test]
     fn the_desktop_is_known() {
-        assert!(shelf().unwrap().folder().ends_with(crate::shelf::FOLDER));
+        let shelf = shelf().unwrap();
+        let name = shelf.folder().file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(name, format!("Paddock items ({})", std::env::var("COMPUTERNAME").unwrap()));
     }
 }

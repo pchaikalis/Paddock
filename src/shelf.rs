@@ -2,49 +2,124 @@
 //!
 //! The settings are the record. They are saved before a file moves, so after a crash the record
 //! and the disk together say where every file is. Files are only ever renamed, never replaced.
+//! Whatever is in our folder without being on record goes to the desktop at the next start or exit.
 
+use crate::items::same_path;
 use crate::model::{FenceKind, ItemRef, Settings};
-use std::collections::HashSet;
 use std::fs;
 use std::io;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-
-pub const FOLDER: &str = "Paddock items";
 
 pub struct Shelf {
     desktop: PathBuf,
     /// Where the items are while they are in a fence.
     dir: PathBuf,
+    /// Our program and settings: moving them would stop us from working.
+    own: Vec<PathBuf>,
     /// Must fail if the new name is taken or on another drive.
     rename: fn(&Path, &Path) -> io::Result<()>,
 }
 
 type Save<'a> = &'a mut dyn FnMut(&Settings) -> bool;
-/// Names of the items that stayed where they were.
-pub type Failed = Vec<String>;
 
-/// Only a definite "not there" counts.
-fn gone(p: &Path) -> bool {
+#[derive(Debug, Clone, PartialEq)]
+pub enum Why {
+    InUse,
+    OtherDrive,
+    /// The settings could not be saved, so nothing was moved.
+    NotSaved,
+    Other(String),
+}
+
+/// An item that stayed where it was.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stuck {
+    pub path: PathBuf,
+    pub why: Why,
+}
+
+pub type Failed = Vec<Stuck>;
+
+impl Stuck {
+    fn new(path: impl Into<PathBuf>, why: Why) -> Stuck {
+        Stuck { path: path.into(), why }
+    }
+
+    fn name(&self) -> String {
+        self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    }
+
+    fn reason(&self) -> &str {
+        match &self.why {
+            Why::InUse => "it may be open in a program, or protected",
+            Why::OtherDrive => "your desktop is now on another drive",
+            Why::NotSaved => "Paddock could not save its settings",
+            Why::Other(e) => e,
+        }
+    }
+}
+
+/// One line for each item, with the reason. Long lists are cut.
+pub fn describe(failed: &[Stuck]) -> String {
+    const MOST: usize = 8;
+    let mut lines: Vec<String> = failed.iter().take(MOST).map(|f| format!("{}: {}", f.name(), f.reason())).collect();
+    if failed.len() > MOST {
+        lines.push(format!("and {} more", failed.len() - MOST));
+    }
+    lines.join("\n")
+}
+
+/// The folders the items are really in, once each.
+pub fn folders(failed: &[Stuck]) -> String {
+    let mut all: Vec<String> = failed.iter().filter_map(|f| f.path.parent()).map(text).collect();
+    all.sort();
+    all.dedup();
+    all.join("\n")
+}
+
+fn why(e: io::Error) -> Why {
+    // As an error of its own or wrapped by Windows (0x8007....).
+    let code = e.raw_os_error().map(|c| c & 0xFFFF);
+    match (e.kind(), code) {
+        (io::ErrorKind::PermissionDenied, _) | (_, Some(5 | 32 | 33)) => Why::InUse,
+        (io::ErrorKind::CrossesDevices, _) | (_, Some(17)) => Why::OtherDrive,
+        _ => Why::Other(e.to_string()),
+    }
+}
+
+fn absent(p: &Path) -> bool {
     fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
-/// Upper case, because Greek has two lower-case sigmas.
-fn key(p: &str) -> String {
-    p.to_uppercase()
+/// Certainly not there. A drive that is switched off also says "not found", so something above must
+/// answer. Two levels, because our own folder is removed when it is empty.
+fn gone(p: &Path) -> bool {
+    absent(p) && p.ancestors().skip(1).take(2).any(|d| fs::symlink_metadata(d).is_ok())
+}
+
+/// Tells a file from another one that has taken its name. It survives renaming, and saving in
+/// programs that replace the file.
+fn born(p: &Path) -> Option<u64> {
+    fs::symlink_metadata(p).ok().map(|m| m.creation_time())
 }
 
 fn text(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+fn is_in(p: &Path, dir: &Path) -> bool {
+    p.parent().is_some_and(|d| same_path(&text(d), &text(dir)))
+}
+
 /// `name` in `dir`, or `name (2)` and so on if that is taken on disk or in `planned`.
-fn free(dir: &Path, name: &str, is_dir: bool, planned: &HashSet<String>) -> PathBuf {
+fn free(dir: &Path, name: &str, is_dir: bool, planned: &[String]) -> Option<String> {
     let (stem, ending) = match name.rfind('.') {
         Some(dot) if dot > 0 && !is_dir => name.split_at(dot),
         _ => (name, ""),
     };
-    let names = std::iter::once(name.to_string()).chain((2..).map(|n| format!("{stem} ({n}){ending}")));
-    names.map(|n| dir.join(n)).find(|p| gone(p) && !planned.contains(&key(&text(p)))).expect("some number is free")
+    let names = std::iter::once(name.to_string()).chain((2..1000).map(|n| format!("{stem} ({n}){ending}")));
+    names.map(|n| dir.join(n)).find(|p| absent(p) && !planned.iter().any(|t| same_path(t, &text(p)))).map(|p| text(&p))
 }
 
 fn all_items(s: &mut Settings) -> impl Iterator<Item = &mut ItemRef> {
@@ -54,123 +129,172 @@ fn all_items(s: &mut Settings) -> impl Iterator<Item = &mut ItemRef> {
     })
 }
 
-fn home_of(s: &Settings, stored: &str) -> Option<String> {
-    s.items().find(|i| i.target == stored)?.home.clone()
+/// The first item with this target.
+fn find(s: &Settings, target: &str) -> Option<ItemRef> {
+    s.items().find(|i| same_path(&i.target, target)).cloned()
 }
 
-/// Every link to `from` follows it, in whichever fence it is.
-fn repoint(s: &mut Settings, from: &str, to: &str, home: Option<&str>) {
-    let from = key(from);
-    for i in all_items(s).filter(|i| key(&i.target) == from) {
+/// Every link to `from` follows it, in whichever fence it is. False if there was none.
+fn repoint(s: &mut Settings, from: &str, to: &str, home: Option<(&str, Option<u64>)>) -> bool {
+    let mut any = false;
+    for i in all_items(s).filter(|i| same_path(&i.target, from)) {
         i.target = to.into();
-        i.home = home.map(Into::into);
+        i.home = home.map(|h| h.0.into());
+        i.born = home.and_then(|h| h.1);
+        any = true;
     }
+    any
+}
+
+fn once(targets: impl Iterator<Item = String>) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    for t in targets {
+        if !seen.iter().any(|s| same_path(s, &t)) {
+            seen.push(t);
+        }
+    }
+    seen
+}
+
+/// Items that are ours to bring back, once each.
+pub fn stored(s: &Settings) -> Vec<String> {
+    once(s.items().filter(|i| i.home.is_some()).map(|i| i.target.clone()))
+}
+
+/// When Windows does not say where the desktop is, nothing can move.
+pub fn no_desktop(targets: &[String]) -> Failed {
+    targets.iter().map(|t| Stuck::new(t, Why::Other("Windows did not say where your desktop is".into()))).collect()
 }
 
 impl Shelf {
+    /// `owner` keeps computers apart that share one desktop, for example through OneDrive.
     /// None if the desktop has no folder around it.
-    pub fn new(desktop: PathBuf, rename: fn(&Path, &Path) -> io::Result<()>) -> Option<Shelf> {
-        let dir = desktop.parent()?.join(FOLDER);
-        Some(Shelf { desktop, dir, rename })
+    pub fn new(desktop: PathBuf, owner: &str, own: Vec<PathBuf>, rename: fn(&Path, &Path) -> io::Result<()>) -> Option<Shelf> {
+        let dir = desktop.parent()?.join(format!("Paddock items ({owner})"));
+        Some(Shelf { desktop, dir, own, rename })
     }
 
     pub fn folder(&self) -> &Path {
         &self.dir
     }
 
-    /// Whether this is a file or folder directly on the user's own desktop.
+    /// Whether this is a file or folder directly on the user's own desktop, and not our own.
     pub fn takes(&self, target: &str) -> bool {
         let p = Path::new(target);
-        p.parent().is_some_and(|d| key(&text(d)) == key(&text(&self.desktop))) && !gone(p)
+        let ours = || self.own.iter().any(|o| o.ancestors().any(|a| same_path(&text(a), target)));
+        is_in(p, &self.desktop) && fs::symlink_metadata(p).is_ok() && !ours()
     }
 
     /// Links to items that are still on the desktop.
     pub fn on_desktop(&self, s: &Settings) -> Vec<String> {
-        let mut seen = HashSet::new();
-        let links = s.items().filter(|i| i.home.is_none() && self.takes(&i.target));
-        links.filter(|i| seen.insert(key(&i.target))).map(|i| i.target.clone()).collect()
+        once(s.items().filter(|i| i.home.is_none() && self.takes(&i.target)).map(|i| i.target.clone()))
     }
 
-    /// What is in our folder, once each.
-    pub fn stored(&self, s: &Settings) -> Vec<String> {
-        let mut seen = HashSet::new();
-        s.items().filter(|i| i.home.is_some() && seen.insert(key(&i.target))).map(|i| i.target.clone()).collect()
+    fn move_file(&self, from: &str, to: &str) -> Result<(), Why> {
+        (self.rename)(Path::new(from), Path::new(to)).map_err(why)
+    }
+
+    fn make_dir(&self) -> Result<(), Why> {
+        fs::create_dir_all(&self.dir).map_err(why)
     }
 
     /// An item dragged in from our own folder must find its way back as well.
     fn adopt(&self, s: &mut Settings) {
-        let ours = key(&text(&self.dir));
-        let inside = |t: &str| Path::new(t).parent().is_some_and(|d| key(&text(d)) == ours);
-        let strays: Vec<String> = s.items().filter(|i| i.home.is_none() && inside(&i.target)).map(|i| i.target.clone()).collect();
+        let strays: Vec<String> = s.items().filter(|i| i.home.is_none() && is_in(Path::new(&i.target), &self.dir)).map(|i| i.target.clone()).collect();
         for t in strays {
-            let known = s.items().find(|i| i.home.is_some() && key(&i.target) == key(&t)).and_then(|i| i.home.clone());
+            let known = s.items().find(|i| i.home.is_some() && same_path(&i.target, &t)).and_then(|i| i.home.clone());
             let home = known.unwrap_or_else(|| text(&self.desktop.join(Path::new(&t).file_name().unwrap_or_default())));
-            repoint(s, &t, &t, Some(&home));
+            repoint(s, &t, &t, Some((&home, born(Path::new(&t)))));
         }
     }
 
     /// Moves desktop items that are in a fence into our folder.
     pub fn take(&self, s: &mut Settings, targets: &[String], save: Save) -> Failed {
         self.adopt(s);
-        let (mut plan, mut planned) = (Vec::new(), HashSet::new());
+        let (mut plan, mut planned, mut failed) = (Vec::new(), Vec::new(), Failed::new());
         for t in targets.iter().filter(|t| self.takes(t)) {
             let from = Path::new(t);
-            let Some(name) = from.file_name() else { continue };
-            let to = text(&free(&self.dir, &name.to_string_lossy(), from.is_dir(), &planned));
-            planned.insert(key(&to));
-            repoint(s, t, &to, Some(t));
-            plan.push((t.clone(), to));
-        }
-        if plan.is_empty() {
-            return Vec::new();
-        }
-        let ready = save(s) && fs::create_dir_all(&self.dir).is_ok();
-        let mut failed = Vec::new();
-        for (from, to) in plan {
-            if !ready || (self.rename)(Path::new(&from), Path::new(&to)).is_err() {
-                repoint(s, &to, &from, None);
-                failed.push(from);
+            let name = from.file_name().unwrap_or_default().to_string_lossy();
+            let Some(to) = free(&self.dir, &name, from.is_dir(), &planned) else {
+                failed.push(Stuck::new(t, Why::Other("its name is taken".into())));
+                continue;
+            };
+            // Without an item on record nothing would bring the file back.
+            if repoint(s, t, &to, Some((t, born(from)))) {
+                planned.push(to.clone());
+                plan.push((t.clone(), to));
             }
         }
-        if !failed.is_empty() {
+        if plan.is_empty() {
+            return failed;
+        }
+        let ready = if save(s) { self.make_dir() } else { Err(Why::NotSaved) };
+        let before = failed.len();
+        for (from, to) in plan {
+            if let Err(why) = ready.clone().and_then(|_| self.move_file(&from, &to)) {
+                repoint(s, &to, &from, None);
+                failed.push(Stuck::new(from, why));
+            }
+        }
+        if failed.len() > before {
             save(s);
         }
-        self.names(&failed)
+        self.tidy(&self.dir);
+        failed
     }
 
     /// Moves items back to the desktop. The record stays, so the next start can take them again.
     pub fn put_back(&self, s: &mut Settings, stored: &[String], save: Save) -> Failed {
-        let (mut plan, mut planned, mut renamed) = (Vec::new(), HashSet::new(), false);
+        let (mut plan, mut planned, mut changed, mut failed) = (Vec::new(), Vec::new(), false, Failed::new());
         for t in stored.iter().filter(|t| !gone(Path::new(t))) {
-            let Some(home) = home_of(s, t) else { continue };
-            let Some(name) = Path::new(&home).file_name() else { continue };
+            let Some((home, was)) = find(s, t).and_then(|i| Some((i.home?, i.born))) else { continue };
+            let from = Path::new(t);
+            let name = Path::new(&home).file_name().unwrap_or_default().to_string_lossy();
             // The desktop itself may have moved since, for example into OneDrive.
-            let to = text(&free(&self.desktop, &name.to_string_lossy(), Path::new(t).is_dir(), &planned));
-            planned.insert(key(&to));
-            if to != home {
-                repoint(s, t, t, Some(&to));
-                renamed = true;
+            let Some(to) = free(&self.desktop, &name, from.is_dir(), &planned) else {
+                failed.push(Stuck::new(t, Why::Other("its name is taken".into())));
+                continue;
+            };
+            planned.push(to.clone());
+            let now = born(from);
+            if to != home || now != was {
+                repoint(s, t, t, Some((&to, now)));
+                changed = true;
             }
             plan.push((t.clone(), home, to));
         }
-        // Without the new name on record, the next start would take someone else's file.
-        let saved = !renamed || save(s);
-        let mut failed = Vec::new();
+        // Without the new name on record, the next start would look for the wrong file.
+        let saved = !changed || save(s);
+        let mut late = false;
         for (from, home, to) in plan {
-            if (to != home && !saved) || (self.rename)(Path::new(&from), Path::new(&to)).is_err() {
-                repoint(s, &from, &from, Some(&home));
-                failed.push(from);
+            let moved = if to != home && !saved { Err(Why::NotSaved) } else { self.move_file(&from, &to) };
+            match moved {
+                Ok(()) => {
+                    // Windows gives a file the creation time of one that had its name seconds ago.
+                    let now = born(Path::new(&to));
+                    if find(s, &from).is_some_and(|i| i.born != now) {
+                        repoint(s, &from, &from, Some((&to, now)));
+                        late = true;
+                    }
+                    self.tidy(Path::new(&from).parent().unwrap_or(&self.dir));
+                }
+                Err(why) => {
+                    repoint(s, &from, &from, Some((&home, born(Path::new(&from)))));
+                    failed.push(Stuck::new(from, why));
+                }
             }
         }
-        self.tidy();
-        self.names(&failed)
+        if late {
+            save(s);
+        }
+        failed
     }
 
     /// Moves items back and forgets them: what is left are plain links to the desktop.
     pub fn release(&self, s: &mut Settings, stored: &[String], save: Save) -> Failed {
         let failed = self.put_back(s, stored, save);
         for t in stored.iter().filter(|t| gone(Path::new(t))) {
-            if let Some(home) = home_of(s, t) {
+            if let Some(home) = find(s, t).and_then(|i| i.home) {
                 repoint(s, t, &home, None);
             }
         }
@@ -178,59 +302,94 @@ impl Shelf {
         failed
     }
 
-    /// Brings disk and record together after the last run, however it ended.
-    pub fn start(&self, s: &mut Settings, save: Save) -> Failed {
+    /// Everything back to the desktop, on record or not. For exit.
+    pub fn clear(&self, s: &mut Settings, save: Save) -> Failed {
+        let mut failed = self.put_back(s, &stored(s), save);
+        failed.extend(self.sweep(s).1);
+        failed
+    }
+
+    /// Brings disk and record together after the last run, however it ended. Also says how many
+    /// items without a record went to the desktop.
+    pub fn start(&self, s: &mut Settings, save: Save) -> (usize, Failed) {
         self.adopt(s);
-        let stored = self.stored(s);
-        if !s.move_items {
-            return if stored.is_empty() { Vec::new() } else { self.release(s, &stored, save) };
+        let all = stored(s);
+        let mut failed = Failed::new();
+        if s.move_items {
+            for t in all.into_iter().filter(|t| gone(Path::new(t))) {
+                failed.extend(self.take_again(s, &t, save));
+            }
+        } else if !all.is_empty() {
+            failed = self.release(s, &all, save);
         }
-        let mut failed = Vec::new();
-        for t in stored.into_iter().filter(|t| gone(Path::new(t))) {
-            let Some(home) = home_of(s, &t) else { continue };
-            if gone(Path::new(&home)) {
+        let (moved, more) = self.sweep(s);
+        failed.extend(more);
+        (moved, failed)
+    }
+
+    fn take_again(&self, s: &mut Settings, t: &str, save: Save) -> Option<Stuck> {
+        let item = find(s, t)?;
+        let home = item.home?;
+        let name = Path::new(&home).file_name()?.to_string_lossy().into_owned();
+        // The desktop may have moved while we were not running.
+        let places = [home.clone(), text(&self.desktop.join(&name))];
+        let from = places.iter().find(|p| born(Path::new(p)).is_some_and(|b| item.born.is_none_or(|i| i == b)));
+        let Some(from) = from else {
+            // Another file has the name now: show it, but it is not ours to move.
+            if !absent(Path::new(&home)) {
+                repoint(s, t, &home, None);
+                save(s);
+            }
+            return None;
+        };
+        let mut to = t.to_string();
+        let mut moved = self.make_dir();
+        if !is_in(Path::new(t), &self.dir) || from != &home {
+            to = free(&self.dir, &name, Path::new(from).is_dir(), &stored(s))?;
+            repoint(s, t, &to, Some((from, item.born)));
+            if !save(s) {
+                moved = Err(Why::NotSaved);
+            }
+        }
+        let why = moved.and_then(|_| self.move_file(from, &to)).err()?;
+        repoint(s, &to, from, None);
+        save(s);
+        Some(Stuck::new(from, why))
+    }
+
+    /// Whatever is in our folder without a record goes to the desktop: a copy saved next to an
+    /// item, or items whose record was lost. Says how many did.
+    fn sweep(&self, s: &Settings) -> (usize, Failed) {
+        let (mut moved, mut failed) = (0, Failed::new());
+        for e in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
+            // Windows' own note about the folder, and Office's about an open document.
+            let note = name.eq_ignore_ascii_case("desktop.ini") || name.starts_with("~$");
+            if note || find(s, &text(&path)).is_some() {
                 continue;
             }
-            if fs::create_dir_all(&self.dir).is_err() || (self.rename)(Path::new(&home), Path::new(&t)).is_err() {
-                repoint(s, &t, &home, None);
-                failed.push(home);
+            let to = free(&self.desktop, &name, path.is_dir(), &[]).ok_or(Why::Other("its name is taken".into()));
+            match to.and_then(|to| (self.rename)(&path, Path::new(&to)).map_err(why)) {
+                Ok(()) => moved += 1,
+                Err(why) => failed.push(Stuck::new(path, why)),
             }
         }
-        if !failed.is_empty() {
-            save(s);
-        }
-        self.names(&failed)
+        self.tidy(&self.dir);
+        (moved, failed)
     }
 
-    /// For when the record is lost: everything in our folder goes back. Says how many did.
-    pub fn rescue(&self) -> usize {
-        let Ok(entries) = fs::read_dir(&self.dir) else { return 0 };
-        let names: Vec<_> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        let back = |n: &String| {
-            let from = self.dir.join(n);
-            let to = free(&self.desktop, n, from.is_dir(), &HashSet::new());
-            !n.eq_ignore_ascii_case("desktop.ini") && (self.rename)(&from, &to).is_ok()
-        };
-        let moved = names.iter().filter(|n| back(n)).count();
-        self.tidy();
-        moved
-    }
-
-    /// Removes our folder if nothing is in it.
-    fn tidy(&self) {
-        if fs::read_dir(&self.dir).is_ok_and(|mut d| d.next().is_none()) {
+    /// Removes a folder of ours if nothing is in it.
+    fn tidy(&self, dir: &Path) {
+        let ours = dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with("Paddock items"));
+        if ours && fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none()) {
             // OneDrive marks folders read-only, and Windows then refuses to remove them.
-            if let Ok(mut p) = fs::metadata(&self.dir).map(|m| m.permissions()) {
+            if let Ok(mut p) = fs::metadata(dir).map(|m| m.permissions()) {
                 #[allow(clippy::permissions_set_readonly_false)]
                 p.set_readonly(false);
-                let _ = fs::set_permissions(&self.dir, p);
+                let _ = fs::set_permissions(dir, p);
             }
-            let _ = fs::remove_dir(&self.dir);
+            let _ = fs::remove_dir(dir);
         }
-    }
-
-    fn names(&self, paths: &[String]) -> Failed {
-        paths.iter().map(|p| Path::new(p).file_name().unwrap_or_default().to_string_lossy().into_owned()).collect()
     }
 }
 
@@ -261,7 +420,7 @@ mod tests {
             let t = tempfile::tempdir().unwrap();
             let desk = t.path().join("Επιφάνεια εργασίας");
             fs::create_dir(&desk).unwrap();
-            let shelf = Shelf::new(desk.clone(), rename).unwrap();
+            let shelf = Shelf::new(desk.clone(), "PC", vec![], rename).unwrap();
             let s = Settings { fences: vec![fence(1), fence(2)], ..Default::default() };
             Test { _t: t, desk, shelf, s, saved: vec![], can_save: true }
         }
@@ -275,27 +434,32 @@ mod tests {
             self.s.fences[fence].kind.add_item(ItemRef::link(target.into(), "x".into()));
         }
 
-        fn run(&mut self, f: impl FnOnce(&Shelf, &mut Settings, Save) -> Failed) -> Failed {
+        fn run(&mut self, f: impl FnOnce(&Shelf, &mut Settings, Save) -> Failed) -> Vec<String> {
             let (saved, can) = (&mut self.saved, self.can_save);
-            f(&self.shelf, &mut self.s, &mut |s| {
+            let failed = f(&self.shelf, &mut self.s, &mut |s| {
                 if can {
                     saved.push(s.clone());
                 }
                 can
-            })
+            });
+            failed.iter().map(Stuck::name).collect()
         }
 
-        fn take(&mut self, t: &str) -> Failed {
+        fn take(&mut self, t: &str) -> Vec<String> {
             self.link(0, t);
             self.run(|h, s, save| h.take(s, &[t.into()], save))
         }
 
-        fn exit(&mut self) -> Failed {
-            self.run(|h, s, save| h.put_back(s, &h.stored(s), save))
+        fn exit(&mut self) -> Vec<String> {
+            self.run(|h, s, save| h.clear(s, save))
         }
 
-        fn start(&mut self) -> Failed {
-            self.run(|h, s, save| h.start(s, save))
+        fn start(&mut self) -> Vec<String> {
+            self.run(|h, s, save| h.start(s, save).1)
+        }
+
+        fn run_lost(&mut self) -> usize {
+            self.shelf.start(&mut Settings::default(), &mut |_| true).0
         }
 
         fn item(&self, fence: usize, i: usize) -> ItemRef {
@@ -310,6 +474,12 @@ mod tests {
         fn shelf_names(&self) -> Vec<String> {
             names(&self.shelf.dir)
         }
+    }
+
+    fn set_born(p: impl AsRef<Path>, n: u64) {
+        use std::os::windows::fs::FileTimesExt;
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(n);
+        fs::File::options().write(true).open(p).unwrap().set_times(fs::FileTimes::new().set_created(time)).unwrap();
     }
 
     fn names(d: &Path) -> Vec<String> {
@@ -361,7 +531,7 @@ mod tests {
         fs::write(&inside, "").unwrap();
         for p in [text(&elsewhere), inside, "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".into(), text(&t.desk.join("gone"))] {
             assert!(t.take(&p).is_empty());
-            assert!(t.shelf.stored(&t.s).is_empty(), "{p}");
+            assert!(stored(&t.s).is_empty(), "{p}");
         }
         assert!(t.shelf.takes(&text(&t.desk.join("sub")).to_ascii_uppercase()));
         assert!(elsewhere.exists() && t.saved.is_empty());
@@ -441,11 +611,11 @@ mod tests {
         assert_eq!(t.item(0, 0), ItemRef::link(a.clone(), "x".into()));
         assert_eq!(t.saved.last().unwrap(), &t.s);
         // Taken earlier, in use now.
-        let stored = text(&t.shelf.dir.join("busy.txt"));
+        let inside = text(&t.shelf.dir.join("busy.txt"));
         fs::create_dir_all(&t.shelf.dir).unwrap();
-        fs::rename(&a, &stored).unwrap();
-        repoint(&mut t.s, &a, &stored, Some(&a));
-        assert_eq!(t.run(|h, s, save| h.release(s, &h.stored(s), save)), ["busy.txt"]);
+        fs::rename(&a, &inside).unwrap();
+        repoint(&mut t.s, &a, &inside, Some((&a, None)));
+        assert_eq!(t.run(|h, s, save| h.release(s, &stored(s), save)), ["busy.txt"]);
         assert_eq!(t.item(0, 0).home, Some(a));
         assert_eq!(t.shelf_names(), ["busy.txt"]);
     }
@@ -456,7 +626,7 @@ mod tests {
         let a = t.file("busy.txt", "1");
         t.link(0, &a);
         let stored = text(&t.shelf.dir.join("busy.txt"));
-        repoint(&mut t.s, &a, &stored, Some(&a));
+        repoint(&mut t.s, &a, &stored, Some((&a, None)));
         assert_eq!(t.start(), ["busy.txt"]);
         assert_eq!(t.item(0, 0), ItemRef::link(a, "x".into()));
     }
@@ -468,8 +638,8 @@ mod tests {
         t.link(1, &a);
         t.take(&a);
         assert_eq!(t.item(0, 0), t.item(1, 0));
-        assert_eq!(t.shelf.stored(&t.s).len(), 1);
-        t.run(|h, s, save| h.release(s, &h.stored(s), save));
+        assert_eq!(stored(&t.s).len(), 1);
+        t.run(|h, s, save| h.release(s, &stored(s), save));
         assert_eq!((t.item(0, 0), t.item(1, 0)), (ItemRef::link(a.clone(), "x".into()), ItemRef::link(a, "x".into())));
     }
 
@@ -491,7 +661,7 @@ mod tests {
         t.take(&a);
         fs::remove_file(t.item(0, 0).target).unwrap();
         assert!(t.exit().is_empty() && t.start().is_empty());
-        assert!(t.run(|h, s, save| h.release(s, &h.stored(s), save)).is_empty());
+        assert!(t.run(|h, s, save| h.release(s, &stored(s), save)).is_empty());
     }
 
     #[test]
@@ -501,7 +671,7 @@ mod tests {
         t.take(&a);
         let new = t._t.path().join("OneDrive desktop");
         fs::create_dir(&new).unwrap();
-        t.shelf = Shelf::new(new.clone(), rename).unwrap();
+        t.shelf = Shelf::new(new.clone(), "PC", vec![], rename).unwrap();
         assert!(t.exit().is_empty());
         assert_eq!(names(&new), ["a.txt"]);
         assert_eq!(t.item(0, 0).home, Some(text(&new.join("a.txt"))));
@@ -527,6 +697,182 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_saved_next_to_an_item_goes_to_the_desktop() {
+        let mut t = Test::new();
+        let a = t.file("a.txt", "1");
+        t.take(&a);
+        fs::write(t.shelf.dir.join("a v2.txt"), "2").unwrap();
+        fs::write(t.shelf.dir.join("~$a.docx"), "").unwrap();
+        assert!(t.exit().is_empty());
+        assert_eq!(t.desk_names(), ["a v2.txt", "a.txt"]);
+    }
+
+    #[test]
+    fn a_copy_that_is_still_open_is_named_and_returns_later() {
+        let mut t = Test::new();
+        let a = t.file("a.txt", "1");
+        t.take(&a);
+        fs::write(t.shelf.dir.join("busy copy.txt"), "2").unwrap();
+        assert_eq!(t.exit(), ["busy copy.txt"]);
+        t.shelf.rename = |a, b| if gone(b) { fs::rename(a, b) } else { Err(io::ErrorKind::AlreadyExists.into()) };
+        t.start();
+        assert_eq!((t.desk_names(), t.shelf_names()), (vec!["busy copy.txt".to_string()], vec!["a.txt".to_string()]));
+    }
+
+    #[test]
+    fn older_settings_bring_everything_back() {
+        let mut t = Test::new();
+        let older = t.s.clone();
+        let a = t.file("a.txt", "1");
+        t.take(&a);
+        t.s = older;
+        t.start();
+        assert_eq!(t.desk_names(), ["a.txt"]);
+    }
+
+    #[test]
+    fn similar_names_are_different_files() {
+        for (x, y) in [("straße.txt", "strasse.txt"), ("λόγος", "λόγοσ"), ("5µm", "5μm"), ("λόγος", "ΛΌΓΟΣ")] {
+            for together in [false, true] {
+                let mut t = Test::new();
+                let both = [t.file(x, "x"), t.file(y, "y")];
+                both.iter().for_each(|f| t.link(0, f));
+                if together {
+                    t.run(|h, s, save| h.take(s, &both, save));
+                } else {
+                    both.iter().for_each(|f| assert!(t.run(|h, s, save| h.take(s, std::slice::from_ref(f), save)).is_empty()));
+                }
+                assert_eq!((t.shelf_names().len(), stored(&t.s).len()), (2, 2), "{x} {y} {together}");
+                assert_eq!(fs::read_to_string(t.item(0, 1).target).unwrap(), "y");
+                t.exit();
+                assert_eq!(t.desk_names().len(), 2, "{x} {y} {together}");
+            }
+        }
+    }
+
+    #[test]
+    fn another_file_with_the_old_name_is_left_alone() {
+        let mut t = Test::new();
+        let a = t.file("a.txt", "old");
+        t.take(&a);
+        fs::remove_file(t.item(0, 0).target).unwrap();
+        t.exit();
+        t.file("a.txt", "new");
+        set_born(&a, 1);
+        t.start();
+        assert_eq!(t.desk_names(), ["a.txt"]);
+        assert_eq!(t.item(0, 0), ItemRef::link(a, "x".into()));
+    }
+
+    #[test]
+    fn a_file_replaced_by_its_program_is_still_ours() {
+        let mut t = Test::new();
+        let a = t.file("a.txt", "1");
+        t.take(&a);
+        // Saved in the fence by a program that makes a new file.
+        let stored = t.item(0, 0).target;
+        fs::remove_file(&stored).unwrap();
+        fs::write(&stored, "2").unwrap();
+        set_born(&stored, 7);
+        t.exit();
+        t.s = t.saved.last().unwrap().clone();
+        t.start();
+        assert_eq!((t.desk_names().len(), t.shelf_names()), (0, vec!["a.txt".to_string()]));
+    }
+
+    #[test]
+    fn a_drive_that_is_off_is_not_a_deleted_file() {
+        let mut t = Test::new();
+        let drive = ('D'..='Z').rev().map(|c| format!(r"{c}:\")).find(|d| !Path::new(d).exists()).unwrap();
+        let (target, home) = (format!(r"{drive}Paddock items (PC)\a.txt"), format!(r"{drive}Desktop\a.txt"));
+        t.link(0, &target);
+        repoint(&mut t.s, &target, &target, Some((&home, None)));
+        assert_eq!(t.run(|h, s, save| h.release(s, &stored(s), save)), ["a.txt"]);
+        assert_eq!(t.item(0, 0).home, Some(home));
+    }
+
+    #[test]
+    fn a_folder_that_was_out_of_reach_is_emptied_later() {
+        let mut t = Test::new();
+        let a = t.file("a.txt", "1");
+        t.take(&a);
+        let off = t._t.path().join("off");
+        fs::rename(&t.shelf.dir, &off).unwrap();
+        t.run(|h, s, save| h.release(s, &stored(s), save));
+        fs::rename(&off, &t.shelf.dir).unwrap();
+        t.start();
+        assert_eq!(t.desk_names(), ["a.txt"]);
+    }
+
+    #[test]
+    fn after_the_desktop_moved_the_new_folder_is_used() {
+        for while_running in [true, false] {
+            let mut t = Test::new();
+            let a = t.file("a.txt", "1");
+            t.take(&a);
+            let (old, new) = (t.shelf.dir.clone(), t._t.path().join("OneDrive").join("Desktop"));
+            fs::create_dir_all(&new).unwrap();
+            if !while_running {
+                t.exit();
+                fs::rename(&a, new.join("a.txt")).unwrap();
+            }
+            t.shelf = Shelf::new(new.clone(), "PC", vec![], rename).unwrap();
+            if while_running {
+                t.exit();
+            }
+            assert!(t.start().is_empty());
+            assert_eq!((names(&old), t.shelf_names()), (vec![], vec!["a.txt".to_string()]), "{while_running}");
+            assert_eq!(t.saved.last().unwrap(), &t.s);
+            t.exit();
+            assert_eq!(names(&new), ["a.txt"]);
+        }
+    }
+
+    #[test]
+    fn our_own_program_and_settings_are_never_moved() {
+        let mut t = Test::new();
+        let (exe, tools) = (t.file("paddock.exe", ""), t.desk.join("tools"));
+        fs::create_dir(&tools).unwrap();
+        t.shelf.own = vec![exe.clone().into(), tools.join("home")];
+        for p in [exe, text(&tools)] {
+            assert!(!t.shelf.takes(&p) && !t.shelf.takes(&p.to_ascii_uppercase()));
+            assert!(t.take(&p).is_empty());
+        }
+        assert_eq!(t.desk_names().len(), 2);
+    }
+
+    #[test]
+    fn computers_that_share_a_desktop_keep_apart() {
+        let mut t = Test::new();
+        let a = t.file("a.txt", "1");
+        t.take(&a);
+        let other = Shelf::new(t.desk.clone(), "Laptop", vec![], rename).unwrap();
+        let (moved, failed) = other.start(&mut Settings::default(), &mut |_| true);
+        assert!(moved == 0 && failed.is_empty());
+        assert_eq!((t.desk_names().len(), t.shelf_names().len()), (0, 1));
+    }
+
+    #[test]
+    fn the_same_file_twice_in_one_drop_is_no_failure() {
+        let mut t = Test::new();
+        let a = t.file("a.txt", "1");
+        t.link(0, &a);
+        assert!(t.run(|h, s, save| h.take(s, &[a.clone(), a.clone()], save)).is_empty());
+        assert_eq!(t.shelf_names(), ["a.txt"]);
+    }
+
+    #[test]
+    fn reasons_and_folders_are_the_real_ones() {
+        assert_eq!(why(io::Error::from_raw_os_error(32)), Why::InUse);
+        assert_eq!(why(io::Error::from_raw_os_error(17)), Why::OtherDrive);
+        assert_eq!(why(io::Error::from_raw_os_error(0x8007_0011_u32 as i32)), Why::OtherDrive);
+        let f = [Stuck::new(r"D:\old\a.txt", Why::OtherDrive), Stuck::new(r"D:\old\b.txt", Why::NotSaved)];
+        assert_eq!(describe(&f), "a.txt: your desktop is now on another drive\nb.txt: Paddock could not save its settings");
+        assert_eq!(folders(&f), r"D:\old");
+        assert!(describe(&vec![f[0].clone(); 10]).ends_with("and 2 more"));
+    }
+
+    #[test]
     fn a_lost_record_brings_everything_back() {
         let mut t = Test::new();
         for n in ["a.txt", "b.txt"] {
@@ -534,9 +880,9 @@ mod tests {
             t.take(&f);
         }
         t.file("a.txt", "theirs");
-        assert_eq!(t.shelf.rescue(), 2);
+        assert_eq!(t.run_lost(), 2);
         assert_eq!(t.desk_names(), ["a (2).txt", "a.txt", "b.txt"]);
         assert!(gone(&t.shelf.dir));
-        assert_eq!(t.shelf.rescue(), 0);
+        assert_eq!(t.run_lost(), 0);
     }
 }

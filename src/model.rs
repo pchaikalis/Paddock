@@ -1,5 +1,6 @@
 //! Settings and fence types, as saved on disk.
 
+use crate::items::same_path;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,11 +74,14 @@ pub struct ItemRef {
     /// our own folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<String>,
+    /// When that file was created, to tell it from another one with the same name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub born: Option<u64>,
 }
 
 impl ItemRef {
     pub fn link(target: String, label: String) -> ItemRef {
-        ItemRef { target, label, home: None }
+        ItemRef { target, label, home: None, born: None }
     }
 }
 
@@ -138,9 +142,7 @@ impl FenceKind {
     /// Adds a link. False when it is already there (ignoring case) or this is a portal.
     pub fn add_item(&mut self, item: ItemRef) -> bool {
         let FenceKind::Shortcuts { items } = self else { return false };
-        // Upper case, because Greek has two lower-case sigmas.
-        let key = item.target.to_uppercase();
-        if items.iter().any(|i| i.target.to_uppercase() == key) {
+        if items.iter().any(|i| same_path(&i.target, &item.target)) {
             return false;
         }
         items.push(item);

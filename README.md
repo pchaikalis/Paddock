@@ -56,7 +56,7 @@ Changes apply at once.
 | "New fence" and "New portal"... | Adds both to the desktop's right-click menu. In the Windows 11 menu they are under "Show more options". On by default |
 | Replace all desktop icons | Hides the normal icons and keeps the fences |
 | Start with Windows | Starts Paddock when you sign in |
-| Move desktop items into fences | An item dropped from your desktop is moved to the folder `Paddock items`, next to your desktop folder. It returns when you remove it, delete the fence, turn this off or close Paddock. On by default |
+| Move desktop items into fences | An item dropped from your desktop is moved to the folder `Paddock items (name of this PC)`, next to your desktop folder. It returns when you remove it, delete the fence, turn this off or close Paddock. On by default |
 | Auto hide | Dims every fence after 1 to 600 seconds, to 10 to 90 % of its normal strength |
 | Auto collapse | Every fence opens when you point at it and closes when you leave. It stays open while its menu, a rename box or a drag is in use. Rolling up by double-click is off meanwhile |
 
@@ -103,9 +103,13 @@ choose Exit and delete `paddock.exe` and `%APPDATA%\Paddock`.
 
 ## If something goes wrong
 
-**Items are missing from the desktop.** If Paddock was ended by force, they are in `Paddock items`,
-next to your desktop folder. Start Paddock and choose Exit: they go back. An item that is open in a
-program stays there until you close it and do the same.
+**Items are missing from the desktop.** If Paddock was ended by force, they are in
+`Paddock items (name of this PC)`, next to your desktop folder. Start Paddock and choose Exit: they
+go back. If one cannot, for example because it is open in a program, Paddock names it, the reason
+and its folder. Close it and do the same again, or move it back yourself.
+
+**A copy you saved from a fence is on the desktop.** "Save as" suggests the folder the item is in.
+Paddock moves such copies to the desktop when it starts or closes.
 
 **The desktop icons stay hidden.** Start Paddock again: it restores them. Or right-click the
 desktop and choose View > Show desktop icons.
@@ -130,6 +134,9 @@ reg delete "HKCU\Software\Classes\DesktopBackground\Shell\Paddock.NewPortal" /f
   not work until it returns. OneDrive syncs the move if it holds your desktop.
 - Returning items take the first free spot on the desktop, not their old one.
 - Items on the desktop shared by all users stay there and are only linked.
+- If your desktop folder moves to another drive while items are in fences, Paddock cannot bring them
+  back by itself. It tells you where they are. Choose Exit before you move the desktop.
+- `paddock.exe`, its settings and the folders around them are never moved into a fence.
 - The classic menu relies on undocumented registry keys. A Windows update may break it.
 - You cannot drop files into a portal.
 - While a portal shows a USB drive, Windows may say the drive is in use when you eject it.

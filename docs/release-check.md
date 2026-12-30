@@ -77,3 +77,7 @@ objects did not build up in either.
 | Check | Result |
 |---|---|
 | 16 | Pass with text files dragged from a real desktop held by OneDrive. The file left within 50 ms, its icon within about 1 s. Folders were only tested by unit tests; shortcuts, sign-out and other devices were not checked |
+
+Repeated after the review for lost files, with the same limits, and with a shortcut. Also passed: a copy
+saved next to an item returns at exit, and items return when the settings lost their record. A desktop
+on another drive, two PCs sharing a desktop and similar Greek names were only tested by unit tests.

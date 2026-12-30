@@ -47,6 +47,14 @@ impl DesktopState {
         DesktopState { icons_were_visible: icons_visible_now || hidden_by_us, replace, hidden: false }
     }
 
+    /// Takes in what the desktop shows now: the user may have switched the icons in Explorer.
+    /// Icons this app hid and has not yet managed to show again are not the user's choice.
+    pub fn observe(&mut self, icons_visible_now: bool, hidden_by_us: bool) {
+        if !self.hidden && !self.replace && !hidden_by_us {
+            self.icons_were_visible = icons_visible_now;
+        }
+    }
+
     pub fn icons_visible(&self) -> bool {
         self.icons_were_visible && !self.replace && !self.hidden
     }
@@ -132,5 +140,25 @@ mod tests {
         assert!(!s.icons_visible() && s.fences_visible());
         s.hidden = true;
         assert!(!s.icons_visible() && !s.fences_visible());
+    }
+
+    #[test]
+    fn icons_still_hidden_by_us_are_not_the_users_choice() {
+        let mut s = DesktopState::startup(true, false, false);
+        s.observe(false, true); // showing them failed
+        assert!(s.icons_visible());
+        s.observe(false, false); // the user switched them off
+        assert!(!s.icons_visible());
+        s.observe(true, false);
+        assert!(s.icons_visible());
+    }
+
+    #[test]
+    fn hidden_icons_teach_nothing() {
+        let mut s = DesktopState::startup(true, false, false);
+        s.hidden = true;
+        s.observe(false, false);
+        s.hidden = false;
+        assert!(s.icons_visible());
     }
 }

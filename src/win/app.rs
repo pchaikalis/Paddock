@@ -18,6 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{HDC, InvalidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -119,6 +120,8 @@ pub fn run() -> Result<()> {
                 return Ok(());
             }
         };
+        // A run that was killed may have left them hidden: until they are back, that is ours to undo.
+        desktop::note_icons_hidden(settings.icons_hidden_by_us);
         OleInitialize(None)?;
         std::panic::set_hook(Box::new(|_| {
             desktop::restore_icons();
@@ -312,7 +315,12 @@ fn on_done(d: Done) {
 }
 
 fn quit() {
-    with(App::wind_down);
+    if with(App::wind_down) == Some(false) {
+        message(
+            "Windows did not bring the desktop icons back. Start Paddock again, or right-click the desktop and choose View > Show desktop icons.",
+            MB_ICONWARNING,
+        );
+    }
     // Out of the state first: dropping it closes windows, which send messages.
     let app = APP.with(|a| a.borrow_mut().take());
     if let Some(app) = app {
@@ -526,6 +534,8 @@ impl App {
             self.attached = true;
             let s = &self.settings;
             self.state = DesktopState::startup(desktop::icons_visible(&d), s.icons_hidden_by_us, s.replace_desktop_icons);
+        } else {
+            self.look_at_icons();
         }
         for f in &self.fences {
             desktop::attach(f.hwnd, &d);
@@ -579,16 +589,16 @@ impl App {
                 self.settings.icons_hidden_by_us = false;
                 self.save_now();
             }
+        } else {
+            // Explorer did not answer. The mark stays, and `attach` tries again.
+            timer(T_DESKTOP, 1000);
         }
     }
 
     /// The user may have switched the icons off or on in Explorer's own menu since the start.
     fn look_at_icons(&mut self) {
-        if !self.state.hidden
-            && !self.state.replace
-            && let Some(d) = desktop::find_desktop()
-        {
-            self.state.icons_were_visible = desktop::icons_visible(&d);
+        if let Some(d) = desktop::find_desktop() {
+            self.state.observe(desktop::icons_visible(&d), self.settings.icons_hidden_by_us);
         }
     }
 
@@ -606,12 +616,22 @@ impl App {
         self.save_now();
     }
 
-    /// Before exit or sign-out: put the icons back and save.
-    fn wind_down(&mut self) {
-        if desktop::restore_icons() {
-            self.settings.icons_hidden_by_us = false;
-        }
+    /// Before exit or sign-out: save and put the icons back. False if they are still hidden; the
+    /// mark then stays, so the next start tries again.
+    fn wind_down(&mut self) -> bool {
+        // First, because Windows allows only a few seconds at sign-out.
         self.save_now();
+        let start = Instant::now();
+        while !desktop::restore_icons() {
+            if start.elapsed() > Duration::from_secs(2) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if std::mem::take(&mut self.settings.icons_hidden_by_us) {
+            self.save_now();
+        }
+        true
     }
 
     // ---- Fences ----

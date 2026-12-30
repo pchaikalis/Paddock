@@ -1,6 +1,7 @@
 //! Portal fences: which folder is showing, and in what order its contents appear.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::UI::Shell::StrCmpLogicalW;
 use windows::core::HSTRING;
 
@@ -70,7 +71,9 @@ impl PortalNav {
     }
 
     pub fn refresh(&mut self) -> u64 {
-        self.generation += 1;
+        // One count for all portals: a new one can get the id of one deleted while it was loading.
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        self.generation = LAST.fetch_add(1, Ordering::Relaxed) + 1;
         self.generation
     }
 
@@ -92,6 +95,14 @@ mod tests {
         assert!(!n.accepts(a));
         assert!(n.accepts(b));
         assert_eq!(n.current(), Path::new(r"D:\Τιμολόγια\2026"));
+    }
+
+    #[test]
+    fn a_deleted_portals_listing_does_not_fit_a_new_one() {
+        let (mut old, mut new) = (PortalNav::new(r"D:\slow".into()), PortalNav::new(r"D:\b".into()));
+        let late = old.refresh();
+        let own = new.refresh();
+        assert!(!new.accepts(late) && new.accepts(own));
     }
 
     #[test]

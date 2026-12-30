@@ -25,7 +25,7 @@ impl Watcher {
                 return None;
             }
         }
-        let (dir, copy) = (HSTRING::from(dir), copy.0 as isize);
+        let (dir, copy) = (dir.to_path_buf(), copy.0 as isize);
         let started = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
             let stop = HANDLE(copy as *mut _);
             if !watch(&dir, stop, || notify.post(WM_WATCH, fence as usize, 0)) {
@@ -53,11 +53,25 @@ impl Drop for Watcher {
     }
 }
 
+/// The form without a length limit. Rust adds it to its own calls, but this one goes straight to
+/// Windows.
+fn verbatim(dir: &str) -> String {
+    if dir.starts_with(r"\\?\") || dir.starts_with(r"\\.\") {
+        dir.into()
+    } else if let Some(share) = dir.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{share}")
+    } else {
+        format!(r"\\?\{dir}")
+    }
+}
+
 /// True when told to stop, false when the folder cannot be watched.
-fn watch(dir: &HSTRING, stop: HANDLE, changed: impl Fn()) -> bool {
+fn watch(dir: &Path, stop: HANDLE, changed: impl Fn()) -> bool {
+    let Ok(dir) = std::path::absolute(dir) else { return false };
+    let dir = verbatim(&dir.to_string_lossy());
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES;
     unsafe {
-        let Ok(change) = FindFirstChangeNotificationW(dir, false, filter) else { return false };
+        let Ok(change) = FindFirstChangeNotificationW(&HSTRING::from(dir), false, filter) else { return false };
         changed();
         let stopped = loop {
             let woke = WaitForMultipleObjects(&[stop, change], false, INFINITE);
@@ -75,5 +89,37 @@ fn watch(dir: &HSTRING, stop: HANDLE, changed: impl Fn()) -> bool {
         };
         let _ = FindCloseChangeNotification(change);
         stopped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn can_watch(dir: &Path) -> bool {
+        let (stop, ready) = (unsafe { CreateEventW(None, true, true, None) }.unwrap(), Cell::new(false));
+        let stopped = watch(dir, stop, || ready.set(true));
+        unsafe { CloseHandle(stop) }.unwrap();
+        stopped && ready.get()
+    }
+
+    #[test]
+    fn watches_short_and_long_folders() {
+        let t = tempfile::tempdir().unwrap();
+        assert!(can_watch(t.path()));
+        let mut dir = t.path().to_path_buf();
+        (0..8).for_each(|_| dir.push("Φάκελος με μεγάλο όνομα για δοκιμή"));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(dir.as_os_str().len() > 260);
+        assert!(can_watch(&dir));
+        assert!(!can_watch(&t.path().join("gone")));
+    }
+
+    #[test]
+    fn verbatim_forms() {
+        assert_eq!(verbatim(r"C:\a"), r"\\?\C:\a");
+        assert_eq!(verbatim(r"\\server\share\a"), r"\\?\UNC\server\share\a");
+        assert_eq!(verbatim(r"\\?\C:\a"), r"\\?\C:\a");
     }
 }

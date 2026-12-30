@@ -35,11 +35,14 @@ Windows 11 26H2 build 26300.10251, three monitors (one at 125%), simulated input
 | 8 | Passed with the prototype; not repeated with the finished app |
 | 9 | Passed with the same keys set by hand; the switch itself only tested on a scratch key |
 | 3, 10, 11 | Not checked |
+| Icons cannot be restored at exit (no Explorer) | Pass: the user is told and the next start tries again |
+| Portal on a path over 260 characters | Pass: lists and follows changes |
 
 Measured with three shortcut fences and two portals, 50 items:
 
 | | Result |
 |---|---|
-| Private memory | 3.3 MB |
+| Private memory | 3.3 MB; 3.2 MB after 10 idle minutes |
+| CPU | 0.0017% of one core over 30 s; 0.17% over 10 minutes while the PC was in use |
 | After 50 folder changes and 50 menu helpers | 3.3 MB; handles, GDI and USER objects unchanged |
 | Program size | 600 KB |

@@ -1,0 +1,216 @@
+//! Where fences go on the monitors, and where items go inside a fence.
+
+use crate::model::Placement;
+use std::ops::Range;
+
+/// Sizes in 96-DPI units.
+pub const TITLE_H: i32 = 28;
+pub const CELL_W: i32 = 88;
+pub const CELL_H: i32 = 92;
+pub const ICON: i32 = 48;
+pub const MIN_W: i32 = 120;
+pub const MIN_H: i32 = 120;
+
+/// Pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Monitor {
+    pub id: String,
+    pub work: Rect,
+    pub dpi: u32,
+    pub primary: bool,
+}
+
+pub fn scale(v: i32, dpi: u32) -> i32 {
+    (v as f64 * dpi as f64 / 96.0).round() as i32
+}
+
+/// The pixel rectangle for a saved placement, kept on screen. A missing monitor falls back to
+/// the primary one; the placement itself is not changed, so the fence returns with its monitor.
+pub fn resolve(p: &Placement, monitors: &[Monitor]) -> Rect {
+    let found = monitors.iter().find(|m| m.id == p.monitor);
+    let Some(m) = found.or(monitors.iter().find(|m| m.primary)).or(monitors.first()) else {
+        return Rect { x: p.x, y: p.y, w: p.w, h: p.h };
+    };
+    let w = scale(p.w, m.dpi).min(m.work.w);
+    let h = scale(p.h, m.dpi).min(m.work.h);
+    Rect {
+        x: m.work.x + scale(p.x, m.dpi).clamp(0, m.work.w - w),
+        y: m.work.y + scale(p.y, m.dpi).clamp(0, m.work.h - h),
+        w,
+        h,
+    }
+}
+
+/// The placement for a pixel rectangle, on the monitor it overlaps most.
+pub fn capture(r: Rect, monitors: &[Monitor]) -> Placement {
+    let overlap = |m: &Monitor| {
+        let w = (r.x + r.w).min(m.work.x + m.work.w) - r.x.max(m.work.x);
+        let h = (r.y + r.h).min(m.work.y + m.work.h) - r.y.max(m.work.y);
+        w.max(0) as i64 * h.max(0) as i64
+    };
+    let Some(m) = monitors.iter().max_by_key(|m| (overlap(m), m.primary)) else {
+        return Placement { monitor: String::new(), x: r.x, y: r.y, w: r.w, h: r.h };
+    };
+    let unscale = |v: i32| (v as f64 * 96.0 / m.dpi as f64).round() as i32;
+    Placement {
+        monitor: m.id.clone(),
+        x: unscale(r.x - m.work.x),
+        y: unscale(r.y - m.work.y),
+        w: unscale(r.w),
+        h: unscale(r.h),
+    }
+}
+
+/// Item layout in a fence body (the part below the title), in pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Grid {
+    pub width: i32,
+    pub height: i32,
+    pub count: usize,
+    pub scroll: i32,
+    pub dpi: u32,
+}
+
+impl Grid {
+    /// Columns, cell width, cell height.
+    fn metrics(&self) -> (i32, i32, i32) {
+        let w = scale(CELL_W, self.dpi);
+        ((self.width / w).max(1), w, scale(CELL_H, self.dpi))
+    }
+
+    pub fn cell(&self, index: usize) -> Rect {
+        let (cols, w, h) = self.metrics();
+        let i = index as i32;
+        Rect { x: i % cols * w, y: i / cols * h - self.scroll, w, h }
+    }
+
+    pub fn hit(&self, x: i32, y: i32) -> Option<usize> {
+        if !(Rect { x: 0, y: 0, w: self.width, h: self.height }).contains(x, y) {
+            return None;
+        }
+        self.visible().find(|i| self.cell(*i).contains(x, y))
+    }
+
+    /// Where an item dropped at this point should be inserted, from 0 to `count`.
+    pub fn insert_index(&self, x: i32, y: i32) -> usize {
+        let (cols, w, h) = self.metrics();
+        let row = ((y + self.scroll) / h).max(0);
+        let col = ((x + w / 2) / w).clamp(0, cols);
+        ((row * cols + col) as usize).min(self.count)
+    }
+
+    pub fn max_scroll(&self) -> i32 {
+        let (cols, _, h) = self.metrics();
+        let rows = (self.count as i32 + cols - 1) / cols;
+        (rows * h - self.height).max(0)
+    }
+
+    pub fn visible(&self) -> Range<usize> {
+        let (cols, _, h) = self.metrics();
+        let first = (self.scroll / h * cols) as usize;
+        let last = ((self.scroll + self.height + h - 1) / h * cols) as usize;
+        first.min(self.count)..last.min(self.count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mon(id: &str, x: i32, y: i32, w: i32, h: i32, dpi: u32, primary: bool) -> Monitor {
+        Monitor { id: id.into(), work: Rect { x, y, w, h }, dpi, primary }
+    }
+
+    fn two() -> [Monitor; 2] {
+        [mon("A", 0, 0, 1920, 1040, 96, true), mon("B", -1536, -100, 1536, 824, 120, false)]
+    }
+
+    fn at(monitor: &str, x: i32, y: i32, w: i32, h: i32) -> Placement {
+        Placement { monitor: monitor.into(), x, y, w, h }
+    }
+
+    fn grid(width: i32, height: i32, count: usize, scroll: i32) -> Grid {
+        Grid { width, height, count, scroll, dpi: 96 }
+    }
+
+    #[test]
+    fn round_trips_on_left_monitor_at_125_percent() {
+        let p = at("B", 40, 80, 320, 220);
+        let r = resolve(&p, &two());
+        assert_eq!(r, Rect { x: -1486, y: 0, w: 400, h: 275 });
+        assert_eq!(capture(r, &two()), p);
+    }
+
+    #[test]
+    fn repeated_round_trips_do_not_drift() {
+        for v in 1..200 {
+            let p = at("B", v, v, 300 + v, 200 + v);
+            assert_eq!(capture(resolve(&p, &two()), &two()), p);
+        }
+    }
+
+    #[test]
+    fn unplugged_monitor_falls_back_to_primary() {
+        let p = at("GONE", 40, 80, 320, 220);
+        assert_eq!(resolve(&p, &two()), Rect { x: 40, y: 80, w: 320, h: 220 });
+    }
+
+    #[test]
+    fn fence_is_pulled_back_on_screen() {
+        assert_eq!(resolve(&at("A", 5000, 3000, 320, 220), &two()), Rect { x: 1600, y: 820, w: 320, h: 220 });
+        assert_eq!(resolve(&at("A", -50, -50, 320, 220), &two()), Rect { x: 0, y: 0, w: 320, h: 220 });
+    }
+
+    #[test]
+    fn oversized_fence_keeps_title_on_screen() {
+        let r = resolve(&at("A", 0, 100, 320, 5000), &two());
+        assert_eq!((r.y, r.h), (0, 1040));
+    }
+
+    #[test]
+    fn grid_wraps_and_hits() {
+        let g = grid(264, 200, 4, 0);
+        assert_eq!(g.cell(3), Rect { x: 0, y: 92, w: 88, h: 92 });
+        assert_eq!(g.hit(10, 100), Some(3));
+        assert_eq!(g.hit(200, 100), None);
+        assert_eq!(g.hit(-1, 10), None);
+    }
+
+    #[test]
+    fn grid_narrower_than_one_cell_has_one_column() {
+        assert_eq!(grid(50, 200, 2, 0).cell(1).y, 92);
+    }
+
+    #[test]
+    fn scrolling_limits_and_visible_range() {
+        let g = grid(88, 92, 10, 92);
+        assert_eq!(g.max_scroll(), 828);
+        assert_eq!(g.visible(), 1..2);
+        assert_eq!(grid(88, 92, 10, 100).visible(), 1..3);
+        assert_eq!(grid(88, 920, 3, 0).max_scroll(), 0);
+        assert_eq!(grid(88, 920, 0, 0).visible(), 0..0);
+    }
+
+    #[test]
+    fn insert_index_uses_the_half_of_the_cell() {
+        let g = grid(264, 200, 4, 0);
+        assert_eq!(g.insert_index(100, 10), 1); // left half of item 1
+        assert_eq!(g.insert_index(160, 10), 2); // right half of item 1
+        assert_eq!(g.insert_index(200, 150), 4); // empty space after the last item
+        assert_eq!(g.insert_index(-20, -20), 0);
+    }
+}

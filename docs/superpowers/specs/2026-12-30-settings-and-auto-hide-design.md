@@ -1,6 +1,6 @@
 # Settings window, desktop menu entries, auto hide and icons in fences
 
-Status: parts 1 and 3 approved on 2026-12-30. Part 2: the first method failed in a test; its replacement passed one and awaits approval (see below).
+Status: parts 1 and 3 approved on 2026-12-30. Part 2: the first method failed in a test; both ways to hide single icons were then rejected after more tests; a new choice is open (see below).
 
 ## Why
 
@@ -62,9 +62,10 @@ Two per-user entries under `Software\Classes\DesktopBackground\Shell`, shown in 
 
 | Way | Effect | Limits |
 |---|---|---|
-| **Mark the item hidden and system (proposed)** | Explorer hides it unless "Hide protected operating system files" is off. The file stays where it is | Tested with one empty file: works, if Explorer is also told. Items on the shared desktop need administrator rights. Changes the file's attributes. A crash leaves items hidden until the next start. OneDrive's reaction is unknown |
+| Mark the item hidden and system (**rejected on 2026-12-30:** many programs can then not save the file) | Explorer hides it unless "Hide protected operating system files" is off. The file stays where it is | Tested with one empty file: works, if Explorer is also told. Items on the shared desktop need administrator rights. Changes the file's attributes. A crash leaves items hidden until the next start. OneDrive's reaction is unknown |
 | Mark it hidden only | As above | Still shown, faded, where "show hidden files" is on |
 | Move the file to a Paddock folder | Works for every own item | Leaves a synced desktop on every device; a crash leaves files elsewhere |
+| Tell Explorer the item is gone, without marks | Hides any item, changes no file | **Rejected on 2026-12-30:** icons lose their spots, and Explorer hung twice during the tests |
 | Hide all icons and show the rest in fences | Exists already as "Replace all desktop icons" | All or nothing |
 
 Whatever is chosen: Paddock records an item before hiding it, restores only what it recorded, and restores it to the attributes it had before. 

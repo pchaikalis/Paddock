@@ -72,3 +72,22 @@ Question: does an item leave the desktop when it is marked hidden and system, on
 | No marks, `SHCNE_DELETE` sent | Gone, but back after `SHCNE_UPDATEDIR` |
 
 The other 12 icons did not move in any step.
+
+### File marks stop programs from saving
+
+A file marked hidden, system or both cannot be saved by programs that replace the content the usual way (`CREATE_ALWAYS`): .NET, Node and `cmd` all got "access denied". Marks are therefore unsuitable for documents.
+
+## Hiding a desktop icon with notices only (2026-12-30)
+
+Question: can Paddock leave the file alone and only tell Explorer that the item is gone, each time it comes back?
+
+**It hides the icon, but it is not safe enough to ship.** Tested with new files and folders, deleted afterwards.
+
+| Finding | Detail |
+|---|---|
+| Any change on the desktop brings the icon back | Accessibility events report it without polling. Telling Explorer again took the icon away in about 15 ms |
+| A returning icon takes the first free spot | Two test files swapped places |
+| A new folder pushed four other icons down | They were put back by hand with `LVM_SETITEMPOSITION` |
+| Explorer hung and restarted twice during these tests | Logged as `AppHangB1`. The runs combined repeated notices, fast item counting and `LVM_SETITEMPOSITION`. Which one caused it is not known |
+
+"Replace all desktop icons" uses Explorer's own command and showed none of these problems.

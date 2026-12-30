@@ -71,7 +71,7 @@ mod tests {
             title: String::new(),
             placement: Placement { monitor: String::new(), x: 0, y: 0, w: 100, h: 100 },
             rolled_up: false,
-            at_bottom: false,
+            at_bottom: false, icon: 48,
             style: Default::default(),
             kind: FenceKind::Shortcuts { items: items.iter().map(|t| ItemRef::link(t.to_string(), String::new())).collect() },
         };

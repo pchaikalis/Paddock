@@ -50,6 +50,7 @@ const T_REFRESH: usize = 4;
 const T_LOADING: usize = 5;
 const T_RETRY: usize = 6;
 const T_PRESENCE: usize = 7;
+const T_ZOOM: usize = 8;
 
 const MAX_ICONS: usize = 128;
 
@@ -121,6 +122,8 @@ pub struct App {
     icons: HashMap<(String, i32), Icon>,
     /// Icons asked for and not yet here.
     asked: HashSet<(String, i32)>,
+    /// Ctrl + wheel is turning: sizes only passed through are not worth loading icons for.
+    zooming: bool,
     clock: u64,
     missing: HashSet<String>,
     save_failed: bool,
@@ -191,6 +194,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
             out,
             icons: HashMap::new(),
             asked: HashSet::new(),
+            zooming: false,
             clock: 0,
             missing: HashSet::new(),
             save_failed: false,
@@ -378,6 +382,12 @@ fn on_timer(id: usize) {
         }
         T_LOADING => {
             with(App::show_loading);
+        }
+        T_ZOOM => {
+            with(|a| {
+                a.zooming = false;
+                a.redraw_all();
+            });
         }
         T_PRESENCE => {
             with(App::update_presence);
@@ -1063,7 +1073,7 @@ impl App {
         let is_portal = portal.is_some();
         self.fences.push(FenceWin { id, hwnd, scroll: 0, hover: None, marker: None, drag: None, portal,
             presence: Presence::new(unsafe { GetTickCount64() }), look: Look { dimmed: false, open: false },
-            pointer: false, drag_over: false, busy: 0,
+            pointer: false, drag_over: false, turned: 0, busy: 0,
         });
         if is_portal {
             self.open_folder(id);
@@ -1079,7 +1089,7 @@ impl App {
         // Each new one a little lower, so they do not hide each other.
         let step = 24 * (self.settings.fences.len() as i32 % 8);
         let placement = Placement { monitor: m.id.clone(), x: 80 + step, y: 80 + step, w: 320, h: 220 };
-        self.settings.fences.push(Fence { id, title, placement, rolled_up: false, at_bottom: false, style: Default::default(), kind });
+        self.settings.fences.push(Fence { id, title, placement, rolled_up: false, at_bottom: false, icon: layout::ICON, style: Default::default(), kind });
         self.state.hidden = false;
         self.open_window(id);
         self.attach();
@@ -1178,7 +1188,7 @@ impl App {
         let index = (0..grid.count).find(|i| self.target(id, *i).is_some_and(|t| t == target))?;
         let c = grid.cell(index);
         let w = scale(200, dpi).max(c.w);
-        let y = r.y + layout::body_top(dpi, self.at_bottom(id)) + scale(56, dpi) + c.y;
+        let y = r.y + layout::body_top(dpi, self.at_bottom(id)) + scale(grid.icon + 8, dpi) + c.y;
         Some((Rect { x: r.x + c.x + (c.w - w) / 2, y, w, h: scale(24, dpi) }, dpi))
     }
 
@@ -1201,7 +1211,7 @@ impl App {
             (None, FenceKind::Shortcuts { items }) => items.len(),
             _ => 0,
         };
-        Some(Grid { width: r.w, height: (r.h - scale(TITLE_H, dpi)).max(0), count, scroll: win.scroll, dpi })
+        Some(Grid { width: r.w, height: (r.h - scale(TITLE_H, dpi)).max(0), count, scroll: win.scroll, dpi, icon: f.icon })
     }
 
     fn target(&self, id: u64, index: usize) -> Option<String> {
@@ -1373,7 +1383,7 @@ impl App {
     fn paint_at(&mut self, id: u64, r: Rect) {
         self.clamp_scroll_in(id, r);
         let Some(grid) = self.grid_in(id, r) else { return };
-        let px = scale(layout::ICON, grid.dpi);
+        let px = scale(grid.icon, grid.dpi);
         self.clock += 1;
         let clock = self.clock;
         let rolled_up = self.rolled(id);
@@ -1381,10 +1391,10 @@ impl App {
         let keys: Vec<(String, i32)> = visible.clone().filter_map(|i| Some((self.target(id, i)?, px))).collect();
         let mut wanted = Vec::new();
         for k in &keys {
-            match self.icons.get_mut(k) {
-                Some(icon) => icon.used = clock,
-                None if self.asked.insert(k.clone()) => wanted.push(k.0.clone()),
-                None => {}
+            if let Some(icon) = self.icons.get_mut(k) {
+                icon.used = clock;
+            } else if !(self.zooming && self.stand_in(&k.0).is_some()) && self.asked.insert(k.clone()) {
+                wanted.push(k.0.clone());
             }
         }
         if !wanted.is_empty() {
@@ -1398,7 +1408,7 @@ impl App {
         };
         let items = visible.clone().zip(&keys).map(|(i, k)| ItemView {
             label: label(i),
-            icon: self.icons.get(k).and_then(|i| i.bitmap.as_ref()),
+            icon: self.icons.get(k).map_or_else(|| self.stand_in(&k.0), |i| i.bitmap.as_ref()),
             missing: win.portal.is_none() && self.missing.contains(&k.0),
         });
         let mut title = f.title.clone();
@@ -1439,6 +1449,11 @@ impl App {
         paint::show(win.hwnd, r, &view, (255 * percent / 100) as u8);
     }
 
+    /// The same icon in another size, until the right one is loaded.
+    fn stand_in(&self, target: &str) -> Option<&Bitmap> {
+        self.icons.iter().filter(|(k, _)| k.0 == target).filter_map(|(k, i)| Some((k.1, i.bitmap.as_ref()?))).max_by_key(|(px, _)| *px).map(|(_, b)| b)
+    }
+
     /// Lets go of the icons unused for longest, but never of one that is on screen.
     fn trim_icons(&mut self) {
         if self.icons.len() <= MAX_ICONS {
@@ -1460,6 +1475,9 @@ impl App {
             Done::Icon { target, px, bitmap } => {
                 let key = (target, px);
                 self.asked.remove(&key);
+                // Sizes no fence shows any more only cost memory.
+                let sizes: Vec<i32> = self.fences.iter().filter_map(|w| Some(scale(self.fence(w.id)?.icon, self.dpi(w)))).collect();
+                self.icons.retain(|k, _| k.0 != key.0 || sizes.contains(&k.1));
                 self.icons.insert(key, Icon { bitmap, used: self.clock });
                 self.trim_icons();
                 self.redraw_all();
@@ -1684,10 +1702,33 @@ impl App {
         }
         let Some(grid) = self.grid(id) else { return };
         let Some(win) = self.win_mut(id) else { return };
-        win.scroll -= delta * scale(layout::CELL_H, grid.dpi) / 120;
+        win.scroll -= delta * grid.row() / 120;
         win.hover = None;
         self.clamp_scroll(id);
         self.redraw(id);
+    }
+
+    /// Ctrl + wheel: larger or smaller icons in this fence.
+    pub fn zoom(&mut self, id: u64, delta: i32) {
+        if self.rolled(id) {
+            return;
+        }
+        let Some(grid) = self.grid(id) else { return };
+        let Some(win) = self.win_mut(id).filter(|w| w.drag.is_none()) else { return };
+        let (icon, turned) = layout::zoom(grid.icon, win.turned, delta);
+        win.turned = turned;
+        if icon == grid.icon {
+            return;
+        }
+        win.scroll = grid.resized(icon).scroll;
+        win.hover = None;
+        if let Some(f) = self.fence_mut(id) {
+            f.icon = icon;
+        }
+        self.zooming = true;
+        timer(T_ZOOM, 200);
+        self.redraw(id);
+        self.save_soon();
     }
 
     fn clamp_scroll(&mut self, id: u64) {

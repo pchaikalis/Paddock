@@ -490,7 +490,7 @@ mod tests {
 
     fn fence(id: u64) -> Fence {
         let placement = Placement { monitor: String::new(), x: 0, y: 0, w: 1, h: 1 };
-        Fence { id, title: String::new(), placement, rolled_up: false, at_bottom: false, style: Default::default(), kind: FenceKind::Shortcuts { items: vec![] } }
+        Fence { id, title: String::new(), placement, rolled_up: false, at_bottom: false, icon: crate::layout::ICON, style: Default::default(), kind: FenceKind::Shortcuts { items: vec![] } }
     }
 
     #[test]

@@ -126,7 +126,7 @@ mod tests {
             id: 1,
             title: "Δουλειά".into(),
             placement: Placement { monitor: "A".into(), x: -5, y: 10, w: 320, h: 220 },
-            rolled_up: true, at_bottom: false, style: Default::default(),
+            rolled_up: true, at_bottom: false, icon: 64, style: Default::default(),
             kind: FenceKind::Shortcuts {
                 items: vec![ItemRef::link(format!(r"C:\{}\Τιμολόγιο.pdf", "α".repeat(300)), "Τιμολόγιο".into())],
             },

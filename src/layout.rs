@@ -5,9 +5,9 @@ use std::ops::Range;
 
 /// Sizes in 96-DPI units.
 pub const TITLE_H: i32 = 28;
-pub const CELL_W: i32 = 88;
-pub const CELL_H: i32 = 92;
+/// The normal icon size, and all sizes there are. The largest still fits the narrowest fence.
 pub const ICON: i32 = 48;
+pub const ICONS: [i32; 8] = [24, 32, 40, 48, 56, 64, 80, 96];
 pub const MIN_W: i32 = 120;
 pub const MIN_H: i32 = 120;
 /// How close to the bottom of the screen a fence attaches to it.
@@ -179,6 +179,18 @@ pub fn resize(r: Rect, edges: Edges, dx: i32, dy: i32, dpi: u32) -> Rect {
     Rect { x, y, w, h }
 }
 
+/// The icon size after turning the wheel by `delta`, and what is left of the turn: a touchpad sends
+/// many small ones. `turned` is what was left before.
+pub fn zoom(icon: i32, turned: i32, delta: i32) -> (i32, i32) {
+    // Turning back counts from where it turns.
+    let turned = if turned.signum() == -delta.signum() { delta } else { turned + delta };
+    let next = |size: i32| {
+        let found = if turned > 0 { ICONS.iter().find(|i| **i > size) } else { ICONS.iter().rev().find(|i| **i < size) };
+        found.copied().unwrap_or(size)
+    };
+    ((0..(turned / 120).abs()).fold(icon, |size, _| next(size)), turned % 120)
+}
+
 /// Item layout in a fence body (the part below the title), in pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Grid {
@@ -187,13 +199,28 @@ pub struct Grid {
     pub count: usize,
     pub scroll: i32,
     pub dpi: u32,
+    /// In 96-DPI units.
+    pub icon: i32,
 }
 
 impl Grid {
     /// Columns, cell width, cell height.
     fn metrics(&self) -> (i32, i32, i32) {
-        let w = scale(CELL_W, self.dpi);
-        ((self.width / w).max(1), w, scale(CELL_H, self.dpi))
+        // Below small icons there is still room for a name.
+        let w = scale((self.icon + 40).max(72), self.dpi);
+        ((self.width / w).max(1), w.min(self.width.max(1)), scale(self.icon + 44, self.dpi))
+    }
+
+    /// The same items with icons of another size, scrolled so that the first one in view stays.
+    pub fn resized(&self, icon: i32) -> Grid {
+        let mut g = Grid { icon, scroll: 0, ..*self };
+        g.scroll = g.cell(self.visible().start).y.min(g.max_scroll());
+        g
+    }
+
+    /// How far one notch of the wheel scrolls.
+    pub fn row(&self) -> i32 {
+        self.metrics().2
     }
 
     pub fn cell(&self, index: usize) -> Rect {
@@ -248,7 +275,7 @@ mod tests {
     }
 
     fn grid(width: i32, height: i32, count: usize, scroll: i32) -> Grid {
-        Grid { width, height, count, scroll, dpi: 96 }
+        Grid { width, height, count, scroll, dpi: 96, icon: ICON }
     }
 
     #[test]
@@ -307,6 +334,44 @@ mod tests {
         assert_eq!(grid(88, 92, 10, 100).visible(), 1..3);
         assert_eq!(grid(88, 920, 3, 0).max_scroll(), 0);
         assert_eq!(grid(88, 920, 0, 0).visible(), 0..0);
+    }
+
+    #[test]
+    fn wheel_steps_through_the_icon_sizes() {
+        assert_eq!(zoom(48, 0, 120), (56, 0));
+        assert_eq!(zoom(48, 0, -120), (40, 0));
+        assert_eq!(zoom(48, 0, 360), (80, 0));
+        assert_eq!(zoom(96, 0, 120), (96, 0));
+        assert_eq!(zoom(24, 0, -240), (24, 0));
+        assert_eq!(zoom(50, 0, -120), (48, 0)); // edited by hand
+    }
+
+    #[test]
+    fn small_wheel_turns_add_up() {
+        assert_eq!(zoom(48, 0, 50), (48, 50));
+        assert_eq!(zoom(48, 100, 50), (56, 30));
+        assert_eq!(zoom(48, 100, -50), (48, -50));
+    }
+
+    #[test]
+    fn cells_follow_the_icon_size() {
+        let g = grid(320, 200, 12, 0);
+        assert_eq!(g.resized(96).cell(1), Rect { x: 136, y: 0, w: 136, h: 140 });
+        assert_eq!(g.resized(24).cell(4), Rect { x: 0, y: 68, w: 72, h: 68 });
+        assert_eq!(g.resized(ICON), g);
+        // The narrowest fence: the largest icon is in the middle of it.
+        assert_eq!(grid(MIN_W, 92, 2, 0).resized(96).cell(1), Rect { x: 0, y: 140, w: 120, h: 140 });
+    }
+
+    #[test]
+    fn first_visible_item_stays_when_icons_are_resized() {
+        let g = grid(264, 92, 30, 4 * 92); // 3 columns, item 12 first
+        for icon in ICONS {
+            let r = g.resized(icon);
+            assert!(r.visible().contains(&12), "{icon}");
+            assert!(r.scroll <= r.max_scroll());
+        }
+        assert_eq!(grid(264, 900, 3, 0).resized(96).scroll, 0);
     }
 
     #[test]

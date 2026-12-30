@@ -90,6 +90,8 @@ and the accent color of Windows.
 - Move a fence by its title, resize it by its edges, double-click the title to roll it up.
 - Drop a fence at the bottom edge of a screen to attach it there: the title stays at the bottom, the
   items are above it, and it rolls up downwards. Drag it away and it is a normal fence again.
+- Hold Ctrl and turn the mouse wheel over a fence or portal to make its icons larger or smaller, from 24 to 96
+  pixels. Each one keeps its own size.
 - Right-click the title to rename, customize or delete the fence. When you delete it, its desktop items
   go back to the desktop; nothing else is touched.
 - In a shortcut fence, drag items to reorder them. The item menu leaves out Delete, Rename and

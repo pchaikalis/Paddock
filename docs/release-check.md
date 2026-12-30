@@ -41,6 +41,8 @@ there may land in a private copy.
 19. Drag a shortcut from the shared desktop to a fence: its icon leaves the desktop, the file stays. Refresh
     the desktop, add and delete a file, restart Explorer: it stays hidden. Remove it, delete the fence, turn
     the setting off, exit: each time it returns to its spot. End Paddock by force, press F5: it returns.
+20. Ctrl + wheel over a shortcut fence and a portal, also at the bottom of the screen: icons grow and shrink, the first
+    visible items stay in view, and the size survives a restart. The wheel alone still scrolls. Repeat with a touchpad.
 
 ## Results, 30 December 2026
 

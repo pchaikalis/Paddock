@@ -1,7 +1,7 @@
 //! Draws a fence with plain GDI.
 
 use super::{Bitmap, new_dib};
-use crate::layout::{Grid, ICON, Rect, TITLE_H, scale};
+use crate::layout::{Grid, Rect, TITLE_H, scale};
 use crate::style::{Rgb, Style, Align, blend, coverage, even_out, title_span};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -245,7 +245,7 @@ fn draw_item(dc: HDC, v: &FenceView, index: usize, item: &ItemView, top: i32) {
     let s = |n| scale(n, v.grid.dpi);
     let c = v.grid.cell(index);
     let y = top + c.y;
-    let px = s(ICON);
+    let px = s(v.grid.icon);
     let (ix, iy) = (c.x + (c.w - px) / 2, y + s(6));
     if let Some(icon) = item.icon {
         let blend = BLENDFUNCTION {

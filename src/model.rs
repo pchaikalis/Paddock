@@ -1,5 +1,6 @@
 //! Settings and fence types, as saved on disk.
 
+use crate::items::same_path;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -22,6 +23,8 @@ pub struct Settings {
     pub auto_hide_percent: u32,
     /// Show only the title bar until the mouse is there.
     pub auto_collapse: bool,
+    /// Items from the user's desktop leave it while they are in a fence. See `shelf`.
+    pub move_items: bool,
 }
 
 pub const HIDE_SECS: (u32, u32) = (1, 600);
@@ -41,6 +44,7 @@ impl Default for Settings {
             auto_hide_secs: 5,
             auto_hide_percent: 30,
             auto_collapse: false,
+            move_items: true,
         }
     }
 }
@@ -66,6 +70,19 @@ pub enum FenceKind {
 pub struct ItemRef {
     pub target: String,
     pub label: String,
+    /// Set while the item is ours to bring back: its place on the desktop. `target` is then in
+    /// our own folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+    /// When that file was created, to tell it from another one with the same name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub born: Option<u64>,
+}
+
+impl ItemRef {
+    pub fn link(target: String, label: String) -> ItemRef {
+        ItemRef { target, label, home: None, born: None }
+    }
 }
 
 /// Position in 96-DPI units, relative to the work area of `monitor`.
@@ -85,18 +102,29 @@ impl Settings {
         self.auto_hide_percent = self.auto_hide_percent.clamp(HIDE_PERCENT.0, HIDE_PERCENT.1);
     }
 
+    /// All items in shortcut fences.
+    pub fn items(&self) -> impl Iterator<Item = &ItemRef> {
+        self.fences.iter().flat_map(|f| f.kind.items())
+    }
+
     pub fn next_id(&self) -> u64 {
         self.fences.iter().map(|f| f.id).max().unwrap_or(0) + 1
     }
 }
 
 impl FenceKind {
+    /// None for a portal, whose contents are not ours.
+    pub fn items(&self) -> &[ItemRef] {
+        match self {
+            FenceKind::Shortcuts { items } => items,
+            FenceKind::Portal { .. } => &[],
+        }
+    }
+
     /// Removes the link only. False if it was not there.
-    pub fn remove_item(&mut self, target: &str) -> bool {
+    pub fn remove_at(&mut self, index: usize) -> bool {
         let FenceKind::Shortcuts { items } = self else { return false };
-        let before = items.len();
-        items.retain(|i| i.target != target);
-        items.len() != before
+        index < items.len() && { items.remove(index); true }
     }
 
     /// Moves an item to an insert position counted before the move, as `Grid::insert_index` gives.
@@ -114,9 +142,7 @@ impl FenceKind {
     /// Adds a link. False when it is already there (ignoring case) or this is a portal.
     pub fn add_item(&mut self, item: ItemRef) -> bool {
         let FenceKind::Shortcuts { items } = self else { return false };
-        // Upper case, because Greek has two lower-case sigmas.
-        let key = item.target.to_uppercase();
-        if items.iter().any(|i| i.target.to_uppercase() == key) {
+        if items.iter().any(|i| same_path(&i.target, &item.target)) {
             return false;
         }
         items.push(item);
@@ -129,7 +155,7 @@ mod tests {
     use super::*;
 
     fn item(target: &str) -> ItemRef {
-        ItemRef { target: target.into(), label: "x".into() }
+        ItemRef::link(target.into(), "x".into())
     }
 
     fn fence(id: u64) -> Fence {
@@ -145,7 +171,7 @@ mod tests {
     #[test]
     fn old_settings_get_the_new_defaults() {
         let s: Settings = serde_json::from_str(r#"{"version":1,"fences":[],"replace_desktop_icons":true}"#).unwrap();
-        assert!(s.replace_desktop_icons && s.double_click_hides && s.desktop_menu);
+        assert!(s.replace_desktop_icons && s.double_click_hides && s.desktop_menu && s.move_items);
         assert!(!s.auto_hide && !s.auto_collapse);
         assert_eq!((s.auto_hide_secs, s.auto_hide_percent), (5, 30));
     }
@@ -185,8 +211,8 @@ mod tests {
     #[test]
     fn removes_only_the_named_link() {
         let mut k = FenceKind::Shortcuts { items: vec![item("a"), item("b")] };
-        assert!(k.remove_item("a"));
-        assert!(!k.remove_item("a"));
+        assert!(k.remove_at(0));
+        assert!(!k.remove_at(1));
         assert_eq!(k, FenceKind::Shortcuts { items: vec![item("b")] });
     }
 

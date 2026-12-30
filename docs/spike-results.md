@@ -72,3 +72,50 @@ Question: does an item leave the desktop when it is marked hidden and system, on
 | No marks, `SHCNE_DELETE` sent | Gone, but back after `SHCNE_UPDATEDIR` |
 
 The other 12 icons did not move in any step.
+
+### File marks stop programs from saving
+
+A file marked hidden, system or both cannot be saved by programs that replace the content the usual way (`CREATE_ALWAYS`): .NET, Node and `cmd` all got "access denied". Marks are therefore unsuitable for documents.
+
+## Hiding a desktop icon with notices only (2026-12-30)
+
+Question: can Paddock leave the file alone and only tell Explorer that the item is gone, each time it comes back?
+
+**First test: it hides the icon, but looked unsafe. The retest below changes that.** Tested with new files and folders, deleted afterwards.
+
+| Finding | Detail |
+|---|---|
+| Any change on the desktop brings the icon back | Accessibility events report it without polling. Telling Explorer again took the icon away in about 15 ms |
+| A returning icon takes the first free spot | Two test files swapped places |
+| A new folder pushed four other icons down | They were put back by hand with `LVM_SETITEMPOSITION` |
+| Explorer hung and restarted twice during these tests | Logged as `AppHangB1`. The runs combined repeated notices, fast item counting and `LVM_SETITEMPOSITION`. Which one caused it is not known. A later look found a second possible cause, below |
+
+After these tests the taskbar stayed frozen, also in a freshly started Explorer. The original Explorer process, which Paddock had closed through the Restart Manager hours earlier, was still running without a desktop or taskbar. Ending that process freed the taskbar at once, and the Start menu came back. So the leftover process caused the frozen taskbar, and probably the hangs above too; the icon tests are not shown to be at fault.
+
+**Fault in Paddock, fixed in pull request 4:** `restart_explorer` could leave the old Explorer running. It now confirms that the old process has ended and that the new taskbar answers.
+
+### Retest on a healthy Explorer (2026-12-30)
+
+**Hiding with notices works.** Two empty test files, about 45 seconds, Explorer checked after every step. It stayed the same process and never took longer than 48 ms to answer. None of the 12 other icons moved.
+
+| Step | Icon came back | Longest time visible |
+|---|---|---|
+| Nothing changes for 5 s | never | 0 ms |
+| File saved in place | 2 times | 62 ms |
+| File saved by replacing it, as Office does | 4 times | 51 ms |
+| Desktop refreshed (F5) | 6 times | 32 ms |
+| Another file appears | 2 times | 56 ms |
+| Another file is deleted | 4 times | 27 ms |
+| 25 saves, 0.7 s apart | 22 times | 61 ms |
+
+Shown again, both icons went back to their exact earlier spots with `IFolderView::SelectAndPositionItems`, and stayed there after a refresh.
+
+Rules the build must follow:
+
+- On a desktop list event, read which hidden items are really there, and send a notice only for those. Sending one for every hidden item on every event kept triggering itself: about 30 notices per change, and icons visible for up to 2.3 s.
+- Record an icon's spot before hiding it, and put it back there.
+- `FindWindowSW` once returned no desktop view on a healthy Explorer. Retry it.
+
+Not tested: folders and shortcuts with this rule (a new folder pushed other icons in the first test), items on the shared desktop, a full desktop, long running times, and Explorer restarting while items are hidden.
+
+"Replace all desktop icons" uses Explorer's own command and showed none of these problems.

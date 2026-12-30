@@ -1,6 +1,7 @@
 //! Small rules about items: which icon is safe to load, and what an item's menu may offer.
 
 use std::io::{self, Read, Write};
+use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 
 /// Where to get an icon from.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,6 +27,13 @@ pub fn icon_source(attributes: u32) -> IconSource {
 pub fn is_file_path(target: &str) -> bool {
     let b = target.as_bytes();
     target.starts_with(r"\\") || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\')
+}
+
+/// Whether two paths name the same file, as the file system sees it. Upper or lower case from
+/// Rust would also make one of "ß" and "ss", or of the two Greek sigmas, which are different files.
+pub fn same_path(a: &str, b: &str) -> bool {
+    let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    a == b || unsafe { CompareStringOrdinal(&wide(a), &wide(b), true) } == CSTR_EQUAL
 }
 
 /// One icon on its way from the helper process: its size, then px * px BGRA pixels. 0 is "none".
@@ -137,6 +145,14 @@ mod tests {
         }
         for p in ["::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", r"shell:AppsFolder\X!App", "Microsoft.X_8we!App", ""] {
             assert!(!is_file_path(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn compares_paths_like_the_file_system() {
+        assert!(same_path(r"C:\Τιμή.txt", r"c:\τιμή.TXT"));
+        for (a, b) in [("straße", "strasse"), ("λόγος", "λόγοσ"), ("5µm", "5μm"), ("a", "ab")] {
+            assert!(!same_path(a, b), "{a} {b}");
         }
     }
 

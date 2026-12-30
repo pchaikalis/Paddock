@@ -1,6 +1,6 @@
 # Settings window, desktop menu entries, auto hide and icons in fences
 
-Status: parts 1 and 3 approved on 2026-12-30. Part 2: the first method failed in a test; its replacement passed one and awaits approval (see below).
+Status: parts 1 and 3 approved on 2026-12-30. Part 2: the first method failed in a test; both ways to hide single icons were then rejected after more tests; a new choice is open (see below).
 
 ## Why
 
@@ -62,9 +62,10 @@ Two per-user entries under `Software\Classes\DesktopBackground\Shell`, shown in 
 
 | Way | Effect | Limits |
 |---|---|---|
-| **Mark the item hidden and system (proposed)** | Explorer hides it unless "Hide protected operating system files" is off. The file stays where it is | Tested with one empty file: works, if Explorer is also told. Items on the shared desktop need administrator rights. Changes the file's attributes. A crash leaves items hidden until the next start. OneDrive's reaction is unknown |
+| Mark the item hidden and system (**rejected on 2026-12-30:** many programs can then not save the file) | Explorer hides it unless "Hide protected operating system files" is off. The file stays where it is | Tested with one empty file: works, if Explorer is also told. Items on the shared desktop need administrator rights. Changes the file's attributes. A crash leaves items hidden until the next start. OneDrive's reaction is unknown |
 | Mark it hidden only | As above | Still shown, faded, where "show hidden files" is on |
 | Move the file to a Paddock folder | Works for every own item | Leaves a synced desktop on every device; a crash leaves files elsewhere |
+| Tell Explorer the item is gone, without marks | Hides any item, changes no file | **Rejected on 2026-12-30:** icons lose their spots, and Explorer hung during the tests. The hangs were later traced to a leftover Explorer process, most likely not to this method |
 | Hide all icons and show the rest in fences | Exists already as "Replace all desktop icons" | All or nothing |
 
 Whatever is chosen: Paddock records an item before hiding it, restores only what it recorded, and restores it to the attributes it had before. 
@@ -75,6 +76,30 @@ What the test on 2026-12-30 showed:
 - With both, the icon went away, stayed away when Explorer re-read the desktop, and came back. No other icon moved.
 - Without the marks the notice alone hides the icon only until the next re-read. That could serve items on the shared desktop, but they would keep coming back.
 - Not tested: whether an item returns to its old spot when that spot is not the first free one, and what OneDrive does on other devices.
+
+### Chosen on 2026-12-30: move files into fences
+
+Built. The user confirmed this choice after the retest below.
+
+- **What moves:** a file, folder or shortcut that lies directly on the user's own desktop and is dropped on a shortcut fence. Items from elsewhere stay links, as now. So do items on the shared desktop, which would need administrator rights, and these keep showing on the desktop.
+- **Where to:** `Paddock items (name of this PC)`, a folder next to the desktop folder. The name keeps PCs apart that share a desktop through OneDrive. It is on the same drive, so a move is an instant rename. Where OneDrive holds the desktop, it keeps holding the files.
+- **Back to the desktop:** when the item is removed from the fence, the fence is deleted, the setting is turned off, or Paddock closes. Nothing is ever overwritten: if the name is taken, the item returns as `name (2)`.
+- **Safety:** the settings record every move before it happens. The next start compares the record with the disk and finishes or undoes what a crash left half done. Files are only renamed on the same drive, never copied and deleted.
+- **Nothing stays behind:** whatever is in that folder without a record goes to the desktop at the next start or exit.
+- **Only the right file:** names are compared as the file system does, and the creation time tells a file from a newer one with its name.
+- **Never moved:** Paddock's own program and settings, and folders around them.
+- **Files in use:** if a file cannot be moved, it stays where it is, and the user is told which, why and where.
+- **Setting:** "Move desktop items into fences". Items already in fences move only after the user agrees.
+
+Known drawbacks: the path of a file changes while it is in a fence, so recent-file lists and links to it break until it returns. Each start and exit moves the files, which OneDrive syncs. Icons return to the first free spot, not their old one.
+
+### Retest on 2026-12-30: hiding without moving files works
+
+On a healthy Explorer, hiding with notices passed: no freeze, no other icon moved, and hidden icons returned to their exact spots. Details are in `docs/spike-results.md`. The user chose moving files before this result was known, was asked again, and **chose moving files**. Hiding stays a tested alternative.
+
+- **Drawback:** an icon flashes for up to about 60 ms when its file is saved or something else changes on the desktop.
+- **After a crash of Paddock:** nothing is moved or marked. Hidden icons come back when the desktop is refreshed.
+- **To prove before release:** folders and shortcuts, items on the shared desktop, and Explorer restarting while items are hidden.
 
 ## Part 3: Windows 11 menu entries
 

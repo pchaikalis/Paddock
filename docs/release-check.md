@@ -29,6 +29,9 @@ there may land in a private copy.
 14. "New fence" and "New portal" from the desktop menu, with Paddock running and closed.
 15. Classic menu on, answer Yes, then exit Paddock at once: the taskbar comes back.
     Afterwards only the new Explorer runs, and the taskbar and Start menu respond to clicks.
+16. Drag a file, a folder and a shortcut from the desktop to a fence: each leaves the desktop. Remove
+    one, delete the fence, turn the setting off, exit: each time they return. Repeat with a file open
+    in a program, with a new file of the same name on the desktop, and after ending Paddock by force.
 
 ## Results, 30 December 2026
 
@@ -68,3 +71,13 @@ Measured with five fences, both features on: 2.9 MB private memory; 16 ms of CPU
 seconds. Memory was level after 50 openings of a fence. Each
 opening of the settings window adds about 13 KB, slowing down over 60 openings. Handles, GDI and USER
 objects did not build up in either.
+
+### Desktop items in fences
+
+| Check | Result |
+|---|---|
+| 16 | Pass with text files dragged from a real desktop held by OneDrive. The file left within 50 ms, its icon within about 1 s. Folders were only tested by unit tests; shortcuts, sign-out and other devices were not checked |
+
+Repeated after the review for lost files, with the same limits, and with a shortcut. Also passed: a copy
+saved next to an item returns at exit, and items return when the settings lost their record. A desktop
+on another drive, two PCs sharing a desktop and similar Greek names were only tested by unit tests.

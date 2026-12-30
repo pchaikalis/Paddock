@@ -9,5 +9,6 @@ pub mod layout;
 pub mod model;
 pub mod portal;
 pub mod presence;
+pub mod shelf;
 pub mod store;
 pub mod win;

@@ -37,7 +37,10 @@ A second trial, on all three monitors (100 % and 125 %):
 
 So the shape is read again until the buttons are still. A change only in the tray sends no notice that was seen; for that, the taskbar is also read every 15 seconds.
 
-Not tried yet: a taskbar at another edge, one that hides itself, restarting Explorer.
+A taskbar at another edge works the same way. One that hides itself leaves a strip of 2 pixels on the screen, which a
+shape would cut away. So while any part of the taskbar is off the screen, all that is on it stays visible.
+
+Not tried yet: restarting Explorer.
 
 ## Approaches
 

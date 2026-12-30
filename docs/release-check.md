@@ -138,7 +138,10 @@ Tried with a separate copy of the program that has no access to desktop items.
 | 21, layouts | Pass on three monitors, one at 125 %. With 42 more programs open, the button for more programs is inside the Dock |
 | 21, clicks | Pass with a prototype of the same shapes: Start, tray arrow, clock and a button's menu. Previews were not looked at |
 | 21, undoing | Pass after exit, after ending it by force and starting again, also with the layout turned off meanwhile, and after a crash. An alignment chosen meanwhile stays |
-| Not checked | Restarting Explorer, other edges, a taskbar that hides itself, changing the scaling, Widgets (unit test only), the uninstaller (unit test for the alignment only), a hanging Explorer |
+| 21, hiding itself | Pass on the main monitor after a fix: pointing at any place along the edge brings it up, and the layout returns once it is in place |
+| 21, other edges | Pass for Dock and Clear at the left, top and right on all three monitors, changed while Windows was running. Together with hiding itself: unit test only |
+| 21, scaling | Pass: one monitor from 100 % to the next step and back, with Dock and Clear running |
+| Not checked | Restarting Explorer, Widgets (unit test only), the uninstaller (unit test for the alignment only), a hanging Explorer |
 
 Measured side by side over 10 minutes while the PC was in use and 42 programs were opened: 3.35 MB private memory with Dock
 and 1.98 MB with it off, without fences. 1.6 s of processor time with Dock (0.3 % of one core), 0.05 s without. No

@@ -1,0 +1,454 @@
+//! Shapes the Windows taskbar from outside: which parts of it show, and how solid it is. Nothing
+//! runs inside Explorer. A thread reads where the buttons are and follows them; it exists only
+//! while a layout is on. See docs/superpowers/specs/2026-12-30-taskbar-design.md.
+
+use super::worker::{Done, Outbox};
+use crate::layout::Rect;
+use crate::taskbar::{Adjust, Cut, Layout, Shape, cut, during};
+use std::cell::Cell;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{Interface, Result, w};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wanted {
+    pub layout: Layout,
+    pub adjust: Adjust,
+}
+
+enum Ask {
+    Set(Wanted),
+    /// Explorer has started again, or monitors or scaling changed.
+    Again,
+    End(Sender<()>),
+}
+
+/// Keeps the taskbars in the wanted look. They are normal again after `stop`.
+pub struct Bars {
+    asks: Sender<Ask>,
+    wake: OwnedHandle,
+}
+
+/// Buttons slide to their places. They are read this often until they are still.
+const STEP: u32 = 60;
+/// A change in the tray alone sends no notice.
+const LOOK_AGAIN: u32 = 15_000;
+/// The first answers about the buttons can be empty. After this time they count.
+const PATIENCE: Duration = Duration::from_secs(3);
+
+/// This run made the taskbars see-through, so that is ours to undo.
+static LAYERED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static CHANGED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn event(h: &OwnedHandle) -> HANDLE {
+    HANDLE(h.as_raw_handle())
+}
+
+impl Bars {
+    pub fn start(w: Wanted, out: Outbox) -> Option<Bars> {
+        let wake = unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, false, false, None).ok()?.0) };
+        let theirs = wake.try_clone().ok()?;
+        let (asks, rx) = channel();
+        std::thread::Builder::new().stack_size(256 * 1024).spawn(move || run(w, rx, theirs, out)).ok()?;
+        Some(Bars { asks, wake })
+    }
+
+    fn ask(&self, a: Ask) {
+        let _ = self.asks.send(a);
+        unsafe {
+            let _ = SetEvent(event(&self.wake));
+        }
+    }
+
+    pub fn set(&self, w: Wanted) {
+        self.ask(Ask::Set(w));
+    }
+
+    pub fn look_again(&self) {
+        self.ask(Ask::Again);
+    }
+
+    /// Undoes everything, then ends.
+    pub fn stop(self) {
+        let (tx, rx) = channel();
+        self.ask(Ask::End(tx));
+        // Not forever: Explorer may hang.
+        let _ = rx.recv_timeout(Duration::from_secs(2));
+    }
+}
+
+/// The normal taskbar, on every monitor. Safe at any time, also while panicking. `was_killed`: an
+/// earlier run may have left it see-through.
+pub fn restore(was_killed: bool) {
+    let layered = LAYERED.swap(false, Ordering::Relaxed) || was_killed;
+    for h in taskbars() {
+        // Changing a window waits for its owner.
+        if unsafe { IsHungAppWindow(h) }.as_bool() {
+            continue;
+        }
+        show(h, &[]);
+        if layered {
+            set_solid(h);
+        }
+    }
+}
+
+/// The main one first.
+fn taskbars() -> Vec<HWND> {
+    let mut all = Vec::new();
+    unsafe {
+        all.extend(FindWindowW(w!("Shell_TrayWnd"), None).ok());
+        let mut last = None;
+        while let Ok(h) = FindWindowExW(None, last, w!("Shell_SecondaryTrayWnd"), None) {
+            all.push(h);
+            last = Some(h);
+        }
+    }
+    all
+}
+
+fn place(h: HWND) -> RECT {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(h, &mut r);
+    }
+    r
+}
+
+/// The rectangle around what shows of a window.
+fn visible_box(h: HWND) -> RECT {
+    let mut r = RECT::default();
+    unsafe {
+        GetWindowRgnBox(h, &mut r);
+    }
+    r
+}
+
+/// Only these parts of the taskbar, or all of it if there are none. Windows itself keeps a region
+/// of the window's size there, so "all" is that and not "no region".
+fn show(h: HWND, shapes: &[Shape]) {
+    unsafe {
+        let all = if shapes.is_empty() {
+            let r = place(h);
+            CreateRectRgn(0, 0, r.right - r.left, r.bottom - r.top)
+        } else {
+            let all = CreateRectRgn(0, 0, 0, 0);
+            for Shape { rect: r, radius } in shapes {
+                // Windows leaves out the last row and column.
+                let one = CreateRoundRectRgn(r.x, r.y, r.x + r.w + 1, r.y + r.h + 1, radius * 2, radius * 2);
+                CombineRgn(Some(all), Some(all), Some(one), RGN_OR);
+                let _ = DeleteObject(one.into());
+            }
+            all
+        };
+        // From here on the region belongs to Windows, unless it was refused.
+        if SetWindowRgn(h, Some(all), true) == 0 {
+            let _ = DeleteObject(all.into());
+        }
+    }
+}
+
+fn set_opacity(h: HWND, percent: u32) {
+    unsafe {
+        let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        if percent >= 100 {
+            if LAYERED.load(Ordering::Relaxed) {
+                set_solid(h);
+            }
+            return;
+        }
+        if style & WS_EX_LAYERED.0 as isize == 0 {
+            LAYERED.store(true, Ordering::Relaxed);
+            SetWindowLongPtrW(h, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+        }
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), (255 * percent / 100) as u8, LWA_ALPHA);
+    }
+}
+
+fn set_solid(h: HWND) {
+    unsafe {
+        let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        if style & WS_EX_LAYERED.0 as isize != 0 {
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+            SetWindowLongPtrW(h, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
+        }
+    }
+}
+
+unsafe extern "system" fn on_change(_: HWINEVENTHOOK, _: u32, _: HWND, object: i32, _: i32, _: u32, _: u32) {
+    if object != OBJID_CURSOR.0 {
+        CHANGED.set(true);
+    }
+}
+
+/// Reads the buttons, and gets notices from the thread the taskbars belong to.
+struct Reader {
+    main: HWND,
+    ui: IUIAutomation,
+    all: IUIAutomationCondition,
+    fields: IUIAutomationCacheRequest,
+    hook: HWINEVENTHOOK,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnhookWinEvent(self.hook);
+        }
+    }
+}
+
+impl Reader {
+    fn open(main: HWND) -> Result<Reader> {
+        unsafe {
+            let ui: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+            if let Ok(ui) = ui.cast::<IUIAutomation2>() {
+                // A hanging Explorer must not hold this up for long.
+                let _ = ui.SetConnectionTimeout(1000);
+                let _ = ui.SetTransactionTimeout(1000);
+            }
+            let fields = ui.CreateCacheRequest()?;
+            for p in [UIA_BoundingRectanglePropertyId, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId] {
+                fields.AddProperty(p)?;
+            }
+            let all = ui.CreateTrueCondition()?;
+            let mut pid = 0;
+            let thread = GetWindowThreadProcessId(main, Some(&mut pid));
+            let hook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(on_change), pid, thread, WINEVENT_OUTOFCONTEXT);
+            Ok(Reader { main, ui, all, fields, hook })
+        }
+    }
+
+    /// The program buttons and the tray of a taskbar at `at`, inside its window.
+    fn buttons(&self, h: HWND, at: &RECT) -> Result<(Vec<Rect>, Vec<Rect>)> {
+        let (mut apps, mut tray) = (Vec::new(), Vec::new());
+        unsafe {
+            let found = self.ui.ElementFromHandle(h)?.FindAllBuildCache(TreeScope_Descendants, &self.all, &self.fields)?;
+            for i in 0..found.Length()? {
+                let e = found.GetElement(i)?;
+                let r = e.CachedBoundingRectangle()?;
+                let id = String::from_utf16_lossy(&e.CachedAutomationId()?);
+                let list = if matches!(id.as_str(), "StartButton" | "TaskViewButton" | "SearchButton" | "WidgetsButton") || id.starts_with("Appid") {
+                    &mut apps
+                } else if String::from_utf16_lossy(&e.CachedClassName()?).starts_with("SystemTray.") {
+                    &mut tray
+                } else {
+                    continue;
+                };
+                if r.right > r.left {
+                    list.push(Rect { x: r.left - at.left, y: r.top - at.top, w: r.right - r.left, h: r.bottom - r.top });
+                }
+            }
+        }
+        Ok((apps, tray))
+    }
+}
+
+struct Bar {
+    h: HWND,
+    /// The last answer. The buttons are still when it comes twice.
+    seen: Option<Cut>,
+    /// What shows now, and the box around it as Windows tells it.
+    shown: Vec<Shape>,
+    shown_box: RECT,
+    unknown_since: Option<Instant>,
+}
+
+struct Worker {
+    wanted: Wanted,
+    bars: Vec<Bar>,
+    reader: Option<Reader>,
+    supported: bool,
+    out: Outbox,
+}
+
+impl Worker {
+    /// Brings all taskbars up to date. True if they have to be looked at again soon.
+    fn check(&mut self) -> bool {
+        let found = taskbars();
+        if !found.iter().eq(self.bars.iter().map(|b| &b.h)) {
+            let mut old = std::mem::take(&mut self.bars);
+            self.bars = found.iter().map(|h| match old.iter().position(|b| b.h == *h) {
+                Some(i) => old.swap_remove(i),
+                None => Bar { h: *h, seen: None, shown: Vec::new(), shown_box: visible_box(*h), unknown_since: None },
+            }).collect();
+        }
+        if self.reader.as_ref().map(|r| r.main) != found.first().copied() {
+            self.reader = found.first().and_then(|h| Reader::open(*h).ok());
+        }
+        let mut again = false;
+        for i in 0..self.bars.len() {
+            again |= self.check_bar(i);
+        }
+        let supported = self.bars.first().is_none_or(|b| b.unknown_since.is_none_or(|t| t.elapsed() < PATIENCE));
+        if supported != self.supported {
+            self.supported = supported;
+            self.out.send(Done::Taskbar { supported });
+        }
+        again
+    }
+
+    fn check_bar(&mut self, i: usize) -> bool {
+        let Wanted { layout, adjust } = self.wanted;
+        let bar = &mut self.bars[i];
+        if unsafe { IsHungAppWindow(bar.h) }.as_bool() {
+            return true;
+        }
+        let at = place(bar.h);
+        let size = (at.right - at.left, at.bottom - at.top);
+        let (apps, tray) = match &self.reader {
+            Some(r) if layout != Layout::Classic => r.buttons(bar.h, &at).unwrap_or_default(),
+            _ => Default::default(),
+        };
+        // One that hides itself is on its way, so the places do not belong together.
+        if place(bar.h) != at {
+            return true;
+        }
+        set_opacity(bar.h, adjust.opacity);
+        let new = cut(layout, &adjust, size, &apps, &tray, unsafe { GetDpiForWindow(bar.h) });
+        if new == Cut::Unknown {
+            let since = *bar.unknown_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < PATIENCE {
+                return true;
+            }
+        } else {
+            bar.unknown_since = None;
+        }
+        let still = bar.seen.as_ref() == Some(&new);
+        let shapes = match &new {
+            Cut::Shapes(s) => s.clone(),
+            Cut::Whole | Cut::Unknown => Vec::new(),
+        };
+        let shapes = match &bar.seen {
+            Some(Cut::Shapes(old)) if !still && !shapes.is_empty() => during(old, &shapes),
+            _ => shapes,
+        };
+        bar.seen = Some(new);
+        // Setting a shape causes notices, so only when something is different.
+        if shapes != bar.shown || visible_box(bar.h) != bar.shown_box {
+            show(bar.h, &shapes);
+            bar.shown_box = visible_box(bar.h);
+            bar.shown = shapes;
+        }
+        !still
+    }
+}
+
+/// Waits for the event, a message or the time, and handles the messages.
+fn wait(wake: &OwnedHandle, ms: u32) {
+    unsafe {
+        MsgWaitForMultipleObjects(Some(&[event(wake)]), false, ms, QS_ALLINPUT);
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn run(wanted: Wanted, asks: Receiver<Ask>, wake: OwnedHandle, out: Outbox) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let mut w = Worker { wanted, bars: Vec::new(), reader: None, supported: true, out };
+    let mut done = None;
+    'run: loop {
+        CHANGED.set(false);
+        let again = w.check();
+        let from = Instant::now();
+        loop {
+            match asks.try_recv() {
+                Ok(Ask::Set(wanted)) => {
+                    w.wanted = wanted;
+                    CHANGED.set(true);
+                }
+                Ok(Ask::Again) => CHANGED.set(true),
+                Ok(Ask::End(tx)) => {
+                    done = Some(tx);
+                    break 'run;
+                }
+                Err(TryRecvError::Disconnected) => break 'run,
+                Err(TryRecvError::Empty) => {
+                    let ms = if again || CHANGED.get() { STEP } else { LOOK_AGAIN };
+                    let left = ms.saturating_sub(from.elapsed().as_millis() as u32);
+                    if left == 0 {
+                        break;
+                    }
+                    wait(&wake, left);
+                }
+            }
+        }
+    }
+    drop(w);
+    restore(false);
+    if let Some(tx) = done {
+        let _ = tx.send(());
+    }
+    unsafe { CoUninitialize() };
+}
+
+/// These change the real taskbar for a moment: `cargo test -- --ignored taskbar`.
+#[cfg(test)]
+mod tests {
+    use super::super::Notify;
+    use super::*;
+    use std::sync::Mutex;
+
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    fn now() -> Vec<(RECT, isize)> {
+        taskbars().into_iter().map(|h| (visible_box(h), unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) })).collect()
+    }
+
+    /// As the program itself is, through its manifest. For all threads.
+    fn aware() {
+        use windows::Win32::UI::HiDpi::*;
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn restoring_twice_is_harmless() {
+        let _one = ONE_AT_A_TIME.lock();
+        aware();
+        let before = now();
+        restore(true);
+        restore(true);
+        assert_eq!(now(), before);
+    }
+
+    #[test]
+    #[ignore]
+    fn starting_and_stopping_leaves_the_taskbar_as_it_was() {
+        let _one = ONE_AT_A_TIME.lock();
+        aware();
+        let before = now();
+        assert!(!before.is_empty());
+        let (tx, rx) = channel();
+        let adjust = Adjust { opacity: 80, ..Default::default() };
+        let bars = Bars::start(Wanted { layout: Layout::Dock, adjust }, Outbox { tx, notify: Notify::new(HWND::default()) }).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        let shaped = now();
+        bars.set(Wanted { layout: Layout::Classic, adjust: Adjust { opacity: 100, ..adjust } });
+        std::thread::sleep(Duration::from_millis(500));
+        let classic = now();
+        bars.stop();
+        assert_eq!(now(), before);
+        assert_eq!(classic, before);
+        assert!(shaped.iter().zip(&before).all(|(s, b)| s.0 != b.0 && s.1 != b.1), "{shaped:?}");
+        assert!(rx.try_recv().is_err(), "it said that the taskbar is not supported");
+    }
+}

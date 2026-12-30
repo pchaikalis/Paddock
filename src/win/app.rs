@@ -1511,6 +1511,7 @@ impl App {
                 hiding::set_spot(&mut self.settings, &target, spot);
                 self.save_soon();
             }
+            Done::Taskbar { .. } => {}
             Done::Spot { .. } | Done::Picked(_) | Done::Colored { .. } | Done::MenuClosed { .. } | Done::ItemMenu { .. } => {}
         }
     }

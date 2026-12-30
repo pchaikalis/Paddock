@@ -28,6 +28,7 @@ there may land in a private copy.
     open under its menu, an item menu, a rename box, a drag and a file dragged from Explorer.
 14. "New fence" and "New portal" from the desktop menu, with Paddock running and closed.
 15. Classic menu on, answer Yes, then exit Paddock at once: the taskbar comes back.
+    Afterwards only the new Explorer runs, and the taskbar and Start menu respond to clicks.
 
 ## Results, 30 December 2026
 
@@ -58,10 +59,10 @@ Measured with three shortcut fences and two portals, 50 items:
 
 | Check | Result |
 |---|---|
-| 12 | Pass, except: the classic menu switch was not checked to the end, and different scaling was not checked |
+| 12 | Pass, except: different scaling was not checked |
 | 13 | Pass. The fence also closes while a Properties window opened from it stays open |
 | 14 | Pass for the commands themselves; the entries were not yet clicked in Explorer |
-| 15 | Not checked. An earlier build left the user without a taskbar for about half a minute; the exit now waits for Explorer |
+| 15 | Pass, on and off again, about 2 s each: the old Explorer ended, the taskbar answered, and icons kept their spots. Ending an Explorer that stays behind was tested only with a stand-in program |
 
 Measured with five fences, both features on: 2.9 MB private memory; 16 ms of CPU in 20 idle
 seconds. Memory was level after 50 openings of a fence. Each

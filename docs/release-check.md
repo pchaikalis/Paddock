@@ -43,6 +43,11 @@ there may land in a private copy.
     the setting off, exit: each time it returns to its spot. End Paddock by force, press F5: it returns.
 20. Ctrl + wheel over a shortcut fence and a portal, also at the bottom of the screen: icons grow and shrink, the first
     visible items stay in view, and the size survives a restart. The wheel alone still scrolls. Repeat with a touchpad.
+21. Taskbar, for each layout: open and close programs until Windows shows its button for more programs. Start, the
+    tray arrow, the clock, a button's menu and previews open. Repeat on every monitor, with other scaling, with Widgets
+    on, with the taskbar at another edge and with one that hides itself. Restart Explorer. Turn it off, exit, end
+    Paddock by force and start it again, uninstall: each time the taskbar is normal. Change the alignment in Windows
+    while Classic is on, then exit: it stays.
 
 ## Results, 30 December 2026
 
@@ -123,6 +128,22 @@ Measured with one hidden icon: 3.2 MB private memory (2.7 MB without), no CPU in
 Light and high contrast were looked at in a test build that pretends them. Windows' accessibility
 interface gives the right name, kind and state for every control that was asked. Memory 3.7 MB with 12
 openings of the settings window, and GDI and USER objects did not build up.
+
+### Taskbar layouts
+
+Tried with a separate copy of the program that has no access to desktop items.
+
+| Check | Result |
+|---|---|
+| 21, layouts | Pass on three monitors, one at 125 %. With 42 more programs open, the button for more programs is inside the Dock |
+| 21, clicks | Pass with a prototype of the same shapes: Start, tray arrow, clock and a button's menu. Previews were not looked at |
+| 21, undoing | Pass after exit, after ending it by force and starting again, also with the layout turned off meanwhile, and after a crash. An alignment chosen meanwhile stays |
+| Not checked | Restarting Explorer, other edges, a taskbar that hides itself, changing the scaling, Widgets (unit test only), the uninstaller (unit test for the alignment only), a hanging Explorer |
+
+Measured side by side over 10 minutes while the PC was in use and 42 programs were opened: 3.35 MB private memory with Dock
+and 1.98 MB with it off, without fences. 1.6 s of processor time with Dock (0.3 % of one core), 0.05 s without. No
+processor time in 8 idle seconds. Handles did not build up. The settings page was looked at in light, dark and
+a pretended high contrast, at 100 % and 125 %. Tab and the arrow keys reach everything. Narrator was not used.
 
 ### Installer
 

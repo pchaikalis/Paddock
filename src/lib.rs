@@ -1,6 +1,10 @@
 //! Paddock: lightweight desktop fences for Windows 11.
 //! Plain modules here hold the decisions and are unit tested; `win` talks to Windows.
 
+pub mod classic_menu;
+pub mod desktop_state;
+pub mod items;
 pub mod layout;
 pub mod model;
+pub mod portal;
 pub mod store;

@@ -1,6 +1,7 @@
 //! Everything that talks to Windows. Kept thin: decisions live in the plain modules.
 
 pub mod app;
+pub mod customize_window;
 pub mod desktop;
 pub mod drop_target;
 pub mod editor;

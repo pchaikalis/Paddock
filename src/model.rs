@@ -1,6 +1,7 @@
 //! Settings and fence types, as saved on disk.
 
 use crate::items::same_path;
+use crate::style::Style;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,6 +57,11 @@ pub struct Fence {
     pub placement: Placement,
     #[serde(default)]
     pub rolled_up: bool,
+    /// Attached to the bottom of the screen: the title is at its lower edge.
+    #[serde(default)]
+    pub at_bottom: bool,
+    #[serde(default)]
+    pub style: Style,
     pub kind: FenceKind,
 }
 
@@ -100,6 +106,7 @@ impl Settings {
     pub fn clamp(&mut self) {
         self.auto_hide_secs = self.auto_hide_secs.clamp(HIDE_SECS.0, HIDE_SECS.1);
         self.auto_hide_percent = self.auto_hide_percent.clamp(HIDE_PERCENT.0, HIDE_PERCENT.1);
+        self.fences.iter_mut().for_each(|f| f.style.clamp());
     }
 
     /// All items in shortcut fences.
@@ -163,7 +170,7 @@ mod tests {
             id,
             title: String::new(),
             placement: Placement { monitor: "A".into(), x: 0, y: 0, w: 320, h: 220 },
-            rolled_up: false,
+            rolled_up: false, at_bottom: false, style: Default::default(),
             kind: FenceKind::Shortcuts { items: vec![] },
         }
     }

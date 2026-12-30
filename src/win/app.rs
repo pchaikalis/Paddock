@@ -7,7 +7,7 @@ use super::settings_window::{Change, Values};
 use super::tray::{self, Command, Tray};
 use super::watcher::Watcher;
 use super::worker::{self, Done, IconJob, Outbox};
-use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_TRAY, WM_WATCH, desktop, drop_target, helper, mouse, registry, relocate, settings_window, wide};
+use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, helper, mouse, registry, relocate, settings_window, wide};
 use crate::classic_menu;
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
@@ -18,6 +18,7 @@ use crate::portal::display_name;
 use crate::presence::{self, Look, Presence, Rules};
 use crate::shelf::{self, Failed, Shelf};
 use crate::store::{self, Loaded};
+use crate::style::Style;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -25,7 +26,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{HDC, InvalidateRect};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{OleInitialize, RevokeDragDrop};
 use windows::Win32::System::SystemInformation::GetTickCount64;
@@ -86,8 +87,8 @@ const ICONS_HIDDEN: &str =
 
 fn message(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let text = wide(text);
-    // Over the settings window, so that nothing in it can be clicked meanwhile.
-    unsafe { MessageBoxW(settings_window::active(), PCWSTR(text.as_ptr()), w!("Paddock"), style | MB_SETFOREGROUND) }
+    // Over the window in use, so that nothing in it can be clicked meanwhile.
+    unsafe { MessageBoxW(settings_window::active().or_else(customize_window::active), PCWSTR(text.as_ptr()), w!("Paddock"), style | MB_SETFOREGROUND) }
 }
 
 struct Icon {
@@ -212,7 +213,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if !settings_window::is_dialog_message(&msg) {
+            if !settings_window::is_dialog_message(&msg) && !customize_window::is_dialog_message(&msg) {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -370,6 +371,7 @@ fn on_done(d: Done) {
         Done::Picked(Some(path)) => {
             with(|a| a.new_portal(path));
         }
+        Done::Colored { fence, button, color } => customize_window::picked(fence, button, color),
         Done::MenuClosed { fence } => {
             with(|a| a.release(fence));
         }
@@ -410,6 +412,7 @@ fn stayed(items: Failed) {
 
 fn quit() {
     settings_window::close();
+    customize_window::close();
     // During a restart, `run` tries again once Explorer is back.
     let stuck = with(App::put_back).unwrap_or_default();
     if !stuck.is_empty() {
@@ -602,6 +605,7 @@ fn fence_menu(id: u64) {
     const RENAME: usize = 1;
     const ROLL: usize = 2;
     const DELETE: usize = 3;
+    const CUSTOMIZE: usize = 4;
     let Some((rolled, by_itself)) = with(|a| {
         a.hold(id);
         (a.rolled(id), a.settings.auto_collapse)
@@ -609,9 +613,9 @@ fn fence_menu(id: u64) {
         return;
     };
     let roll = if rolled { "Unroll" } else { "Roll up" };
-    let mut entries = vec![Some((RENAME, "Rename", false)), Some((ROLL, roll, false)), None, Some((DELETE, "Delete fence", false))];
+    let mut entries = vec![Some((RENAME, "Rename", false)), Some((CUSTOMIZE, "Customize...", false)), Some((ROLL, roll, false)), None, Some((DELETE, "Delete fence", false))];
     if by_itself {
-        entries.remove(1);
+        entries.remove(2);
     }
     match tray::popup(MAIN.get(), &entries) {
         RENAME => {
@@ -620,15 +624,79 @@ fn fence_menu(id: u64) {
                 ask_name(id, r, dpi, title, all, Rename::Fence(id));
             }
         }
+        CUSTOMIZE => customize(id),
         ROLL => {
             with(|a| a.toggle_roll(id));
         }
         DELETE if message("Delete this fence? Your files are kept. Items that came from your desktop go back there, unless another fence shows them too.", MB_YESNO | MB_ICONQUESTION) == IDYES => {
+            if customize_window::fence() == Some(id) {
+                customize_window::close();
+            }
             stayed(with(|a| a.delete_fence(id)).unwrap_or_default());
         }
         _ => {}
     }
     with(|a| a.release(id));
+}
+
+// ---- Customize ----
+
+fn customize(id: u64) {
+    let Some(Some((title, style, r))) = with(|a| {
+        let (f, win) = (a.fence(id)?, a.win(id)?);
+        Some((f.title.clone(), f.style, rect_of(win.hwnd)))
+    }) else {
+        return;
+    };
+    // Open and bright as long as the window is there, or the changes could not be seen.
+    if customize_window::open(id, &title, style, r) {
+        with(|a| a.hold(id));
+    }
+}
+
+/// The Customize window has closed.
+pub fn customized(id: u64) {
+    with(|a| a.release(id));
+}
+
+pub fn restyle(id: u64, style: Style) {
+    with(|a| {
+        if let Some(f) = a.fence_mut(id) {
+            f.style = style;
+            a.paint(id);
+            a.save_soon();
+        }
+    });
+}
+
+/// Gives every fence the look of this one.
+pub fn restyle_all(id: u64) {
+    let Some(Some((style, lost))) = with(|a| {
+        let style = a.fence(id)?.style;
+        let own = |f: &&Fence| f.style != style && f.style != Style::default();
+        Some((style, a.settings.fences.iter().filter(own).count()))
+    }) else {
+        return;
+    };
+    let ask = "Other fences have a look of their own. Replace it?";
+    if lost > 0 && message(ask, MB_YESNO | MB_ICONQUESTION) != IDYES {
+        return;
+    }
+    with(|a| {
+        a.settings.fences.iter_mut().for_each(|f| f.style = style);
+        a.redraw_all();
+        a.save_soon();
+    });
+}
+
+pub fn pick_color(fence: u64, button: i32, now: Style, owner: HWND) {
+    let owner = owner.0 as isize;
+    with(|a| {
+        a.out.run(move || {
+            let current = customize_window::color_of(now, button);
+            Done::Colored { fence, button, color: helper::pick_color(owner, current, [now.back, now.title, now.text]) }
+        })
+    });
 }
 
 fn rename_file(id: u64, target: &str) {
@@ -670,6 +738,10 @@ impl App {
         self.fences.iter_mut().find(|f| f.id == id)
     }
 
+    fn at_bottom(&self, id: u64) -> bool {
+        self.fence(id).is_some_and(|f| f.at_bottom)
+    }
+
     fn is_portal(&self, id: u64) -> bool {
         self.win(id).is_some_and(|f| f.portal.is_some())
     }
@@ -681,7 +753,6 @@ impl App {
         self.update_presence();
         // The share or the rule itself may have changed, not only who is dimmed or open.
         for id in self.fences.iter().map(|f| f.id).collect::<Vec<_>>() {
-            self.show_dim(id);
             self.place(id);
         }
     }
@@ -692,12 +763,6 @@ impl App {
     fn rolled(&self, id: u64) -> bool {
         let look = self.win(id).map_or(Look { dimmed: false, open: false }, |w| w.look);
         presence::rolled(&Rules::of(&self.settings), look, self.fence(id).is_some_and(|f| f.rolled_up))
-    }
-
-    fn show_dim(&self, id: u64) {
-        if let Some(w) = self.win(id) {
-            fw::set_dim(w.hwnd, w.look.dimmed.then_some(self.settings.auto_hide_percent));
-        }
     }
 
     /// Looks at every fence, applies what changed, and sets the timer only if something is due.
@@ -722,7 +787,7 @@ impl App {
             None => stop_timer(T_PRESENCE),
         }
         for id in dim {
-            self.show_dim(id);
+            self.paint(id);
         }
         for (id, hwnd, open) in turn {
             if open {
@@ -934,11 +999,7 @@ impl App {
     // ---- Fences ----
 
     fn placed(&self, f: &Fence) -> Rect {
-        let mut p = f.placement.clone();
-        if self.rolled(f.id) {
-            p.h = TITLE_H;
-        }
-        layout::resolve(&p, &self.monitors)
+        layout::stand(&f.placement, self.rolled(f.id), f.at_bottom, &self.monitors)
     }
 
     fn open_window(&mut self, id: u64) {
@@ -963,6 +1024,7 @@ impl App {
         if is_portal {
             self.open_folder(id);
         }
+        self.paint(id);
         self.update_presence();
     }
 
@@ -973,7 +1035,7 @@ impl App {
         // Each new one a little lower, so they do not hide each other.
         let step = 24 * (self.settings.fences.len() as i32 % 8);
         let placement = Placement { monitor: m.id.clone(), x: 80 + step, y: 80 + step, w: 320, h: 220 };
-        self.settings.fences.push(Fence { id, title, placement, rolled_up: false, kind });
+        self.settings.fences.push(Fence { id, title, placement, rolled_up: false, at_bottom: false, style: Default::default(), kind });
         self.state.hidden = false;
         self.open_window(id);
         self.attach();
@@ -1024,12 +1086,8 @@ impl App {
         if win.drag.is_some() {
             return;
         }
-        let (r, h) = (self.placed(f), win.hwnd);
-        unsafe {
-            let _ = SetWindowPos(h, None, r.x, r.y, r.w, r.h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        }
-        self.clamp_scroll(id);
-        self.redraw(id);
+        let r = self.placed(f);
+        self.paint_at(id, r);
     }
 
     /// Stored placements stay as they are: a fence returns when its monitor does.
@@ -1065,7 +1123,7 @@ impl App {
     fn title_box(&self, id: u64) -> Option<(Rect, u32, String)> {
         let (f, win) = (self.fence(id)?, self.win(id)?);
         let (r, dpi) = (rect_of(win.hwnd), self.dpi(win));
-        Some((Rect { h: scale(TITLE_H, dpi), ..r }, dpi, f.title.clone()))
+        Some((Rect { y: r.y + layout::title_top(r.h, dpi, f.at_bottom), h: scale(TITLE_H, dpi), ..r }, dpi, f.title.clone()))
     }
 
     fn label_box(&self, id: u64, target: &str) -> Option<(Rect, u32)> {
@@ -1075,7 +1133,7 @@ impl App {
         let index = (0..grid.count).find(|i| self.target(id, *i).is_some_and(|t| t == target))?;
         let c = grid.cell(index);
         let w = scale(200, dpi).max(c.w);
-        let y = r.y + scale(TITLE_H + 56, dpi) + c.y;
+        let y = r.y + layout::body_top(dpi, self.at_bottom(id)) + scale(56, dpi) + c.y;
         Some((Rect { x: r.x + c.x + (c.w - w) / 2, y, w, h: scale(24, dpi) }, dpi))
     }
 
@@ -1086,8 +1144,13 @@ impl App {
     }
 
     fn grid(&self, id: u64) -> Option<Grid> {
+        self.grid_in(id, rect_of(self.win(id)?.hwnd))
+    }
+
+    /// The grid if the window were at `r`.
+    fn grid_in(&self, id: u64, r: Rect) -> Option<Grid> {
         let (f, win) = (self.fence(id)?, self.win(id)?);
-        let (r, dpi) = (rect_of(win.hwnd), self.dpi(win));
+        let dpi = self.dpi(win);
         let count = match (&win.portal, &f.kind) {
             (Some(p), _) => p.entries.len(),
             (None, FenceKind::Shortcuts { items }) => items.len(),
@@ -1110,7 +1173,7 @@ impl App {
             return None;
         }
         let grid = self.grid(id)?;
-        grid.hit(x, y - scale(TITLE_H, grid.dpi))
+        grid.hit(x, y - layout::body_top(grid.dpi, self.at_bottom(id)))
     }
 
     fn item_at(&self, id: u64, x: i32, y: i32) -> Option<String> {
@@ -1220,8 +1283,17 @@ impl App {
         }
     }
 
-    pub fn paint(&mut self, id: u64, dc: HDC) {
-        let Some(grid) = self.grid(id) else { return };
+    /// Draws the fence where it is.
+    pub fn paint(&mut self, id: u64) {
+        if let Some(r) = self.win(id).map(|w| rect_of(w.hwnd)) {
+            self.paint_at(id, r);
+        }
+    }
+
+    /// Moves the fence to `r` and draws it, in one step, so nothing flashes in the wrong place.
+    fn paint_at(&mut self, id: u64, r: Rect) {
+        self.clamp_scroll_in(id, r);
+        let Some(grid) = self.grid_in(id, r) else { return };
         let px = scale(layout::ICON, grid.dpi);
         self.clock += 1;
         let clock = self.clock;
@@ -1279,9 +1351,13 @@ impl App {
             hover: win.hover,
             marker: win.marker,
             message: text,
+            style: f.style,
+            at_bottom: f.at_bottom,
+            title_top: layout::title_top(r.h, grid.dpi, f.at_bottom),
+            body_top: layout::body_top(grid.dpi, f.at_bottom),
         };
-        let r = rect_of(win.hwnd);
-        paint::paint_fence(dc, r.w, r.h, &view);
+        let percent = if win.look.dimmed { self.settings.auto_hide_percent } else { 100 };
+        paint::show(win.hwnd, r, &view, (255 * percent / 100) as u8);
     }
 
     /// Lets go of the icons unused for longest, but never of one that is on screen.
@@ -1333,7 +1409,7 @@ impl App {
                 }
                 self.release(fence);
             }
-            Done::Picked(_) | Done::MenuClosed { .. } | Done::ItemMenu { .. } => {}
+            Done::Picked(_) | Done::Colored { .. } | Done::MenuClosed { .. } | Done::ItemMenu { .. } => {}
         }
     }
 
@@ -1347,7 +1423,7 @@ impl App {
         let win = self.win(id)?;
         let r = rect_of(win.hwnd);
         let back = win.portal.as_ref().is_some_and(|p| !p.nav.at_root());
-        Some(layout::zone(x, y, r.w, r.h, self.dpi(win), back, self.rolled(id), !self.settings.auto_collapse))
+        Some(layout::zone(x, y, r.w, r.h, self.dpi(win), back, self.rolled(id), !self.settings.auto_collapse, self.at_bottom(id)))
     }
 
     pub fn mouse_down(&mut self, id: u64, (x, y): (i32, i32)) {
@@ -1378,6 +1454,7 @@ impl App {
         }
         let hover = self.index_at(id, x, y);
         let Some(grid) = self.grid(id) else { return };
+        let body = layout::body_top(grid.dpi, self.at_bottom(id));
         let now = message_cursor();
         let Some(win) = self.win_mut(id) else { return };
         let delta = |start: (i32, i32)| (now.0 - start.0, now.1 - start.1);
@@ -1396,7 +1473,7 @@ impl App {
             Some(Drag::Item { start, index, moving }) => {
                 if moving || fw::is_drag(start, now, grid.dpi) {
                     let inside = x >= 0 && x < grid.width && y >= 0 && y < grid.height + scale(TITLE_H, grid.dpi);
-                    let marker = inside.then(|| grid.insert_index(x, y - scale(TITLE_H, grid.dpi)));
+                    let marker = inside.then(|| grid.insert_index(x, y - body));
                     win.drag = Some(Drag::Item { start, index, moving: true });
                     if win.marker != marker {
                         win.marker = marker;
@@ -1410,10 +1487,13 @@ impl App {
                 return;
             }
         };
-        unsafe {
-            let _ = SetWindowPos(hwnd, None, to.x, to.y, to.w, to.h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        if matches!(drag, Some(Drag::Size { .. })) {
+            self.paint_at(id, to);
+            return;
         }
-        self.clamp_scroll(id);
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, to.x, to.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
     }
 
     pub fn mouse_up(&mut self, id: u64, at: (i32, i32)) {
@@ -1461,7 +1541,12 @@ impl App {
             return;
         }
         let new = layout::capture(r, &self.monitors);
+        let bottom = layout::reaches_bottom(r, &self.monitors);
         let Some(f) = self.fence_mut(id) else { return };
+        // Resizing is not a request to attach it, or to let it go.
+        if edges.is_none() {
+            f.at_bottom = bottom;
+        }
         let old = &f.placement;
         let (w, h) = layout::stored_size(edges, (old.w, old.h), (new.w, new.h));
         f.placement = Placement { w, h, ..new };
@@ -1522,10 +1607,16 @@ impl App {
     }
 
     fn clamp_scroll(&mut self, id: u64) {
+        if let Some(r) = self.win(id).map(|w| rect_of(w.hwnd)) {
+            self.clamp_scroll_in(id, r);
+        }
+    }
+
+    fn clamp_scroll_in(&mut self, id: u64, r: Rect) {
         if self.rolled(id) {
             return;
         }
-        let Some(max) = self.grid(id).map(|g| g.max_scroll()) else { return };
+        let Some(max) = self.grid_in(id, r).map(|g| g.max_scroll()) else { return };
         if let Some(win) = self.win_mut(id) {
             win.scroll = win.scroll.clamp(0, max);
         }

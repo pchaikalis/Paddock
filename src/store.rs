@@ -86,7 +86,7 @@ mod tests {
             id: 1,
             title: "Δουλειά".into(),
             placement: Placement { monitor: "A".into(), x: -5, y: 10, w: 320, h: 220 },
-            rolled_up: true,
+            rolled_up: true, at_bottom: false, style: Default::default(),
             kind: FenceKind::Shortcuts {
                 items: vec![ItemRef::link(format!(r"C:\{}\Τιμολόγιο.pdf", "α".repeat(300)), "Τιμολόγιο".into())],
             },
@@ -101,6 +101,17 @@ mod tests {
         let sub = d.path().join("a").join("b");
         save(&sub, &Settings::default()).unwrap();
         assert!(sub.join(FILE).exists());
+    }
+
+    #[test]
+    fn settings_from_before_styles_get_the_standard_look() {
+        let d = tempfile::tempdir().unwrap();
+        let old = r#"{"version":1,"fences":[{"id":1,"title":"T","placement":{"monitor":"A","x":1,"y":2,"w":3,"h":4},"kind":{"Portal":{"root":"C:"}}},
+            {"id":2,"title":"U","placement":{"monitor":"A","x":1,"y":2,"w":3,"h":4},"style":{"opacity":3,"radius":500},"kind":{"Portal":{"root":"C:"}}}]}"#;
+        fs::write(d.path().join(FILE), old).unwrap();
+        let Loaded::Ok(s) = load(d.path()).unwrap() else { panic!() };
+        assert_eq!((s.fences[0].style, s.fences[0].at_bottom), (Default::default(), false));
+        assert_eq!((s.fences[1].style.opacity, s.fences[1].style.radius), (20, 24));
     }
 
     #[test]

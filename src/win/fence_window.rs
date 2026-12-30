@@ -8,7 +8,6 @@ use crate::portal::{Entry, PortalNav};
 use crate::presence::{Look, Presence};
 use std::path::PathBuf;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -37,9 +36,6 @@ pub struct FenceWin {
     /// Open menus and rename boxes that belong to it.
     pub busy: u32,
 }
-
-/// Opacity of a fence that is not dimmed, of 255.
-const ALPHA: u32 = 230;
 
 #[derive(Clone, Copy)]
 pub enum Drag {
@@ -83,7 +79,7 @@ impl PortalView {
 pub fn register_class() -> Result<()> {
     unsafe {
         let class = WNDCLASSW {
-            style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(proc),
             hInstance: GetModuleHandleW(None)?.into(),
             lpszClassName: CLASS,
@@ -102,18 +98,7 @@ pub fn create(id: u64, r: Rect) -> Result<HWND> {
             None, None, Some(GetModuleHandleW(None)?.into()), None,
         )?;
         SetWindowLongPtrW(h, GWLP_USERDATA, id as isize);
-        SetLayeredWindowAttributes(h, COLORREF(0), ALPHA as u8, LWA_ALPHA)?;
-        let round = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, size_of_val(&round) as u32);
         Ok(h)
-    }
-}
-
-/// `percent` of the normal opacity; None is all of it.
-pub fn set_dim(h: HWND, percent: Option<u32>) {
-    let alpha = ALPHA * percent.unwrap_or(100) / 100;
-    unsafe {
-        let _ = SetLayeredWindowAttributes(h, COLORREF(0), alpha as u8, LWA_ALPHA);
     }
 }
 
@@ -152,9 +137,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
-                let dc = BeginPaint(h, &mut ps);
-                app::with(|a| a.paint(id, dc));
+                BeginPaint(h, &mut ps);
                 let _ = EndPaint(h, &ps);
+                app::with(|a| a.paint(id));
                 return LRESULT(0);
             }
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),

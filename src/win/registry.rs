@@ -16,6 +16,8 @@ const CLSIDS: &str = r"Software\Classes\CLSID";
 const DESKTOP_MENU: &str = r"Software\Classes\DesktopBackground\Shell";
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "Paddock";
+const TASKBAR: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+const ALIGNMENT: &str = "TaskbarAl";
 
 /// Class entries below a key of the current user.
 pub struct HkcuClsids {
@@ -141,13 +143,47 @@ fn set_run_at_start(run: &str, on: bool) -> io::Result<()> {
     if on {
         return set_text(&create(run)?, Some(RUN_NAME), &run_command()?);
     }
-    let key = match open(run, KEY_WRITE) {
+    delete_value(run, RUN_NAME)
+}
+
+/// Not there is fine.
+fn delete_value(path: &str, name: &str) -> io::Result<()> {
+    let key = match open(path, KEY_WRITE) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         k => k?,
     };
-    match unsafe { RegDeleteValueW(key.0, &HSTRING::from(RUN_NAME)) } {
+    match unsafe { RegDeleteValueW(key.0, &HSTRING::from(name)) } {
         ERROR_FILE_NOT_FOUND => Ok(()),
         e => check(e),
+    }
+}
+
+/// Where Windows puts the taskbar buttons: 0 is left, 1 is centered. Often not there.
+pub fn taskbar_alignment() -> Option<u32> {
+    number(TASKBAR, ALIGNMENT)
+}
+
+/// None removes the value. The taskbar follows at once.
+pub fn set_taskbar_alignment(to: Option<u32>) -> io::Result<()> {
+    set_number(TASKBAR, ALIGNMENT, to)?;
+    unsafe {
+        if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            SendMessageTimeoutW(h, WM_SETTINGCHANGE, WPARAM(0), LPARAM(w!("TraySettings").as_ptr() as isize), SMTO_ABORTIFHUNG, 1000, None);
+        }
+    }
+    Ok(())
+}
+
+fn number(path: &str, name: &str) -> Option<u32> {
+    let (mut v, mut size) = (0u32, 4u32);
+    let (path, name) = (HSTRING::from(path), HSTRING::from(name));
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, &path, &name, RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as *mut _), Some(&mut size)) }.is_ok().then_some(v)
+}
+
+fn set_number(path: &str, name: &str, to: Option<u32>) -> io::Result<()> {
+    match to {
+        Some(v) => check(unsafe { RegSetValueExW(create(path)?.0, &HSTRING::from(name), None, REG_DWORD, Some(&v.to_le_bytes())) }),
+        None => delete_value(path, name),
     }
 }
 
@@ -403,6 +439,23 @@ mod tests {
         set_run_at_start(&s.0.root, false).unwrap();
         assert!(!runs_at_start(&s.0.root));
         set_run_at_start(&s.0.root, false).unwrap(); // already off
+    }
+
+    #[test]
+    fn a_number_is_written_and_removed() {
+        let s = Scratch::new("number");
+        let root = &s.0.root;
+        assert_eq!(number(root, "a"), None);
+        set_number(root, "a", None).unwrap(); // not even the key is there
+        set_number(root, "a", Some(0)).unwrap();
+        assert_eq!(number(root, "a"), Some(0));
+        set_number(root, "a", Some(1)).unwrap();
+        assert_eq!(number(root, "a"), Some(1));
+        set_number(root, "a", None).unwrap();
+        assert_eq!(number(root, "a"), None);
+        set_number(root, "a", None).unwrap(); // already gone
+        set_text(&create(root).unwrap(), Some("a"), "text").unwrap();
+        assert_eq!(number(root, "a"), None);
     }
 
     #[test]

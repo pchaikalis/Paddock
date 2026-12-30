@@ -7,7 +7,7 @@ use super::settings_window::{Change, Values};
 use super::tray::{self, Command, Tray};
 use super::watcher::Watcher;
 use super::worker::{self, Done, IconJob, Outbox};
-use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, helper, mouse, registry, relocate, settings_window, veil::{self, Veil}, wide};
+use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, helper, mouse, registry, relocate, settings_window, taskbar::{self, Bars, Wanted}, veil::{self, Veil}, wide};
 use crate::classic_menu;
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
@@ -19,6 +19,7 @@ use crate::presence::{self, Look, Presence, Rules};
 use crate::shelf::{self, Failed, Shelf};
 use crate::store::{self, Loaded};
 use crate::style::Style;
+use crate::taskbar::{Alignment, Layout, enter_classic, leave_classic};
 use crate::veil as hiding;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -110,6 +111,11 @@ pub struct App {
     /// From the first time an icon on the shared desktop is hidden.
     veil: Option<Veil>,
     veiled: Vec<hiding::Veiled>,
+    /// Only while the taskbar is customized.
+    bars: Option<Bars>,
+    /// The buttons of the taskbar were moved to the left, or were there already.
+    aligned: bool,
+    taskbar_supported: bool,
     tray: Tray,
     fences: Vec<FenceWin>,
     monitors: Vec<Monitor>,
@@ -175,6 +181,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
         std::panic::set_hook(Box::new(|_| {
             desktop::restore_icons();
             veil::reveal();
+            taskbar::restore(false);
         }));
         let main = create_main()?;
         MAIN.set(main);
@@ -203,6 +210,9 @@ pub fn run(first: Option<Action>) -> Result<()> {
             shared_desktop: relocate::shared_desktop(),
             veil: None,
             veiled: Vec::new(),
+            bars: None,
+            aligned: false,
+            taskbar_supported: true,
         };
         if let Some(b) = backup {
             let name = b.file_name().unwrap_or_default().to_string_lossy();
@@ -215,6 +225,11 @@ pub fn run(first: Option<Action>) -> Result<()> {
         app.attach();
         app.check_missing(None);
         app.update_veil();
+        if app.settings.taskbar.on {
+            // The last run may have been killed.
+            taskbar::restore(true);
+        }
+        app.update_taskbar();
         if app.settings.move_items && !std::mem::replace(&mut app.settings.asked_to_hide, true) {
             app.save_soon();
             Notify::new(main).post(WM_ASK, 0, 0);
@@ -332,6 +347,9 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     a.tray.add();
                     if let Some(v) = &a.veil {
                         v.explorer_started();
+                    }
+                    if let Some(b) = &a.bars {
+                        b.look_again();
                     }
                     a.attach();
                 });
@@ -1037,6 +1055,7 @@ impl App {
         // First, because Windows allows only a few seconds at sign-out.
         self.save_now();
         self.put_back();
+        self.release_taskbar();
         let start = Instant::now();
         while !desktop::restore_icons() {
             if start.elapsed() > Duration::from_secs(2) {
@@ -1154,6 +1173,70 @@ impl App {
         self.monitors = monitors;
         for id in self.fences.iter().map(|f| f.id).collect::<Vec<_>>() {
             self.place(id);
+        }
+        if let Some(b) = &self.bars {
+            b.look_again();
+        }
+    }
+
+    // ---- The taskbar ----
+
+    /// Makes it look as the settings say.
+    fn update_taskbar(&mut self) {
+        let t = &self.settings.taskbar;
+        if !t.on {
+            self.release_taskbar();
+            return;
+        }
+        let w = Wanted { layout: t.layout, adjust: t.now() };
+        self.align_taskbar(w.layout == Layout::Classic);
+        match &self.bars {
+            Some(b) => b.set(w),
+            None => self.bars = Bars::start(w, self.out.clone()),
+        }
+    }
+
+    /// The normal taskbar. The setting stays.
+    fn release_taskbar(&mut self) {
+        if let Some(b) = self.bars.take() {
+            b.stop();
+        }
+        self.taskbar_supported = true;
+        self.align_taskbar(false);
+    }
+
+    /// Moves the buttons to the left, or gives the earlier alignment back. Only when that changes:
+    /// what the user chooses in Windows meanwhile stays.
+    fn align_taskbar(&mut self, left: bool) {
+        let before = self.settings.taskbar.alignment_before;
+        if left == self.aligned && (left || before.is_none()) {
+            return;
+        }
+        let current = registry::taskbar_alignment();
+        let known = &mut self.settings.taskbar.alignment_before;
+        let what = if left { enter_classic(current, known) } else { leave_classic(current, known) };
+        let changed = *known != before;
+        // On disk first, so that the next start can undo it after a crash.
+        let result = if left && changed && !self.save_now() {
+            Err(None)
+        } else {
+            match what {
+                Alignment::Leave => Ok(()),
+                Alignment::Write(v) => registry::set_taskbar_alignment(Some(v)).map_err(Some),
+                Alignment::Remove => registry::set_taskbar_alignment(None).map_err(Some),
+            }
+        };
+        if let Err(e) = result {
+            self.settings.taskbar.alignment_before = before;
+            if let Some(e) = e {
+                self.tray.notify(&format!("The taskbar buttons could not be moved: {e}"));
+                self.save_now();
+            }
+            return;
+        }
+        self.aligned = left;
+        if changed && !left {
+            self.save_now();
         }
     }
 
@@ -1511,7 +1594,7 @@ impl App {
                 hiding::set_spot(&mut self.settings, &target, spot);
                 self.save_soon();
             }
-            Done::Taskbar { .. } => {}
+            Done::Taskbar { supported } => self.taskbar_supported = supported || self.bars.is_none(),
             Done::Spot { .. } | Done::Picked(_) | Done::Colored { .. } | Done::MenuClosed { .. } | Done::ItemMenu { .. } => {}
         }
     }

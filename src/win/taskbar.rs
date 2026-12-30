@@ -285,8 +285,10 @@ impl Worker {
                 None => Bar { h: *h, seen: None, shown: Vec::new(), shown_box: visible_box(*h), unknown_since: None },
             }).collect();
         }
-        if self.reader.as_ref().map(|r| r.main) != found.first().copied() {
-            self.reader = found.first().and_then(|h| Reader::open(*h).ok());
+        // Classic does not need to know where the buttons are.
+        let main = found.first().filter(|_| self.wanted.layout != Layout::Classic);
+        if self.reader.as_ref().map(|r| r.main) != main.copied() {
+            self.reader = main.and_then(|h| Reader::open(*h).ok());
         }
         let mut again = false;
         for i in 0..self.bars.len() {
@@ -309,8 +311,8 @@ impl Worker {
         let at = place(bar.h);
         let size = (at.right - at.left, at.bottom - at.top);
         let (apps, tray) = match &self.reader {
-            Some(r) if layout != Layout::Classic => r.buttons(bar.h, &at).unwrap_or_default(),
-            _ => Default::default(),
+            Some(r) => r.buttons(bar.h, &at).unwrap_or_default(),
+            None => Default::default(),
         };
         // One that hides itself is on its way, so the places do not belong together.
         if place(bar.h) != at {

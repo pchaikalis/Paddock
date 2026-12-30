@@ -95,16 +95,37 @@ impl ClsidStore for HkcuClsids {
 }
 
 pub fn autostart() -> bool {
-    let Ok(key) = open(RUN, KEY_READ) else { return false };
-    unsafe { RegQueryValueExW(key.0, &HSTRING::from(RUN_NAME), None, None, None, None) == ERROR_SUCCESS }
+    runs_at_start(RUN)
 }
 
 pub fn set_autostart(on: bool) -> io::Result<()> {
+    set_run_at_start(RUN, on)
+}
+
+/// True only for this very program: an entry left by a copy that was moved away does nothing.
+fn runs_at_start(run: &str) -> bool {
+    let (Ok(key), Ok(wanted)) = (open(run, KEY_READ), run_command()) else { return false };
+    let mut b = [0u16; 1024];
+    let mut size = size_of_val(&b) as u32;
+    let read = unsafe {
+        RegQueryValueExW(key.0, &HSTRING::from(RUN_NAME), None, None, Some(b.as_mut_ptr() as *mut u8), Some(&mut size))
+    };
+    read == ERROR_SUCCESS && super::from_wide(&b).eq_ignore_ascii_case(&wanted)
+}
+
+fn run_command() -> io::Result<String> {
+    Ok(format!("\"{}\"", std::env::current_exe()?.display()))
+}
+
+fn set_run_at_start(run: &str, on: bool) -> io::Result<()> {
     if on {
-        let exe = std::env::current_exe()?;
-        return set_text(&create(RUN)?, Some(RUN_NAME), &format!("\"{}\"", exe.display()));
+        return set_text(&create(run)?, Some(RUN_NAME), &run_command()?);
     }
-    match unsafe { RegDeleteValueW(open(RUN, KEY_WRITE)?.0, &HSTRING::from(RUN_NAME)) } {
+    let key = match open(run, KEY_WRITE) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        k => k?,
+    };
+    match unsafe { RegDeleteValueW(key.0, &HSTRING::from(RUN_NAME)) } {
         ERROR_FILE_NOT_FOUND => Ok(()),
         e => check(e),
     }
@@ -194,5 +215,23 @@ mod tests {
     #[test]
     fn removing_what_is_not_there_is_fine() {
         assert!(Scratch::new("c").0.remove(ID).is_ok());
+    }
+
+    #[test]
+    fn autostart_on_and_off() {
+        let s = Scratch::new("run");
+        assert!(!runs_at_start(&s.0.root));
+        set_run_at_start(&s.0.root, true).unwrap();
+        assert!(runs_at_start(&s.0.root));
+        set_run_at_start(&s.0.root, false).unwrap();
+        assert!(!runs_at_start(&s.0.root));
+        set_run_at_start(&s.0.root, false).unwrap(); // already off
+    }
+
+    #[test]
+    fn autostart_of_a_moved_copy_counts_as_off() {
+        let s = Scratch::new("old");
+        set_text(&create(&s.0.root).unwrap(), Some(RUN_NAME), r#""C:\gone\paddock.exe""#).unwrap();
+        assert!(!runs_at_start(&s.0.root));
     }
 }

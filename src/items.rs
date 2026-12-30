@@ -56,14 +56,24 @@ pub fn read_icon(from: &mut impl Read) -> io::Result<Option<(u32, Vec<u8>)>> {
 /// Prepares BGRA pixels for drawing. The shell gives icons with plain alpha, but not always;
 /// a colour brighter than its alpha gives it away. Very old icons have no alpha: they are solid.
 pub fn premultiply(bgra: &mut [u8]) {
-    let pixels = || bgra.chunks_exact(4);
+    let pixels = || bgra.as_chunks::<4>().0.iter();
     if pixels().all(|p| p[3] == 0) {
-        bgra.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
     } else if pixels().any(|p| p[..3].iter().any(|c| *c > p[3])) {
-        for p in bgra.chunks_exact_mut(4) {
+        for p in bgra.as_chunks_mut::<4>().0 {
             let alpha = p[3] as u32;
             p[..3].iter_mut().for_each(|c| *c = ((*c as u32 * alpha + 127) / 255) as u8);
         }
+    }
+}
+
+/// A name that can be opened later. Windows names apps from the Start menu without saying that
+/// they are in its apps folder.
+pub fn full_target(name: String) -> String {
+    if is_file_path(&name) || name.starts_with("::") || name.starts_with("shell:") {
+        name
+    } else {
+        format!(r"shell:AppsFolder\{name}")
     }
 }
 
@@ -186,5 +196,15 @@ mod tests {
         let mut p = [1, 2, 3, 0, 4, 5, 6, 0];
         premultiply(&mut p);
         assert_eq!(p, [1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn apps_get_their_folder_and_others_stay() {
+        assert_eq!(full_target("Microsoft.X_8we!App".into()), r"shell:AppsFolder\Microsoft.X_8we!App");
+        let known = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\a.exe";
+        assert_eq!(full_target(known.into()), format!(r"shell:AppsFolder\{known}"));
+        for t in [r"C:\Τιμή.txt", r"\\server\share", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", r"shell:AppsFolder\A!B"] {
+            assert_eq!(full_target(t.into()), t);
+        }
     }
 }

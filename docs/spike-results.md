@@ -88,6 +88,8 @@ Question: can Paddock leave the file alone and only tell Explorer that the item 
 | Any change on the desktop brings the icon back | Accessibility events report it without polling. Telling Explorer again took the icon away in about 15 ms |
 | A returning icon takes the first free spot | Two test files swapped places |
 | A new folder pushed four other icons down | They were put back by hand with `LVM_SETITEMPOSITION` |
-| Explorer hung and restarted twice during these tests | Logged as `AppHangB1`. The runs combined repeated notices, fast item counting and `LVM_SETITEMPOSITION`. Which one caused it is not known |
+| Explorer hung and restarted twice during these tests | Logged as `AppHangB1`. The runs combined repeated notices, fast item counting and `LVM_SETITEMPOSITION`. Which one caused it is not known. A later look found a second possible cause, below |
+
+After these tests the taskbar stayed frozen, also in a freshly started Explorer. The original Explorer process, which Paddock had closed through the Restart Manager hours earlier, was still running without a desktop or taskbar. It may block each new one. To check: `restart_explorer` must confirm that the old process has ended.
 
 "Replace all desktop icons" uses Explorer's own command and showed none of these problems.

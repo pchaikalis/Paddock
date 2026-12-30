@@ -77,6 +77,19 @@ What the test on 2026-12-30 showed:
 - Without the marks the notice alone hides the icon only until the next re-read. That could serve items on the shared desktop, but they would keep coming back.
 - Not tested: whether an item returns to its old spot when that spot is not the first free one, and what OneDrive does on other devices.
 
+### Chosen on 2026-12-30: move files into fences
+
+Not built yet. The details below are proposals and await approval.
+
+- **What moves:** a file, folder or shortcut that lies directly on the user's own desktop and is dropped on a shortcut fence. Items from elsewhere stay links, as now. So do items on the shared desktop, which would need administrator rights, and these keep showing on the desktop.
+- **Where to:** `Paddock items`, a folder next to the desktop folder. It is on the same drive, so a move is an instant rename. Where OneDrive holds the desktop, it keeps holding the files.
+- **Back to the desktop:** when the item is removed from the fence, the fence is deleted, the setting is turned off, or Paddock closes. Nothing is ever overwritten: if the name is taken, the item returns as `name (2)`.
+- **Safety:** the settings record every move before it happens. The next start compares the record with the disk and finishes or undoes what a crash left half done. Files are only renamed on the same drive, never copied and deleted.
+- **Files in use:** if a file cannot be moved, it stays where it is and the user is told once.
+- **Setting:** "Move desktop items into fences". Items already in fences move only after the user agrees.
+
+Known drawbacks: the path of a file changes while it is in a fence, so recent-file lists and links to it break until it returns. Each start and exit moves the files, which OneDrive syncs. Icons return to the first free spot, not their old one.
+
 ## Part 3: Windows 11 menu entries
 
 Microsoft shows an app in the new menu only if it has package identity and an `IExplorerCommand` handler. This needs a small extra DLL and a signed identity package that points at `paddock.exe`.

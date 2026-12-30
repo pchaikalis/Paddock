@@ -90,6 +90,8 @@ Question: can Paddock leave the file alone and only tell Explorer that the item 
 | A new folder pushed four other icons down | They were put back by hand with `LVM_SETITEMPOSITION` |
 | Explorer hung and restarted twice during these tests | Logged as `AppHangB1`. The runs combined repeated notices, fast item counting and `LVM_SETITEMPOSITION`. Which one caused it is not known. A later look found a second possible cause, below |
 
-After these tests the taskbar stayed frozen, also in a freshly started Explorer. The original Explorer process, which Paddock had closed through the Restart Manager hours earlier, was still running without a desktop or taskbar. It may block each new one. To check: `restart_explorer` must confirm that the old process has ended.
+After these tests the taskbar stayed frozen, also in a freshly started Explorer. The original Explorer process, which Paddock had closed through the Restart Manager hours earlier, was still running without a desktop or taskbar. Ending that process freed the taskbar at once, and the Start menu came back. So the leftover process caused the frozen taskbar, and probably the hangs above too; the icon tests are not shown to be at fault.
+
+**Fault in Paddock:** `restart_explorer` can leave the old Explorer running, and then every new taskbar freezes. It must confirm that the old process has ended, and that the new taskbar answers.
 
 "Replace all desktop icons" uses Explorer's own command and showed none of these problems.

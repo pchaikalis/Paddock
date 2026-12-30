@@ -65,7 +65,7 @@ Two per-user entries under `Software\Classes\DesktopBackground\Shell`, shown in 
 | Mark the item hidden and system (**rejected on 2026-12-30:** many programs can then not save the file) | Explorer hides it unless "Hide protected operating system files" is off. The file stays where it is | Tested with one empty file: works, if Explorer is also told. Items on the shared desktop need administrator rights. Changes the file's attributes. A crash leaves items hidden until the next start. OneDrive's reaction is unknown |
 | Mark it hidden only | As above | Still shown, faded, where "show hidden files" is on |
 | Move the file to a Paddock folder | Works for every own item | Leaves a synced desktop on every device; a crash leaves files elsewhere |
-| Tell Explorer the item is gone, without marks | Hides any item, changes no file | **Rejected on 2026-12-30:** icons lose their spots, and Explorer hung twice during the tests |
+| Tell Explorer the item is gone, without marks | Hides any item, changes no file | **Rejected on 2026-12-30:** icons lose their spots, and Explorer hung during the tests. The hangs were later traced to a leftover Explorer process, most likely not to this method |
 | Hide all icons and show the rest in fences | Exists already as "Replace all desktop icons" | All or nothing |
 
 Whatever is chosen: Paddock records an item before hiding it, restores only what it recorded, and restores it to the attributes it had before. 

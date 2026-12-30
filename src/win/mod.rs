@@ -10,6 +10,7 @@ pub mod item_menu;
 pub mod mouse;
 pub mod paint;
 pub mod registry;
+pub mod settings_window;
 pub mod tray;
 pub mod watcher;
 pub mod worker;

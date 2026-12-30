@@ -3,10 +3,11 @@
 
 use super::fence_window::{self as fw, Drag, FenceWin, PortalView, Rename, cursor, message_cursor, rect_of};
 use super::paint::{self, FenceView, ItemView};
+use super::settings_window::{Change, Values};
 use super::tray::{self, Command, Tray};
 use super::watcher::Watcher;
 use super::worker::{self, Done, IconJob, Outbox};
-use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_TRAY, WM_WATCH, desktop, drop_target, helper, mouse, registry, wide};
+use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_TRAY, WM_WATCH, desktop, drop_target, helper, mouse, registry, settings_window, wide};
 use crate::classic_menu;
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
@@ -196,8 +197,10 @@ pub fn run(first: Option<Action>) -> Result<()> {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if !settings_window::is_dialog_message(&msg) {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
     Ok(())
@@ -236,7 +239,7 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     unsafe {
         match msg {
             WM_DOUBLE_CLICK => {
-                with(App::toggle_hidden);
+                with(|a| if a.settings.double_click_hides { a.toggle_hidden() });
                 return LRESULT(0);
             }
             WM_ACTION => {
@@ -386,14 +389,8 @@ fn act(a: Action) {
 }
 
 fn tray_menu() {
-    let checks = |a: &mut App| tray::Checks {
-        hidden: a.state.hidden,
-        classic_menu: classic_menu::is_on(&registry::HkcuClsids::default()),
-        replace_icons: a.state.replace,
-        start_with_windows: registry::autostart(),
-    };
-    let Some(c) = with(checks) else { return };
-    match tray::menu(MAIN.get(), &c) {
+    let Some(hidden) = with(|a| a.state.hidden) else { return };
+    match tray::menu(MAIN.get(), hidden) {
         Some(Command::NewFence) => {
             act(Action::NewFence);
         }
@@ -403,21 +400,61 @@ fn tray_menu() {
         Some(Command::HideShow) => {
             with(App::toggle_hidden);
         }
-        Some(Command::ReplaceIcons) => {
-            with(App::toggle_replace);
-        }
-        Some(Command::StartWithWindows) => {
-            if let Err(e) = registry::set_autostart(!c.start_with_windows) {
-                message(&format!("This setting could not be changed.\n\n{e}"), MB_ICONWARNING);
+        Some(Command::Settings) => {
+            if let Some(v) = with(|a| a.values()) {
+                settings_window::open(&v);
             }
         }
-        Some(Command::ClassicMenu) => switch_classic_menu(!c.classic_menu),
         Some(Command::Exit) => quit(),
         None => {}
     }
 }
 
+/// Puts one changed setting into effect. The window then shows what is really so: a change that
+/// failed or was refused flips back.
+pub fn apply(change: Change) {
+    let worked = |r: std::io::Result<()>| {
+        if let Err(e) = &r {
+            message(&format!("This setting could not be changed.\n\n{e}"), MB_ICONWARNING);
+        }
+        r.is_ok()
+    };
+    match change {
+        Change::ClassicMenu(on) => switch_classic_menu(on),
+        Change::Autostart(on) => {
+            worked(registry::set_autostart(on));
+        }
+        Change::ReplaceIcons(on) => {
+            with(|a| if a.state.replace != on { a.toggle_replace() });
+        }
+        Change::DesktopMenu(on) => {
+            if worked(registry::set_desktop_menu(on)) {
+                with(|a| a.set(|s| s.desktop_menu = on));
+            }
+        }
+        Change::DoubleClick(on) => {
+            with(|a| a.set(|s| s.double_click_hides = on));
+        }
+        Change::AutoHide(on) => {
+            with(|a| a.set(|s| s.auto_hide = on));
+        }
+        Change::Seconds(n) => {
+            with(|a| a.set(|s| s.auto_hide_secs = n));
+        }
+        Change::Percent(n) => {
+            with(|a| a.set(|s| s.auto_hide_percent = n));
+        }
+        Change::AutoCollapse(on) => {
+            with(|a| a.set(|s| s.auto_collapse = on));
+        }
+    }
+    if let Some(v) = with(|a| a.values()) {
+        settings_window::show(&v);
+    }
+}
+
 fn switch_classic_menu(on: bool) {
+
     let result = with(|a| {
         let mut keys = registry::HkcuClsids::default();
         let added = &mut a.settings.classic_menu_keys_added;
@@ -536,6 +573,27 @@ impl App {
 
     fn is_portal(&self, id: u64) -> bool {
         self.win(id).is_some_and(|f| f.portal.is_some())
+    }
+
+    fn set(&mut self, change: impl FnOnce(&mut Settings)) {
+        change(&mut self.settings);
+        self.settings.clamp();
+        self.save_now();
+    }
+
+    fn values(&self) -> Values {
+        let s = &self.settings;
+        Values {
+            double_click: s.double_click_hides,
+            classic_menu: classic_menu::is_on(&registry::HkcuClsids::default()),
+            desktop_menu: s.desktop_menu,
+            replace_icons: self.state.replace,
+            autostart: registry::autostart(),
+            auto_hide: s.auto_hide,
+            seconds: s.auto_hide_secs,
+            percent: s.auto_hide_percent,
+            auto_collapse: s.auto_collapse,
+        }
     }
 
     pub fn save_soon(&mut self) {

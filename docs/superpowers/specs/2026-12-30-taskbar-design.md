@@ -25,7 +25,19 @@ Windows 11 26H2, build 26300.10251, main monitor at 100 %, from another program 
 | See-through background (`SetWindowCompositionAttribute`) | No effect. So own colors are out as well |
 | Undoing all of it | Works. Windows gives each taskbar a region the size of its window, and that has to be put back, not removed |
 
-Not tried yet: clicks and flyouts while a shape is on, buttons that appear or go, other monitors, other scaling, a taskbar at another edge, a taskbar that hides itself, memory use.
+A second trial, on all three monitors (100 % and 125 %):
+
+| Tried | Result |
+|---|---|
+| Start, a button's menu, the tray arrow and the clock, in Dock and Clear | All open whole. A click beside a shape reaches the desktop |
+| Opening and closing a program | Explorer sends a notice at once. The buttons then slide for up to 0.8 s |
+| Notices caused by Paddock | Setting a shape causes some too, so an unchanged result must not set it again |
+| The first question to UI Automation | Can come back empty, so an empty answer is asked again before it counts |
+| Private memory for UI Automation | 1.5 to 1.7 MB |
+
+So the shape is read again until the buttons are still. A change only in the tray sends no notice that was seen; for that, the taskbar is also read every 15 seconds.
+
+Not tried yet: a taskbar at another edge, one that hides itself, restarting Explorer.
 
 ## Approaches
 
@@ -92,7 +104,7 @@ A fourth category, **Taskbar**, between Desktop and Fences:
 
 ## Left to the builder
 
-The rules (shapes from button positions, what to undo) go in `src/taskbar.rs` with unit tests, the Windows part in `src/win/taskbar.rs`. Everything under "Not tried yet" is checked first, before the settings page is built, because a bad result there changes this design. The first question is whether Windows' notices arrive for every button change; if not, a check every second while the feature is on is acceptable.
+The rules (shapes from button positions, what to undo) go in `src/taskbar.rs` with unit tests, the Windows part in `src/win/taskbar.rs`. What is under "Not tried yet" is checked at the end, with the user's consent.
 
 ## Done when
 

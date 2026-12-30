@@ -14,6 +14,8 @@ pub mod registry;
 pub mod relocate;
 pub mod settings_window;
 pub mod tray;
+pub mod ui;
+pub mod veil;
 pub mod watcher;
 pub mod worker;
 

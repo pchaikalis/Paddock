@@ -7,15 +7,24 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::*;
-use windows::core::PCWSTR;
+use windows::core::{GUID, PCWSTR};
 
-pub fn shelf() -> Option<Shelf> {
-    let desktop = unsafe {
-        let p = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None).ok()?;
+fn known(folder: &GUID) -> Option<PathBuf> {
+    unsafe {
+        let p = SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, None).ok()?;
         let path = PathBuf::from(String::from_utf16_lossy(p.as_wide()));
         CoTaskMemFree(Some(p.0 as *const _));
-        path
-    };
+        Some(path)
+    }
+}
+
+/// The desktop that all accounts on this PC share.
+pub fn shared_desktop() -> Option<PathBuf> {
+    known(&FOLDERID_PublicDesktop)
+}
+
+pub fn shelf() -> Option<Shelf> {
+    let desktop = known(&FOLDERID_Desktop)?;
     let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "this PC".into());
     let own = std::env::current_exe().into_iter().chain([crate::store::settings_dir()]).collect();
     Shelf::new(desktop, &pc, own, rename)

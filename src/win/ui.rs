@@ -1,0 +1,349 @@
+//! The look of Paddock's own windows. The controls are ordinary Windows ones, so the keyboard and
+//! screen readers work as anywhere; only their drawing is ours (`NM_CUSTOMDRAW`).
+
+use super::paint::{Layer, color};
+use super::{from_wide, wide};
+use crate::layout::{Rect, scale};
+use crate::style::{Rgb, coverage, ink_on, stand_out};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::*;
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, PCWSTR, Result, w};
+
+/// WM_USER, which the `windows` crate does not name.
+pub const TBM_GETPOS: u32 = WM_USER;
+
+/// The colours in use now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    pub dark: bool,
+    pub back: Rgb,
+    pub card: Rgb,
+    /// Under the mouse, or selected.
+    pub hot: Rgb,
+    pub line: Rgb,
+    pub text: Rgb,
+    pub faint: Rgb,
+    pub accent: Rgb,
+    pub on_accent: Rgb,
+}
+
+fn setting(path: PCWSTR, name: PCWSTR) -> Option<u32> {
+    let (mut v, mut n) = (0u32, 4u32);
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, path, name, RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as *mut _), Some(&mut n)) }.is_ok().then_some(v)
+}
+
+fn bytes(c: u32) -> Rgb {
+    let b = c.to_le_bytes();
+    [b[0], b[1], b[2]]
+}
+
+impl Look {
+    pub fn now() -> Look {
+        let mut hc = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+        let asked = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, Some(&mut hc as *mut _ as *mut _), Default::default()) };
+        if asked.is_ok() && hc.dwFlags.contains(HCF_HIGHCONTRASTON) {
+            let c = |i| bytes(unsafe { GetSysColor(i) });
+            let (back, text) = (c(COLOR_WINDOW), c(COLOR_WINDOWTEXT));
+            return Look { dark: false, back, card: back, hot: back, line: text, text, faint: text, accent: c(COLOR_HIGHLIGHT), on_accent: c(COLOR_HIGHLIGHTTEXT) };
+        }
+        let light = setting(w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("AppsUseLightTheme")) != Some(0);
+        let accent = setting(w!(r"Software\Microsoft\Windows\DWM"), w!("AccentColor")).map_or([0, 0x78, 0xD4], bytes);
+        Look::of(!light, accent)
+    }
+
+    fn of(dark: bool, accent: Rgb) -> Look {
+        let g = |v| [v; 3];
+        let l = if dark {
+            Look { dark, back: g(0x20), card: g(0x2B), hot: g(0x35), line: g(0x48), text: g(0xFF), faint: g(0xB8), accent, on_accent: accent }
+        } else {
+            Look { dark, back: g(0xF3), card: g(0xFD), hot: g(0xEA), line: g(0xD8), text: g(0x1A), faint: g(0x5E), accent, on_accent: accent }
+        };
+        let accent = stand_out(accent, l.hot);
+        Look { accent, on_accent: ink_on(accent), ..l }
+    }
+}
+
+pub struct Fonts {
+    pub body: HFONT,
+    pub small: HFONT,
+    pub head: HFONT,
+    pub icon: HFONT,
+}
+
+impl Fonts {
+    pub fn new(dpi: u32) -> Fonts {
+        let f = |name: PCWSTR, size, weight| unsafe {
+            CreateFontW(-scale(size, dpi), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, name)
+        };
+        Fonts { body: f(w!("Segoe UI"), 14, 400), small: f(w!("Segoe UI"), 12, 400), head: f(w!("Segoe UI"), 20, 600), icon: f(w!("Segoe Fluent Icons"), 16, 400) }
+    }
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for f in [self.body, self.small, self.head, self.icon] {
+            unsafe {
+                let _ = DeleteObject(f.into());
+            }
+        }
+    }
+}
+
+/// Drawn in memory, then shown at once, so nothing flickers.
+pub struct Canvas {
+    layer: Layer,
+    w: i32,
+    h: i32,
+}
+
+impl Canvas {
+    pub fn new(w: i32, h: i32, back: Rgb) -> Option<Canvas> {
+        let mut c = Canvas { layer: (w > 0 && h > 0).then(|| Layer::new(w, h))??, w, h };
+        c.round(Rect { x: 0, y: 0, w, h }, 0, back);
+        Some(c)
+    }
+
+    pub fn round(&mut self, r: Rect, radius: i32, c: Rgb) {
+        let (w, h) = (self.w, self.h);
+        let radius = radius.min(r.w / 2).min(r.h / 2);
+        let px = self.layer.pixels();
+        for y in r.y.max(0)..(r.y + r.h).min(h) {
+            for x in r.x.max(0)..(r.x + r.w).min(w) {
+                let part = coverage(x - r.x, y - r.y, r.w, r.h, radius);
+                let i = ((y * w + x) * 4) as usize;
+                for (k, v) in [c[2], c[1], c[0]].into_iter().enumerate() {
+                    let under = px[i + k] as u32;
+                    px[i + k] = ((v as u32 * part + under * (255 - part) + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+
+    /// A filled shape with a line around it.
+    pub fn framed(&mut self, r: Rect, radius: i32, width: i32, line: Rgb, inside: Rgb) {
+        self.round(r, radius, line);
+        let r = Rect { x: r.x + width, y: r.y + width, w: r.w - 2 * width, h: r.h - 2 * width };
+        self.round(r, radius - width, inside);
+    }
+
+    pub fn text(&self, f: HFONT, s: &str, r: Rect, c: Rgb, how: DRAW_TEXT_FORMAT) {
+        let mut s: Vec<u16> = s.encode_utf16().collect();
+        let mut r = RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h };
+        unsafe {
+            let old = SelectObject(self.layer.dc, f.into());
+            SetBkMode(self.layer.dc, TRANSPARENT);
+            SetTextColor(self.layer.dc, color(c));
+            DrawTextW(self.layer.dc, &mut s, &mut r, how | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            SelectObject(self.layer.dc, old);
+        }
+    }
+
+    fn show(self, dc: HDC) {
+        unsafe {
+            let _ = BitBlt(dc, 0, 0, self.w, self.h, Some(self.layer.dc), 0, 0, SRCCOPY);
+        }
+    }
+}
+
+fn client(h: HWND) -> (i32, i32) {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetClientRect(h, &mut r);
+    }
+    (r.right, r.bottom)
+}
+
+/// Answers WM_PAINT for the window itself.
+pub fn paint_window(h: HWND, look: &Look, draw: impl FnOnce(&mut Canvas)) {
+    let mut ps = PAINTSTRUCT::default();
+    let (cx, cy) = client(h);
+    unsafe {
+        let dc = BeginPaint(h, &mut ps);
+        if let Some(mut c) = Canvas::new(cx, cy, look.back) {
+            draw(&mut c);
+            c.show(dc);
+        }
+        let _ = EndPaint(h, &ps);
+    }
+}
+
+/// Gives the title bar the same theme, and draws everything again.
+pub fn frame(h: HWND, look: &Look) {
+    let dark = BOOL::from(look.dark);
+    unsafe {
+        let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
+        let _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+}
+
+pub fn add(h: HWND, class: PCWSTR, text: &str, style: u32, r: Rect, id: i32) -> Result<HWND> {
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0), class, PCWSTR(wide(text).as_ptr()), WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+            r.x, r.y, r.w, r.h, Some(h), Some(HMENU(id as usize as *mut _)), Some(GetModuleHandleW(None)?.into()), None,
+        )
+    }
+}
+
+/// Added to a slider's id: its label.
+pub const LABEL: i32 = 100;
+
+/// `name` is for screen readers. They read it from a label before the slider, which takes no room.
+pub fn slider(h: HWND, name: &str, r: Rect, id: i32, (min, max): (u32, u32), page: isize) -> Result<HWND> {
+    add(h, WC_STATICW, name, 0, Rect { w: 0, h: 0, ..r }, id + LABEL)?;
+    let c = add(h, TRACKBAR_CLASSW, name, WS_TABSTOP.0 | TBS_NOTICKS, r, id)?;
+    unsafe {
+        SendMessageW(c, TBM_SETRANGEMIN, Some(WPARAM(0)), Some(LPARAM(min as isize)));
+        SendMessageW(c, TBM_SETRANGEMAX, Some(WPARAM(0)), Some(LPARAM(max as isize)));
+        SendMessageW(c, TBM_SETPAGESIZE, None, Some(LPARAM(page)));
+    }
+    Ok(c)
+}
+
+pub fn position(h: HWND, id: i32) -> Option<u32> {
+    let c = unsafe { GetDlgItem(Some(h), id) }.ok()?;
+    Some(unsafe { SendMessageW(c, TBM_GETPOS, None, None) }.0 as u32)
+}
+
+pub fn set_position(h: HWND, id: i32, value: u32) {
+    if position(h, id).is_some_and(|p| p != value)
+        && let Ok(c) = unsafe { GetDlgItem(Some(h), id) }
+    {
+        unsafe { SendMessageW(c, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(value as isize))) };
+    }
+}
+
+pub enum Kind<'a> {
+    /// A whole row with a switch at its end. The explanation is the text below its name.
+    Switch(&'a str),
+    /// A category, with its picture.
+    Category(&'a str),
+    /// One of a few choices next to each other.
+    Choice(&'a str),
+    Push,
+    /// Shows a colour.
+    Swatch(Rgb),
+    Slider,
+}
+
+fn name(h: HWND) -> String {
+    let mut b = [0u16; 128];
+    unsafe { GetWindowTextW(h, &mut b) };
+    from_wide(&b)
+}
+
+/// Answers NM_CUSTOMDRAW. `under` is the colour behind the control.
+pub fn draw(d: &NMCUSTOMDRAW, look: &Look, fonts: &Fonts, dpi: u32, under: Rgb, kind: Kind) -> LRESULT {
+    if d.dwDrawStage != CDDS_PREPAINT && d.dwDrawStage != CDDS_PREERASE {
+        return LRESULT(CDRF_DODEFAULT as isize);
+    }
+    let s = |n| scale(n, dpi);
+    let h = d.hdr.hwndFrom;
+    let (cx, cy) = client(h);
+    let Some(mut c) = Canvas::new(cx, cy, under) else { return LRESULT(CDRF_DODEFAULT as isize) };
+    let has = |f: NMCUSTOMDRAW_DRAW_STATE_FLAGS| d.uItemState.contains(f);
+    let on = unsafe { SendMessageW(h, BM_GETCHECK, None, None) }.0 == BST_CHECKED.0 as isize;
+    let whole = Rect { x: 0, y: 0, w: cx, h: cy };
+    let (hot, down) = (has(CDIS_HOT), has(CDIS_SELECTED));
+    let ink = if has(CDIS_DISABLED) { look.line } else { look.text };
+    match kind {
+        Kind::Switch(about) => {
+            c.framed(whole, s(6), s(1), if look.card == look.back { look.line } else { look.card }, if hot { look.hot } else { look.card });
+            let (sw, sh) = (s(40), s(20));
+            let r = Rect { x: cx - sw - s(16), y: (cy - sh) / 2, w: sw, h: sh };
+            let room = r.x - s(32);
+            c.text(fonts.body, &name(h), Rect { x: s(16), y: s(9), w: room, h: s(20) }, ink, DT_LEFT);
+            c.text(fonts.small, about, Rect { x: s(16), y: s(30), w: room, h: s(18) }, look.faint, DT_LEFT);
+            let k = if down { s(14) } else { s(12) };
+            let knob = |x| Rect { x, y: r.y + (sh - k) / 2, w: k, h: k };
+            let gap = (sh - k) / 2;
+            if on {
+                c.round(r, sh / 2, look.accent);
+                c.round(knob(r.x + sw - k - gap), k / 2, look.on_accent);
+            } else {
+                c.framed(r, sh / 2, s(1), look.faint, if hot { look.hot } else { look.card });
+                c.round(knob(r.x + gap), k / 2, look.faint);
+            }
+        }
+        Kind::Category(icon) => {
+            if on || hot {
+                c.framed(whole, s(5), s(1), if look.hot == look.back { look.line } else { look.hot }, look.hot);
+            }
+            if on {
+                c.round(Rect { x: 0, y: (cy - s(16)) / 2, w: s(3), h: s(16) }, s(2), look.accent);
+            }
+            c.text(fonts.icon, icon, Rect { x: s(10), y: 0, w: s(24), h: cy }, ink, DT_CENTER);
+            c.text(fonts.body, &name(h), Rect { x: s(42), y: 0, w: cx - s(46), h: cy }, ink, DT_LEFT);
+        }
+        Kind::Choice(_) | Kind::Push => {
+            let (line, inside, ink) = if on { (look.accent, look.accent, look.on_accent) } else { (look.line, if hot || down { look.hot } else { look.card }, ink) };
+            c.framed(whole, s(5), s(1), line, inside);
+            let own = name(h);
+            let label = if let Kind::Choice(l) = kind { l } else { &own };
+            c.text(fonts.body, label, whole, ink, DT_CENTER);
+        }
+        Kind::Swatch(shown) => c.framed(whole, s(5), s(1), if hot { look.text } else { look.faint }, shown),
+        Kind::Slider => {
+            let mut t = RECT::default();
+            unsafe { SendMessageW(h, TBM_GETTHUMBRECT, None, Some(LPARAM(&mut t as *mut _ as isize))) };
+            let enabled = !unsafe { GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_DISABLED.0 != 0 };
+            let (accent, k, bar) = (if enabled { look.accent } else { look.line }, s(16), s(4));
+            let x = ((t.left + t.right) / 2).clamp(k / 2, (cx - k / 2).max(k / 2));
+            c.round(Rect { x: k / 2, y: (cy - bar) / 2, w: cx - k, h: bar }, bar / 2, look.line);
+            c.round(Rect { x: k / 2, y: (cy - bar) / 2, w: x - k / 2, h: bar }, bar / 2, accent);
+            c.framed(Rect { x: x - k / 2, y: (cy - k) / 2, w: k, h: k }, k / 2, s(4), if enabled { look.text } else { look.faint }, accent);
+        }
+    }
+    // Only for those who use the keyboard, as Windows does.
+    const HIDE_FOCUS: isize = 1;
+    if has(CDIS_FOCUS) && unsafe { SendMessageW(h, WM_QUERYUISTATE, None, None) }.0 & HIDE_FOCUS == 0 {
+        focus_ring(&mut c, whole, s(5), s(2), look.text);
+    }
+    c.show(d.hdc);
+    LRESULT(CDRF_SKIPDEFAULT as isize)
+}
+
+/// A line inside the edge that leaves what is in it as it is.
+fn focus_ring(c: &mut Canvas, r: Rect, radius: i32, width: i32, ink: Rgb) {
+    let w = c.w;
+    let px = c.layer.pixels();
+    for y in 0..r.h {
+        for x in 0..r.w {
+            let outer = coverage(x, y, r.w, r.h, radius);
+            let inside = x >= width && y >= width && x < r.w - width && y < r.h - width;
+            let inner = if inside { coverage(x - width, y - width, r.w - 2 * width, r.h - 2 * width, (radius - width).max(0)) } else { 0 };
+            let part = outer.saturating_sub(inner);
+            let i = ((y * w + x) * 4) as usize;
+            for (k, v) in [ink[2], ink[1], ink[0]].into_iter().enumerate() {
+                px[i + k] = ((v as u32 * part + px[i + k] as u32 * (255 - part) + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::style::contrast;
+
+    #[test]
+    fn everything_can_be_read_in_both_themes() {
+        for dark in [false, true] {
+            for accent in [[0x39, 0x22, 0x59], [0, 0x78, 0xD4], [255, 240, 0], [0; 3], [255; 3]] {
+                let l = Look::of(dark, accent);
+                for back in [l.back, l.card, l.hot] {
+                    assert!(contrast(l.text, back) >= 7.0);
+                    assert!(contrast(l.faint, back) >= 4.5, "{dark} {back:?}");
+                    assert!(contrast(l.accent, back) >= 2.5, "{dark} {accent:?} {back:?}");
+                }
+                assert!(contrast(l.on_accent, l.accent) >= 4.5);
+            }
+        }
+    }
+}

@@ -108,7 +108,7 @@ fn text(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-fn is_in(p: &Path, dir: &Path) -> bool {
+pub fn is_in(p: &Path, dir: &Path) -> bool {
     p.parent().is_some_and(|d| same_path(&text(d), &text(dir)))
 }
 
@@ -122,7 +122,7 @@ fn free(dir: &Path, name: &str, is_dir: bool, planned: &[String]) -> Option<Stri
     names.map(|n| dir.join(n)).find(|p| absent(p) && !planned.iter().any(|t| same_path(t, &text(p)))).map(|p| text(&p))
 }
 
-fn all_items(s: &mut Settings) -> impl Iterator<Item = &mut ItemRef> {
+pub fn all_items(s: &mut Settings) -> impl Iterator<Item = &mut ItemRef> {
     s.fences.iter_mut().flat_map(|f| match &mut f.kind {
         FenceKind::Shortcuts { items } => items.as_mut_slice(),
         FenceKind::Portal { .. } => &mut [],
@@ -146,7 +146,7 @@ fn repoint(s: &mut Settings, from: &str, to: &str, home: Option<(&str, Option<u6
     any
 }
 
-fn once(targets: impl Iterator<Item = String>) -> Vec<String> {
+pub fn once(targets: impl Iterator<Item = String>) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
     for t in targets {
         if !seen.iter().any(|s| same_path(s, &t)) {

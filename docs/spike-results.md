@@ -118,4 +118,10 @@ Rules the build must follow:
 
 Not tested: folders and shortcuts with this rule (a new folder pushed other icons in the first test), items on the shared desktop, a full desktop, long running times, and Explorer restarting while items are hidden.
 
+### The same on the shared desktop (2026-12-30)
+
+**Works.** One real shortcut on the desktop of all accounts, which an ordinary account cannot change. It was
+hidden through an idle time, a refresh, and a file that appeared, was saved and was deleted. The icon came
+back for 62 ms at most, no other icon moved, and it returned to its exact spot. The file was not touched.
+
 "Replace all desktop icons" uses Explorer's own command and showed none of these problems.

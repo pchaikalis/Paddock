@@ -7,7 +7,7 @@ use super::settings_window::{Change, Values};
 use super::tray::{self, Command, Tray};
 use super::watcher::Watcher;
 use super::worker::{self, Done, IconJob, Outbox};
-use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, helper, mouse, registry, relocate, settings_window, wide};
+use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, helper, mouse, registry, relocate, settings_window, veil::{self, Veil}, wide};
 use crate::classic_menu;
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
@@ -19,9 +19,10 @@ use crate::presence::{self, Look, Presence, Rules};
 use crate::shelf::{self, Failed, Shelf};
 use crate::store::{self, Loaded};
 use crate::style::Style;
+use crate::veil as hiding;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -39,6 +40,8 @@ use windows::core::{PCWSTR, Result, w};
 const WM_REFRESH: u32 = WM_APP + 4;
 /// Explorer has started again.
 const WM_EXPLORER: u32 = WM_APP + 5;
+/// Ask about items that were in fences before they could leave the desktop.
+const WM_ASK: u32 = WM_APP + 8;
 
 const T_SAVE: usize = 1;
 const T_RECHECK: usize = 2;
@@ -102,6 +105,10 @@ pub struct App {
     settings: Settings,
     /// None if Windows does not say where the desktop is: then items are only linked.
     shelf: Option<Shelf>,
+    shared_desktop: Option<PathBuf>,
+    /// From the first time an icon on the shared desktop is hidden.
+    veil: Option<Veil>,
+    veiled: Vec<hiding::Veiled>,
     tray: Tray,
     fences: Vec<FenceWin>,
     monitors: Vec<Monitor>,
@@ -164,6 +171,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
         OleInitialize(None)?;
         std::panic::set_hook(Box::new(|_| {
             desktop::restore_icons();
+            veil::reveal();
         }));
         let main = create_main()?;
         MAIN.set(main);
@@ -188,6 +196,9 @@ pub fn run(first: Option<Action>) -> Result<()> {
             save_failed: false,
             settings,
             shelf: relocate::shelf(),
+            shared_desktop: relocate::shared_desktop(),
+            veil: None,
+            veiled: Vec::new(),
         };
         if let Some(b) = backup {
             let name = b.file_name().unwrap_or_default().to_string_lossy();
@@ -199,6 +210,11 @@ pub fn run(first: Option<Action>) -> Result<()> {
         }
         app.attach();
         app.check_missing(None);
+        app.update_veil();
+        if app.settings.move_items && !std::mem::replace(&mut app.settings.asked_to_hide, true) {
+            app.save_soon();
+            Notify::new(main).post(WM_ASK, 0, 0);
+        }
         if app.settings.desktop_menu {
             // Not worth a message at every start.
             let _ = registry::set_desktop_menu(true);
@@ -310,9 +326,16 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             WM_EXPLORER => {
                 with(|a| {
                     a.tray.add();
+                    if let Some(v) = &a.veil {
+                        v.explorer_started();
+                    }
                     a.attach();
                 });
                 recheck_order();
+                return LRESULT(0);
+            }
+            WM_ASK => {
+                ask_about_links();
                 return LRESULT(0);
             }
             WM_CLOSE => {
@@ -413,6 +436,8 @@ fn stayed(items: Failed) {
 fn quit() {
     settings_window::close();
     customize_window::close();
+    // First, so their spots are still free.
+    with(App::unveil);
     // During a restart, `run` tries again once Explorer is back.
     let stuck = with(App::put_back).unwrap_or_default();
     if !stuck.is_empty() {
@@ -515,18 +540,37 @@ pub fn apply(change: Change) {
 }
 
 fn switch_move_items(on: bool) {
-    let links = with(|a| {
+    with(|a| {
         a.set(|s| s.move_items = on);
-        if on { a.shelf.as_ref().map(|h| h.on_desktop(&a.settings)) } else { None }
-    });
-    if !on {
-        stayed(with(|a| a.let_go(None)).unwrap_or_default());
-    } else if let Some(Some(links)) = links.filter(|l| l.as_ref().is_some_and(|l| !l.is_empty())) {
-        let (what, them) = if links.len() == 1 { ("1 item in your fences is".into(), "it") } else { (format!("{} items in your fences are", links.len()), "them") };
-        let ask = format!("{what} still on your desktop. Move {them} into the fences now?\n\nEverything goes back when you close Paddock.");
-        if message(&ask, MB_YESNO | MB_ICONQUESTION) == IDYES {
-            stayed(with(|a| a.take(&links)).unwrap_or_default());
+        if !on {
+            hiding::hide_none(&mut a.settings);
+            a.update_veil();
         }
+    });
+    if on {
+        ask_about_links();
+    } else {
+        stayed(with(|a| a.let_go(None)).unwrap_or_default());
+    }
+}
+
+/// Items in fences that still show on the desktop.
+fn ask_about_links() {
+    let links = with(|a| {
+        let own = a.shelf.as_ref().map(|h| h.on_desktop(&a.settings)).unwrap_or_default();
+        let shared = a.shared_desktop.as_ref().map(|d| hiding::showing(&a.settings, d)).unwrap_or_default();
+        [own, shared].concat()
+    }).unwrap_or_default();
+    if links.is_empty() {
+        return;
+    }
+    let mut names: Vec<_> = links.iter().take(10).filter_map(|l| Some(Path::new(l).file_stem()?.to_string_lossy().into_owned())).collect();
+    if links.len() > names.len() {
+        names.push("...".into());
+    }
+    let ask = format!("These items are in your fences and still show on the desktop:\n\n{}\n\nShow them only in the fences? They return to the desktop when you close Paddock.", names.join("\n"));
+    if message(&ask, MB_YESNO | MB_ICONQUESTION) == IDYES {
+        stayed(with(|a| a.take(&links)).unwrap_or_default());
     }
 }
 
@@ -1059,6 +1103,7 @@ impl App {
             return failed;
         }
         self.settings.fences.retain(|f| f.id != id);
+        self.update_veil();
         if let Some(i) = self.fences.iter().position(|f| f.id == id) {
             let f = self.fences.remove(i);
             unsafe {
@@ -1209,9 +1254,42 @@ impl App {
 
     fn take(&mut self, targets: &[String]) -> Failed {
         let failed = self.move_files(|h, s, save| h.take(s, targets, save)).unwrap_or_default();
+        if let Some(shared) = &self.shared_desktop {
+            for t in targets.iter().filter(|t| hiding::can_hide(t, shared)) {
+                hiding::set_hidden(&mut self.settings, t, true);
+            }
+        }
+        self.update_veil();
+        self.save_soon();
         self.check_missing(None);
         self.redraw_all();
         failed
+    }
+
+    /// Hides the icons that have to be hidden now, and shows the others.
+    fn update_veil(&mut self) {
+        let wanted = hiding::wanted(&self.settings);
+        let paths = |v: &[hiding::Veiled]| v.iter().map(|v| v.path.clone()).collect::<Vec<_>>();
+        if paths(&wanted) == paths(&self.veiled) {
+            return;
+        }
+        if self.veil.is_none() {
+            self.veil = Veil::start(self.out.clone());
+        }
+        if let Some(v) = &self.veil {
+            v.hide(wanted.clone());
+            self.veiled = wanted;
+        }
+    }
+
+    /// At exit.
+    fn unveil(&mut self) {
+        let Some(v) = self.veil.take() else { return };
+        for t in v.end() {
+            hiding::set_spot(&mut self.settings, &t, None);
+        }
+        self.veiled.clear();
+        self.save_now();
     }
 
     /// At the start, before the fences show.
@@ -1262,6 +1340,7 @@ impl App {
             if let Some(f) = self.fence_mut(id) {
                 f.kind.remove_at(index);
             }
+            self.update_veil();
             self.clamp_scroll(id);
             self.redraw(id);
             self.save_soon();
@@ -1409,7 +1488,12 @@ impl App {
                 }
                 self.release(fence);
             }
-            Done::Picked(_) | Done::Colored { .. } | Done::MenuClosed { .. } | Done::ItemMenu { .. } => {}
+            // One that comes after `unveil` is out of date.
+            Done::Spot { target, spot } if self.veil.is_some() => {
+                hiding::set_spot(&mut self.settings, &target, spot);
+                self.save_soon();
+            }
+            Done::Spot { .. } | Done::Picked(_) | Done::Colored { .. } | Done::MenuClosed { .. } | Done::ItemMenu { .. } => {}
         }
     }
 

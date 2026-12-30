@@ -1,9 +1,10 @@
 //! The window that changes how one fence looks. Everything in it applies at once.
 
+use super::ui::{self, Fonts, Kind, Look};
 use super::{app, tray, wide};
 use crate::layout::{Rect, scale};
-use crate::style::{OPACITY, RADIUS, Rgb, Style};
-use std::cell::Cell;
+use crate::style::{Align, OPACITY, RADIUS, Rgb, Style};
+use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -15,11 +16,7 @@ use windows::core::{PCWSTR, Result, w};
 
 const CLASS: PCWSTR = w!("PaddockCustomize");
 /// Client size at 96 DPI.
-const SIZE: (i32, i32) = (330, 242);
-/// SS_ETCHEDHORZ, which the `windows` crate lacks here.
-const LINE: u32 = 0x10;
-/// Also missing there: it is WM_USER.
-const TBM_GETPOS: u32 = WM_USER;
+const SIZE: (i32, i32) = (400, 320);
 
 const BACK: i32 = 301;
 const TITLE: i32 = 302;
@@ -28,12 +25,20 @@ const SEE_THROUGH: i32 = 304;
 const CORNERS: i32 = 305;
 const ALL: i32 = 306;
 const RESET: i32 = 307;
-/// Added to a slider's id: the text that shows its value.
-const VALUE: i32 = 100;
+/// The three choices for the title, in the order of `ALIGN`.
+const LEFT: i32 = 308;
+const ALIGN: [(Align, &str); 3] = [(Align::Left, "Left"), (Align::Center, "Center"), (Align::Right, "Right")];
+
+/// The two groups of rows.
+const CARDS: [Rect; 2] = [Rect { x: 14, y: 12, w: 372, h: 122 }, Rect { x: 14, y: 142, w: 372, h: 122 }];
+/// Distance from the top, label.
+const LABELS: [(i32, &str); 6] =
+    [(20, "Background"), (58, "Title bar"), (96, "Text"), (150, "Title alignment"), (188, "Background opacity"), (226, "Corner radius")];
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
-    static FONT: Cell<HFONT> = const { Cell::new(HFONT(std::ptr::null_mut())) };
+    static LOOK: Cell<Option<Look>> = const { Cell::new(None) };
+    static FONTS: RefCell<Option<Fonts>> = const { RefCell::new(None) };
     static FOCUS: Cell<i32> = const { Cell::new(0) };
     /// The fence, and its look as shown here.
     static SHOWN: Cell<Option<(u64, Style)>> = const { Cell::new(None) };
@@ -121,20 +126,13 @@ fn change(f: impl FnOnce(&mut Style)) {
 /// Puts the look into the controls.
 fn fill_in() {
     let (h, Some((_, s))) = (WINDOW.get(), SHOWN.get()) else { return };
+    ui::set_position(h, SEE_THROUGH, s.opacity);
+    ui::set_position(h, CORNERS, s.radius);
+    let chosen = ALIGN.iter().position(|a| a.0 == s.align).unwrap_or(0) as i32;
     unsafe {
-        for (id, value, text) in [(SEE_THROUGH, s.opacity, format!("{} %", s.opacity)), (CORNERS, s.radius, s.radius.to_string())] {
-            if let Ok(c) = GetDlgItem(Some(h), id)
-                && SendMessageW(c, TBM_GETPOS, None, None).0 != value as isize
-            {
-                SendMessageW(c, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(value as isize)));
-            }
-            let _ = SetDlgItemTextW(h, id + VALUE, PCWSTR(wide(&text).as_ptr()));
-        }
-        for id in [BACK, TITLE, TEXT] {
-            if let Ok(c) = GetDlgItem(Some(h), id) {
-                let _ = InvalidateRect(Some(c), None, false);
-            }
-        }
+        let _ = CheckRadioButton(h, LEFT, LEFT + 2, LEFT + chosen);
+        // The numbers are drawn by the window, the colours by their buttons.
+        let _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
     }
 }
 
@@ -150,7 +148,6 @@ fn create(title: &str, fence: Rect) -> Result<()> {
                 lpszClassName: CLASS,
                 hIcon: tray::make_icon(),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
                 ..Default::default()
             });
         }
@@ -189,6 +186,11 @@ fn beside(fence: Rect, (w, h): (i32, i32), work: Rect, gap: i32) -> (i32, i32) {
     (x, fence.y.min(work.y + work.h - h).max(work.y))
 }
 
+fn scaled(r: Rect, dpi: u32) -> Rect {
+    let s = |n| scale(n, dpi);
+    Rect { x: s(r.x), y: s(r.y), w: s(r.w), h: s(r.h) }
+}
+
 /// Makes all controls for the window's scaling, replacing earlier ones.
 fn make_controls(h: HWND) -> Result<()> {
     unsafe {
@@ -196,63 +198,60 @@ fn make_controls(h: HWND) -> Result<()> {
             DestroyWindow(c)?;
         }
         let dpi = GetDpiForWindow(h);
-        let mut m = NONCLIENTMETRICSW { cbSize: size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
-        let _ = SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, m.cbSize, Some(&mut m as *mut _ as *mut _), 0, dpi);
-        let font = CreateFontIndirectW(&m.lfMessageFont);
-        let old = FONT.replace(font);
-        if !old.is_invalid() {
-            let _ = DeleteObject(old.into());
+        let look = Look::now();
+        LOOK.set(Some(look));
+        FONTS.set(Some(Fonts::new(dpi)));
+        let at = |x, y, w, h| scaled(Rect { x, y, w, h }, dpi);
+        let button = WS_GROUP.0 | WS_TABSTOP.0;
+        // The names here are for screen readers.
+        for (id, y, name) in [(BACK, 20, "Background color"), (TITLE, 58, "Title bar color"), (TEXT, 96, "Text color")] {
+            ui::add(h, WC_BUTTONW, name, button, at(250, y, 120, 30), id)?;
         }
-        let inst = GetModuleHandleW(None)?;
-        let add = |class: PCWSTR, text: &str, style: u32, (x, y, w, height): (i32, i32, i32, i32), id: i32| -> Result<HWND> {
-            let s = |n| scale(n, dpi);
-            let c = CreateWindowExW(
-                WINDOW_EX_STYLE(0), class, PCWSTR(wide(text).as_ptr()), WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
-                s(x), s(y), s(w), s(height), Some(h), Some(HMENU(id as usize as *mut _)), Some(inst.into()), None,
-            )?;
-            SendMessageW(c, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(0)));
-            Ok(c)
-        };
-        let tab = WS_TABSTOP.0;
-        for (id, y, label) in [(BACK, 14, "Background"), (TITLE, 44, "Title bar"), (TEXT, 74, "Text")] {
-            add(WC_STATICW, label, 0, (14, y + 3, 130, 20), -1)?;
-            // The text is not drawn, but screen readers read it.
-            add(WC_BUTTONW, &format!("{label} color"), tab | BS_OWNERDRAW as u32, (150, y, 166, 24), id)?;
+        for (i, (_, name)) in ALIGN.iter().enumerate() {
+            let first = if i == 0 { button } else { 0 };
+            let name = format!("Title alignment: {name}");
+            ui::add(h, WC_BUTTONW, &name, first | BS_AUTORADIOBUTTON as u32, at(166 + i as i32 * 69, 150, 66, 30), LEFT + i as i32)?;
         }
-        add(WC_STATICW, "", LINE, (14, 110, SIZE.0 - 28, 2), -1)?;
-        for (id, y, label, (min, max), page) in [(SEE_THROUGH, 122, "Background opacity", OPACITY, 10), (CORNERS, 154, "Corner radius", RADIUS, 4)] {
-            add(WC_STATICW, label, 0, (14, y + 3, 130, 20), -1)?;
-            let c = add(TRACKBAR_CLASSW, label, tab | TBS_NOTICKS, (143, y, 132, 26), id)?;
-            SendMessageW(c, TBM_SETRANGEMIN, Some(WPARAM(0)), Some(LPARAM(min as isize)));
-            SendMessageW(c, TBM_SETRANGEMAX, Some(WPARAM(0)), Some(LPARAM(max as isize)));
-            SendMessageW(c, TBM_SETPAGESIZE, None, Some(LPARAM(page)));
-            add(WC_STATICW, "", 0, (280, y + 3, 40, 20), id + VALUE)?;
-        }
-        add(WC_STATICW, "", LINE, (14, 190, SIZE.0 - 28, 2), -1)?;
-        add(WC_BUTTONW, "Use for all fences", tab, (14, 203, 150, 26), ALL)?;
-        add(WC_BUTTONW, "Reset", tab, (226, 203, 90, 26), RESET)?;
+        ui::slider(h, "Background opacity", at(166, 188, 156, 30), SEE_THROUGH, OPACITY, 10)?;
+        ui::slider(h, "Corner radius", at(166, 226, 156, 30), CORNERS, RADIUS, 4)?;
+        ui::add(h, WC_BUTTONW, "Use for all fences", button, at(14, 276, 180, 32), ALL)?;
+        ui::add(h, WC_BUTTONW, "Reset", button, at(276, 276, 110, 32), RESET)?;
+        ui::frame(h, &look);
     }
     Ok(())
 }
 
-fn draw_swatch(d: &DRAWITEMSTRUCT) {
-    let Some((_, s)) = SHOWN.get() else { return };
-    let c = super::paint::color(color_of(s, d.CtlID as i32));
-    unsafe {
-        FrameRect(d.hDC, &d.rcItem, GetSysColorBrush(COLOR_BTNSHADOW));
-        let mut r = d.rcItem;
-        let _ = InflateRect(&mut r, -1, -1);
-        SetDCBrushColor(d.hDC, c);
-        FillRect(d.hDC, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
-        if d.itemState.0 & ODS_FOCUS.0 != 0 {
-            // White under it, or it would not show on some colours.
-            let _ = InflateRect(&mut r, -2, -2);
-            FrameRect(d.hDC, &r, HBRUSH(GetStockObject(WHITE_BRUSH).0));
-            SetTextColor(d.hDC, COLORREF(0));
-            SetBkColor(d.hDC, COLORREF(0xFFFFFF));
-            let _ = DrawFocusRect(d.hDC, &r);
-        }
-    }
+fn paint(h: HWND) {
+    let (Some(look), Some((_, s)), dpi) = (LOOK.get(), SHOWN.get(), unsafe { GetDpiForWindow(h) }) else { return };
+    FONTS.with_borrow(|f| {
+        let Some(f) = f else { return };
+        ui::paint_window(h, &look, |c| {
+            for r in CARDS {
+                c.framed(scaled(r, dpi), scale(6, dpi), scale(1, dpi), if look.card == look.back { look.line } else { look.card }, look.card);
+            }
+            for (y, label) in LABELS {
+                c.text(f.body, label, scaled(Rect { x: 28, y, w: 136, h: 30 }, dpi), look.text, DT_LEFT);
+            }
+            for (y, value) in [(188, format!("{} %", s.opacity)), (226, s.radius.to_string())] {
+                c.text(f.body, &value, scaled(Rect { x: 322, y, w: 48, h: 30 }, dpi), look.text, DT_RIGHT);
+            }
+        });
+    });
+}
+
+fn draw(h: HWND, d: &NMCUSTOMDRAW) -> LRESULT {
+    let id = d.hdr.idFrom as i32;
+    let (look, Some((_, s))) = (LOOK.get().unwrap_or_else(Look::now), SHOWN.get()) else { return LRESULT(0) };
+    let (under, kind) = match id {
+        BACK | TITLE | TEXT => (look.card, Kind::Swatch(color_of(s, id))),
+        SEE_THROUGH | CORNERS => (look.card, Kind::Slider),
+        ALL | RESET => (look.back, Kind::Push),
+        _ => (look.card, Kind::Choice(ALIGN[(id - LEFT).clamp(0, 2) as usize].1)),
+    };
+    FONTS.with_borrow(|f| match f {
+        Some(f) => ui::draw(d, &look, f, unsafe { GetDpiForWindow(h) }, under, kind),
+        None => LRESULT(0),
+    })
 }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -269,6 +268,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                         let _ = EnableWindow(h, false);
                         app::pick_color(fence, id, s, h);
                     }
+                    (LEFT..=310, _) if code == BN_CLICKED => change(|s| s.align = ALIGN[(id - LEFT) as usize].0),
                     (ALL, Some((fence, _))) if code == BN_CLICKED => app::restyle_all(fence),
                     (RESET, _) if code == BN_CLICKED => change(|s| *s = Style::default()),
                     _ => {}
@@ -277,7 +277,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
             WM_HSCROLL => {
                 let c = HWND(lp.0 as *mut _);
-                let n = SendMessageW(c, TBM_GETPOS, None, None).0 as u32;
+                let n = SendMessageW(c, ui::TBM_GETPOS, None, None).0 as u32;
                 match GetDlgCtrlID(c) {
                     SEE_THROUGH => change(|s| s.opacity = n),
                     CORNERS => change(|s| s.radius = n),
@@ -285,9 +285,18 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }
                 return LRESULT(0);
             }
-            WM_DRAWITEM => {
-                draw_swatch(&*(lp.0 as *const DRAWITEMSTRUCT));
-                return LRESULT(1);
+            WM_NOTIFY if (*(lp.0 as *const NMHDR)).code == NM_CUSTOMDRAW => return draw(h, &*(lp.0 as *const NMCUSTOMDRAW)),
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                paint(h);
+                return LRESULT(0);
+            }
+            // Another theme, accent color or contrast. The message goes on to Windows as well.
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                let look = Look::now();
+                if LOOK.replace(Some(look)) != Some(look) {
+                    ui::frame(h, &look);
+                }
             }
             // Windows gives the keyboard to the window itself, where Space would do nothing.
             WM_ACTIVATE if wp.0 & 0xFFFF == WA_INACTIVE as usize => {
@@ -312,7 +321,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
             WM_DESTROY => {
                 WINDOW.set(HWND::default());
-                let _ = DeleteObject(FONT.take().into());
+                FONTS.take();
                 if let Some((id, _)) = SHOWN.take() {
                     app::customized(id);
                 }

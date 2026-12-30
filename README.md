@@ -17,11 +17,13 @@ showing a folder.*
 - **Shortcut fences** hold links to programs, files, folders and Start menu apps. Drop them in.
 - **Items leave the desktop** while they are in a shortcut fence, and return when you take them
   out or close Paddock. Items from anywhere else are only linked and never move.
+- **Shortcuts on the desktop that all accounts share** leave it too. Paddock hides only their icon,
+  so it needs no administrator rights and other accounts notice nothing.
 - **Portal fences** show a folder that lives somewhere else and follow its changes.
 - **Double-click the empty desktop** to hide the icons and fences, and again to bring them back.
 - **Auto hide** dims fences while the mouse is elsewhere, after a time you choose.
 - **Auto collapse** shows only a fence's title until you point at it.
-- **Customize** each fence: colors, background opacity and corner radius.
+- **Customize** each fence: colors, title alignment, background opacity and corner radius.
 - **Fences at the bottom of the screen** keep their title at the bottom edge and open upwards.
 - **New fence and New portal** in the desktop's own right-click menu.
 - **Classic right-click menu** switches back to the menu from before Windows 11.
@@ -31,7 +33,7 @@ showing a folder.*
 |---|---|
 | Memory | about 3 MB (private) |
 | Processor, idle | close to zero |
-| Program size | about 740 KB, one file |
+| Program size | about 790 KB, one file |
 
 ## Use
 
@@ -49,18 +51,25 @@ Start `paddock.exe`. Everything is in the menu of its tray icon and in the setti
 
 ![The settings window](docs/images/settings.png)
 
-Changes apply at once.
+The settings are in three categories. Changes apply at once. The window follows the light or dark theme
+and the accent color of Windows.
 
-| Setting | What it does |
+| General | What it does |
 |---|---|
-| Double-click the desktop... | Off: double-clicking the desktop does nothing. Hide in the tray menu still works |
-| Classic right-click menu | Switches the menu for your user account. Asks before restarting Explorer |
-| "New fence" and "New portal"... | Adds both to the desktop's right-click menu. In the Windows 11 menu they are under "Show more options". On by default |
-| Replace all desktop icons | Hides the normal icons and keeps the fences |
 | Start with Windows | Starts Paddock when you sign in |
-| Move desktop items into fences | An item dropped from your desktop is moved to the folder `Paddock items (name of this PC)`, next to your desktop folder. It returns when you remove it, delete the fence, turn this off or close Paddock. On by default |
-| Auto hide | Dims every fence after 1 to 600 seconds, to 10 to 90 % of its normal strength |
+
+| Desktop | What it does |
+|---|---|
+| Hide with a double-click | Off: double-clicking the desktop does nothing. Hide in the tray menu still works |
+| Replace desktop icons | Hides the normal icons and keeps the fences |
+| Classic right-click menu | Switches the menu for your user account. Asks before restarting Explorer |
+| Paddock in the desktop menu | Adds "New fence" and "New portal" to the desktop's right-click menu. In the Windows 11 menu they are under "Show more options". On by default |
+
+| Fences | What it does |
+|---|---|
+| Move desktop items into fences | An item dropped from your desktop is moved to the folder `Paddock items (name of this PC)`, next to your desktop folder. A file from the desktop that all accounts share stays where it is, and only its icon is hidden. Both return when you remove the item, delete the fence, turn this off or close Paddock. On by default |
 | Auto collapse | Every fence opens when you point at it and closes when you leave. It stays open while its menu, a rename box or a drag is in use. Rolling up by double-click is off meanwhile |
+| Auto hide | Dims every fence after 1 to 60 seconds, to 10 to 90 % of its normal strength |
 
 - Move a fence by its title, resize it by its edges, double-click the title to roll it up.
 - Drop a fence at the bottom edge of a screen to attach it there: the title stays at the bottom, the
@@ -77,7 +86,7 @@ Right-click the title of a fence or portal and choose Customize...
 
 ![A portal and its Customize window](docs/images/customize.png)
 
-Changes show at once and are saved. The opacity is only for the background: icons and text stay solid.
+Changes show at once and are saved. The alignment is for the title only. The opacity is only for the background: icons and text stay solid.
 "Use for all fences" copies this look to the others, and "Reset" goes back to the standard look.
 
 ## Build
@@ -121,6 +130,9 @@ choose Exit and delete `paddock.exe` and `%APPDATA%\Paddock`.
 go back. If one cannot, for example because it is open in a program, Paddock names it, the reason
 and its folder. Close it and do the same again, or move it back yourself.
 
+**A program's icon is missing from the desktop.** If Paddock was ended by force, click the empty desktop
+and press F5. The shortcut itself never left.
+
 **A copy you saved from a fence is on the desktop.** "Save as" suggests the folder the item is in.
 Paddock moves such copies to the desktop when it starts or closes.
 
@@ -146,7 +158,8 @@ reg delete "HKCU\Software\Classes\DesktopBackground\Shell\Paddock.NewPortal" /f
 - While a desktop item is in a fence its path is different, so recent-file lists and links to it do
   not work until it returns. OneDrive syncs the move if it holds your desktop.
 - Returning items take the first free spot on the desktop, not their old one.
-- Items on the desktop shared by all users stay there and are only linked.
+- An icon that Paddock hides on the shared desktop can flash for a moment when something else on the
+  desktop changes. Folders on the shared desktop stay visible.
 - If your desktop folder moves to another drive while items are in fences, Paddock cannot bring them
   back by itself. It tells you where they are. Choose Exit before you move the desktop.
 - `paddock.exe`, its settings and the folders around them are never moved into a fence.

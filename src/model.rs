@@ -2,6 +2,7 @@
 
 use crate::items::same_path;
 use crate::style::Style;
+use crate::veil::Spot;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -26,6 +27,8 @@ pub struct Settings {
     pub auto_collapse: bool,
     /// Items from the user's desktop leave it while they are in a fence. See `shelf`.
     pub move_items: bool,
+    /// The user was asked once about items that were in fences before they could leave the desktop.
+    pub asked_to_hide: bool,
 }
 
 pub const HIDE_SECS: (u32, u32) = (1, 600);
@@ -46,6 +49,7 @@ impl Default for Settings {
             auto_hide_percent: 30,
             auto_collapse: false,
             move_items: true,
+            asked_to_hide: false,
         }
     }
 }
@@ -83,11 +87,17 @@ pub struct ItemRef {
     /// When that file was created, to tell it from another one with the same name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub born: Option<u64>,
+    /// Its icon on the shared desktop is hidden. See `veil`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// Where that icon was, until it is back there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot: Option<Spot>,
 }
 
 impl ItemRef {
     pub fn link(target: String, label: String) -> ItemRef {
-        ItemRef { target, label, home: None, born: None }
+        ItemRef { target, label, home: None, born: None, hidden: false, spot: None }
     }
 }
 

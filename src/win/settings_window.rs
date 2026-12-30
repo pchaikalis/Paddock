@@ -1,7 +1,9 @@
-//! The settings window: an ordinary window with standard controls, gone from memory when closed.
+//! The settings window: categories at the left, a switch for each setting at the right. Gone from
+//! memory when closed.
 
-use super::{app, from_wide, tray, wide};
-use crate::layout::scale;
+use super::ui::{self, Fonts, Kind, Look};
+use super::{app, tray};
+use crate::layout::{Rect, scale};
 use crate::model::{HIDE_PERCENT, HIDE_SECS};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::*;
@@ -45,35 +47,63 @@ pub struct Values {
 
 const CLASS: PCWSTR = w!("PaddockSettings");
 /// Client size at 96 DPI.
-const SIZE: (i32, i32) = (430, 302);
+const SIZE: (i32, i32) = (640, 366);
 
-/// SS_ETCHEDHORZ, which the `windows` crate lacks here.
-const LINE: u32 = 0x10;
 const SECONDS: i32 = 201;
 const PERCENT: i32 = 202;
+/// The slider ends here. A longer time that was saved before stays until it is moved.
+const MOST_SECONDS: u32 = 60;
 
-type Make = fn(bool) -> Change;
+/// Control id, name, picture from the Windows icon font.
+const PAGES: [(i32, &str, &str); 3] = [(401, "General", "\u{E713}"), (402, "Desktop", "\u{E7F4}"), (403, "Fences", "\u{F0E2}")];
 
-/// Control id, distance from the top, label, change.
-const BOXES: [(i32, i32, &str, Make); 8] = [
-    (101, 14, "Double-click the desktop to hide icons and fences", Change::DoubleClick),
-    (102, 40, "Classic right-click menu", Change::ClassicMenu),
-    (103, 66, "\u{201C}New fence\u{201D} and \u{201C}New portal\u{201D} in the desktop's right-click menu", Change::DesktopMenu),
-    (104, 92, "Replace all desktop icons", Change::ReplaceIcons),
-    (105, 118, "Start with Windows", Change::Autostart),
-    (108, 144, "Move desktop items into fences, and back when Paddock closes", Change::MoveItems),
-    (106, 184, "Auto hide: dim fences while the mouse is elsewhere", Change::AutoHide),
-    (107, 264, "Auto collapse: show only the title until the mouse is on a fence", Change::AutoCollapse),
+struct Row {
+    id: i32,
+    /// Index in `PAGES`.
+    page: usize,
+    /// Place on its page.
+    slot: i32,
+    name: &'static str,
+    about: &'static str,
+    change: fn(bool) -> Change,
+    is_on: fn(&Values) -> bool,
+}
+
+const fn row(id: i32, page: usize, slot: i32, name: &'static str, about: &'static str, change: fn(bool) -> Change, is_on: fn(&Values) -> bool) -> Row {
+    Row { id, page, slot, name, about, change, is_on }
+}
+
+const ROWS: [Row; 8] = [
+    row(105, 0, 0, "Start with Windows", "Start Paddock when you sign in", Change::Autostart, |v| v.autostart),
+    row(101, 1, 0, "Hide with a double-click", "Double-click the empty desktop to hide icons and fences", Change::DoubleClick, |v| v.double_click),
+    row(104, 1, 1, "Replace desktop icons", "Hide the normal icons and keep only the fences", Change::ReplaceIcons, |v| v.replace_icons),
+    row(102, 1, 2, "Classic right-click menu", "The full menu from before Windows 11, everywhere", Change::ClassicMenu, |v| v.classic_menu),
+    row(103, 1, 3, "Paddock in the desktop menu", "Adds \u{201C}New fence\u{201D} and \u{201C}New portal\u{201D}", Change::DesktopMenu, |v| v.desktop_menu),
+    row(108, 2, 0, "Move desktop items into fences", "They return to the desktop when you close Paddock", Change::MoveItems, |v| v.move_items),
+    row(107, 2, 1, "Auto collapse", "Show only the title until you point at a fence", Change::AutoCollapse, |v| v.auto_collapse),
+    row(106, 2, 2, "Auto hide", "Dim fences while the mouse is elsewhere", Change::AutoHide, |v| v.auto_hide),
 ];
+/// The page with the sliders, which come below its rows.
+const SLIDERS: usize = 2;
+
+const fn row_place(slot: i32) -> Rect {
+    Rect { x: 164, y: 54 + slot * 64, w: 460, h: 58 }
+}
+
+const fn slider_card() -> Rect {
+    let r = row_place(3);
+    Rect { h: 96, ..r }
+}
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
-    static FONT: Cell<HFONT> = const { Cell::new(HFONT(std::ptr::null_mut())) };
+    static LOOK: Cell<Option<Look>> = const { Cell::new(None) };
+    static FONTS: RefCell<Option<Fonts>> = const { RefCell::new(None) };
+    /// Stays while Paddock runs.
+    static PAGE: Cell<usize> = const { Cell::new(0) };
     /// The control that had the keyboard when the window was last in front.
     static FOCUS: Cell<i32> = const { Cell::new(0) };
-    static SHOWN: RefCell<Option<Values>> = const { RefCell::new(None) };
-    /// The program itself is filling in the controls.
-    static FILLING: Cell<bool> = const { Cell::new(false) };
+    static SHOWN: Cell<Option<Values>> = const { Cell::new(None) };
 }
 
 /// Opens the window, or brings the open one forward.
@@ -88,11 +118,12 @@ pub fn open(v: &Values) {
     }
 }
 
-/// Like the window's own close button: a number just typed still counts.
 pub fn close() {
     let h = WINDOW.get();
     if !h.is_invalid() {
-        unsafe { SendMessageW(h, WM_CLOSE, None, None) };
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
     }
 }
 
@@ -113,32 +144,41 @@ pub fn show(v: &Values) {
     if h.is_invalid() {
         return;
     }
-    let before = SHOWN.replace(Some(*v));
-    FILLING.set(true);
-    let states = [v.double_click, v.classic_menu, v.desktop_menu, v.replace_icons, v.autostart, v.move_items, v.auto_hide, v.auto_collapse];
+    SHOWN.set(Some(*v));
     unsafe {
-        for ((id, ..), on) in BOXES.iter().zip(states) {
-            let _ = CheckDlgButton(h, *id, if on { BST_CHECKED } else { BST_UNCHECKED });
+        for r in &ROWS {
+            let _ = CheckDlgButton(h, r.id, if (r.is_on)(v) { BST_CHECKED } else { BST_UNCHECKED });
         }
-        // Only a changed number is written, so the caret stays where the user is typing.
-        for (id, new, old) in [(SECONDS, v.seconds, before.map(|b| b.seconds)), (PERCENT, v.percent, before.map(|b| b.percent))] {
-            if old != Some(new) && number(h, id) != new.to_string() {
-                let _ = SetDlgItemInt(h, id, new, false);
-            }
+        for id in [SECONDS, PERCENT] {
             if let Ok(c) = GetDlgItem(Some(h), id) {
                 let _ = EnableWindow(c, v.auto_hide);
             }
-            if let Ok(c) = GetDlgItem(Some(h), id + 100) {
-                let _ = EnableWindow(c, v.auto_hide);
-            }
         }
+        ui::set_position(h, SECONDS, v.seconds.min(MOST_SECONDS));
+        ui::set_position(h, PERCENT, v.percent);
+        // The numbers next to the sliders are drawn by the window.
+        let _ = InvalidateRect(Some(h), None, false);
     }
-    FILLING.set(false);
+}
+
+fn go_to(h: HWND, page: usize) {
+    PAGE.set(page);
+    let show = |id, on| unsafe {
+        if let Ok(c) = GetDlgItem(Some(h), id) {
+            let _ = ShowWindow(c, if on { SW_SHOWNA } else { SW_HIDE });
+        }
+    };
+    ROWS.iter().for_each(|r| show(r.id, r.page == page));
+    [SECONDS, PERCENT, SECONDS + ui::LABEL, PERCENT + ui::LABEL].into_iter().for_each(|id| show(id, page == SLIDERS));
+    unsafe {
+        let _ = CheckRadioButton(h, PAGES[0].0, PAGES[2].0, PAGES[page].0);
+        let _ = InvalidateRect(Some(h), None, false);
+    }
 }
 
 fn create() -> Result<()> {
     unsafe {
-        let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_UPDOWN_CLASS });
+        let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_BAR_CLASSES });
         let inst = GetModuleHandleW(None)?;
         let mut known = WNDCLASSW::default();
         if GetClassInfoW(Some(inst.into()), CLASS, &mut known).is_err() {
@@ -148,7 +188,6 @@ fn create() -> Result<()> {
                 lpszClassName: CLASS,
                 hIcon: tray::make_icon(),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
                 ..Default::default()
             });
         }
@@ -160,7 +199,7 @@ fn create() -> Result<()> {
             WS_EX_CONTROLPARENT, CLASS, w!("Paddock settings"), style, p.x, p.y, 10, 10, None, None, Some(inst.into()), None,
         )?;
         WINDOW.set(h);
-        FOCUS.set(BOXES[0].0);
+        FOCUS.set(PAGES[PAGE.get()].0);
         let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut m);
         let dpi = GetDpiForWindow(h);
@@ -181,98 +220,77 @@ fn fill(h: HWND) -> Result<()> {
             DestroyWindow(c)?;
         }
         let dpi = GetDpiForWindow(h);
-        let mut m = NONCLIENTMETRICSW { cbSize: size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
-        let _ = SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, m.cbSize, Some(&mut m as *mut _ as *mut _), 0, dpi);
-        let font = CreateFontIndirectW(&m.lfMessageFont);
-        let old = FONT.replace(font);
-        if !old.is_invalid() {
-            let _ = DeleteObject(old.into());
+        let look = Look::now();
+        LOOK.set(Some(look));
+        FONTS.set(Some(Fonts::new(dpi)));
+        let at = |r: Rect| scaled(r, dpi);
+        // In the order of the Tab key. The arrow keys go through the categories.
+        for (i, (id, name, _)) in PAGES.iter().enumerate() {
+            let first = if i == 0 { WS_GROUP.0 | WS_TABSTOP.0 } else { 0 };
+            ui::add(h, WC_BUTTONW, name, first | BS_AUTORADIOBUTTON as u32, at(Rect { x: 8, y: 16 + i as i32 * 42, w: 140, h: 38 }), *id)?;
         }
-        let inst = GetModuleHandleW(None)?;
-        let add = |class: PCWSTR, text: &str, style: u32, (x, y, w, height): (i32, i32, i32, i32), id: i32| -> Result<HWND> {
-            let s = |n| scale(n, dpi);
-            let ex = if class == WC_EDITW { WS_EX_CLIENTEDGE } else { WINDOW_EX_STYLE(0) };
-            let c = CreateWindowExW(
-                ex, class, PCWSTR(wide(text).as_ptr()), WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
-                s(x), s(y), s(w), s(height), Some(h), Some(HMENU(id as usize as *mut _)), Some(inst.into()), None,
-            )?;
-            SendMessageW(c, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(0)));
-            Ok(c)
-        };
-        let tab = WS_TABSTOP.0;
-        for (id, y, label, _) in BOXES {
-            // Created in the order of the Tab key.
-            if id == 107 {
-                add(WC_STATICW, "Dim after", 0, (34, 216, 60, 20), -1)?;
-                let e = add(WC_EDITW, "", tab | (ES_NUMBER | ES_RIGHT) as u32, (96, 213, 60, 23), SECONDS)?;
-                spin(&add, e, SECONDS, HIDE_SECS)?;
-                add(WC_STATICW, "seconds, to", 0, (164, 216, 68, 20), -1)?;
-                let e = add(WC_EDITW, "", tab | (ES_NUMBER | ES_RIGHT) as u32, (234, 213, 60, 23), PERCENT)?;
-                spin(&add, e, PERCENT, HIDE_PERCENT)?;
-                add(WC_STATICW, "% of normal", 0, (302, 216, 100, 20), -1)?;
-                add(WC_STATICW, "", LINE, (14, 252, SIZE.0 - 28, 2), -1)?;
-            } else if id == 106 {
-                add(WC_STATICW, "", LINE, (14, 173, SIZE.0 - 28, 2), -1)?;
+        for r in &ROWS {
+            ui::add(h, WC_BUTTONW, r.name, WS_GROUP.0 | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32, at(row_place(r.slot)), r.id)?;
+        }
+        let c = slider_card();
+        ui::slider(h, "Auto hide: dim after, in seconds", at(Rect { x: c.x + 110, y: c.y + 14, w: 260, h: 30 }), SECONDS, (HIDE_SECS.0, MOST_SECONDS), 5)?;
+        ui::slider(h, "Auto hide: dim to, in percent", at(Rect { x: c.x + 110, y: c.y + 52, w: 260, h: 30 }), PERCENT, HIDE_PERCENT, 10)?;
+        go_to(h, PAGE.get());
+        ui::frame(h, &look);
+    }
+    Ok(())
+}
+
+fn scaled(r: Rect, dpi: u32) -> Rect {
+    let s = |n| scale(n, dpi);
+    Rect { x: s(r.x), y: s(r.y), w: s(r.w), h: s(r.h) }
+}
+
+/// The heading, and what belongs to the sliders.
+fn paint(h: HWND) {
+    let (Some(look), dpi, page) = (LOOK.get(), unsafe { GetDpiForWindow(h) }, PAGE.get()) else { return };
+    FONTS.with_borrow(|f| {
+        let Some(f) = f else { return };
+        ui::paint_window(h, &look, |c| {
+            c.text(f.head, PAGES[page].1, scaled(Rect { x: 164, y: 14, w: 460, h: 30 }, dpi), look.text, DT_LEFT);
+            if let (SLIDERS, Some(v)) = (page, SHOWN.get()) {
+                let card = slider_card();
+                c.framed(scaled(card, dpi), scale(6, dpi), scale(1, dpi), if look.card == look.back { look.line } else { look.card }, look.card);
+                let ink = if v.auto_hide { look.text } else { look.faint };
+                for (y, name, value) in [(14, "Dim after", format!("{} s", v.seconds)), (52, "Dim to", format!("{} %", v.percent))] {
+                    let y = card.y + y;
+                    c.text(f.body, name, scaled(Rect { x: card.x + 16, y, w: 90, h: 30 }, dpi), ink, DT_LEFT);
+                    c.text(f.body, &value, scaled(Rect { x: card.x + 380, y, w: 64, h: 30 }, dpi), ink, DT_RIGHT);
+                }
             }
-            add(WC_BUTTONW, label, tab | BS_AUTOCHECKBOX as u32, (14, y, SIZE.0 - 28, 22), id)?;
-        }
+        });
+    });
+}
+
+/// A slider has moved, or was only touched.
+fn slid(h: HWND, id: i32) {
+    let (Some(v), Some(n)) = (SHOWN.get(), ui::position(h, id)) else { return };
+    match id {
+        SECONDS if n != v.seconds.min(MOST_SECONDS) => app::apply(Change::Seconds(n)),
+        PERCENT if n != v.percent => app::apply(Change::Percent(n)),
+        _ => {}
     }
-    Ok(())
 }
 
-type Add<'a> = &'a dyn Fn(PCWSTR, &str, u32, (i32, i32, i32, i32), i32) -> Result<HWND>;
-
-/// The little arrows at a number field.
-fn spin(add: Add, edit: HWND, id: i32, (min, max): (u32, u32)) -> Result<()> {
-    let style = UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS;
-    let c = add(UPDOWN_CLASSW, "", style, (0, 0, 0, 0), id + 100)?;
-    unsafe {
-        SendMessageW(c, UDM_SETBUDDY, Some(WPARAM(edit.0 as usize)), None);
-        SendMessageW(c, UDM_SETRANGE32, Some(WPARAM(min as usize)), Some(LPARAM(max as isize)));
-        SendMessageW(edit, EM_SETLIMITTEXT, Some(WPARAM(3)), None);
-    }
-    Ok(())
-}
-
-fn number(h: HWND, id: i32) -> String {
-    let mut b = [0u16; 16];
-    unsafe { GetDlgItemTextW(h, id, &mut b) };
-    from_wide(&b)
-}
-
-/// None if it is not a number at all.
-fn typed_number(text: &str, min: u32, max: u32) -> Option<u32> {
-    let text = text.trim();
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some(text.parse().unwrap_or(max).clamp(min, max))
-}
-
-/// While typing, only a number that is fine as it stands counts.
-fn finished_number(text: &str, min: u32, max: u32) -> Option<u32> {
-    text.trim().parse().ok().filter(|n| (min..=max).contains(n))
-}
-
-/// Applies a number field. `done`: the user has left it, so a bad entry is put right.
-fn take_number(h: HWND, id: i32, done: bool) {
-    let Some(shown) = SHOWN.with_borrow(|s| *s) else { return };
-    let (limits, old, change): (_, _, fn(u32) -> Change) = match id {
-        SECONDS => (HIDE_SECS, shown.seconds, Change::Seconds),
-        _ => (HIDE_PERCENT, shown.percent, Change::Percent),
+fn draw(h: HWND, d: &NMCUSTOMDRAW) -> LRESULT {
+    let id = d.hdr.idFrom as i32;
+    let look = LOOK.get().unwrap_or_else(Look::now);
+    let (under, kind) = if let Some(r) = ROWS.iter().find(|r| r.id == id) {
+        (look.back, Kind::Switch(r.about))
+    } else if let Some(p) = PAGES.iter().find(|p| p.0 == id) {
+        (look.back, Kind::Category(p.2))
+    } else {
+        (look.card, Kind::Slider)
     };
-    let read = if done { typed_number } else { finished_number };
-    let new = read(&number(h, id), limits.0, limits.1);
-    if done && new.unwrap_or(old).to_string() != number(h, id) {
-        FILLING.set(true);
-        unsafe {
-            let _ = SetDlgItemInt(h, id, new.unwrap_or(old), false);
-        }
-        FILLING.set(false);
-    }
-    if let Some(n) = new.filter(|n| *n != old) {
-        app::apply(change(n));
-    }
+    FONTS.with_borrow(|f| match f {
+        Some(f) => ui::draw(d, &look, f, unsafe { GetDpiForWindow(h) }, under, kind),
+        None => LRESULT(0),
+    })
 }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -282,31 +300,23 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 let (id, code) = ((wp.0 & 0xFFFF) as i32, (wp.0 >> 16) as u32);
                 if id == IDCANCEL.0 {
                     let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
-                } else if id == SECONDS || id == PERCENT {
-                    if FILLING.get() {
-                        return LRESULT(0);
+                } else if code == BN_CLICKED {
+                    if let Some(page) = PAGES.iter().position(|p| p.0 == id) {
+                        go_to(h, page);
+                    } else if let Some(r) = ROWS.iter().find(|r| r.id == id) {
+                        app::apply((r.change)(IsDlgButtonChecked(h, id) == BST_CHECKED.0));
                     }
-                    match code {
-                        // Once the user pauses.
-                        EN_CHANGE => {
-                            SetTimer(Some(h), id as usize, 500, None);
-                        }
-                        EN_KILLFOCUS => {
-                            let _ = KillTimer(Some(h), id as usize);
-                            take_number(h, id, true);
-                        }
-                        _ => {}
-                    }
-                } else if code == BN_CLICKED
-                    && let Some((.., change)) = BOXES.iter().find(|b| b.0 == id)
-                {
-                    app::apply(change(IsDlgButtonChecked(h, id) == BST_CHECKED.0));
                 }
                 return LRESULT(0);
             }
-            WM_TIMER => {
-                let _ = KillTimer(Some(h), wp.0);
-                take_number(h, wp.0 as i32, false);
+            WM_HSCROLL => {
+                slid(h, GetDlgCtrlID(HWND(lp.0 as *mut _)));
+                return LRESULT(0);
+            }
+            WM_NOTIFY if (*(lp.0 as *const NMHDR)).code == NM_CUSTOMDRAW => return draw(h, &*(lp.0 as *const NMCUSTOMDRAW)),
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                paint(h);
                 return LRESULT(0);
             }
             // Windows gives the keyboard to the window itself, where Space would do nothing.
@@ -325,24 +335,22 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             WM_DPICHANGED => {
                 let r = &*(lp.0 as *const RECT);
                 let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-                FILLING.set(true);
-                let made = fill(h);
-                FILLING.set(false);
-                if let (Ok(()), Some(v)) = (made, SHOWN.take()) {
+                if let (Ok(()), Some(v)) = (fill(h), SHOWN.get()) {
                     show(&v);
                 }
                 return LRESULT(0);
             }
-            WM_CLOSE => {
-                take_number(h, SECONDS, true);
-                take_number(h, PERCENT, true);
-                let _ = DestroyWindow(h);
-                return LRESULT(0);
+            // Another theme, accent color or contrast. The message goes on to Windows as well.
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                let look = Look::now();
+                if LOOK.replace(Some(look)) != Some(look) {
+                    ui::frame(h, &look);
+                }
             }
             WM_DESTROY => {
                 WINDOW.set(HWND::default());
                 SHOWN.take();
-                let _ = DeleteObject(FONT.take().into());
+                FONTS.take();
             }
             _ => {}
         }
@@ -355,21 +363,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn typed_numbers_are_held_to_the_limits() {
-        assert_eq!(typed_number("5", 1, 600), Some(5));
-        assert_eq!(typed_number(" 15 ", 1, 600), Some(15));
-        assert_eq!(typed_number("0", 1, 600), Some(1));
-        assert_eq!(typed_number("99999999999", 1, 600), Some(600));
-        assert_eq!(typed_number("", 1, 600), None);
-        assert_eq!(typed_number("abc", 1, 600), None);
+    fn every_row_has_its_own_place_on_a_page_that_is_big_enough() {
+        for (i, r) in ROWS.iter().enumerate() {
+            assert!(!ROWS[..i].iter().any(|o| o.id == r.id || (o.page, o.slot) == (r.page, r.slot)), "{}", r.name);
+            let p = row_place(r.slot);
+            assert!(p.x + p.w < SIZE.0 && p.y + p.h < SIZE.1);
+        }
+        let below = ROWS.iter().filter(|r| r.page == SLIDERS).all(|r| row_place(r.slot).y + row_place(r.slot).h < slider_card().y);
+        assert!(below && slider_card().y + slider_card().h < SIZE.1);
     }
 
     #[test]
-    fn half_typed_numbers_are_left_alone() {
-        // "5" on the way to "50" must not turn into the minimum under the user's hands.
-        assert_eq!(finished_number("5", 10, 90), None);
-        assert_eq!(finished_number("50", 10, 90), Some(50));
-        assert_eq!(finished_number("500", 10, 90), None);
-        assert_eq!(finished_number("", 10, 90), None);
+    fn a_switch_shows_and_changes_the_same_setting() {
+        let off = Values { double_click: false, classic_menu: false, desktop_menu: false, replace_icons: false, autostart: false, auto_hide: false, seconds: 5, percent: 30, auto_collapse: false, move_items: false };
+        for r in &ROWS {
+            let mut v = off;
+            match (r.change)(true) {
+                Change::DoubleClick(on) => v.double_click = on,
+                Change::ClassicMenu(on) => v.classic_menu = on,
+                Change::DesktopMenu(on) => v.desktop_menu = on,
+                Change::ReplaceIcons(on) => v.replace_icons = on,
+                Change::Autostart(on) => v.autostart = on,
+                Change::AutoHide(on) => v.auto_hide = on,
+                Change::AutoCollapse(on) => v.auto_collapse = on,
+                Change::MoveItems(on) => v.move_items = on,
+                Change::Seconds(_) | Change::Percent(_) => unreachable!(),
+            }
+            let on: Vec<i32> = ROWS.iter().filter(|o| (o.is_on)(&v)).map(|o| o.id).collect();
+            assert_eq!(on, [r.id]);
+        }
     }
 }

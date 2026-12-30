@@ -97,8 +97,21 @@ impl Shelf {
         s.items().filter(|i| i.home.is_some() && seen.insert(key(&i.target))).map(|i| i.target.clone()).collect()
     }
 
+    /// An item dragged in from our own folder must find its way back as well.
+    fn adopt(&self, s: &mut Settings) {
+        let ours = key(&text(&self.dir));
+        let inside = |t: &str| Path::new(t).parent().is_some_and(|d| key(&text(d)) == ours);
+        let strays: Vec<String> = s.items().filter(|i| i.home.is_none() && inside(&i.target)).map(|i| i.target.clone()).collect();
+        for t in strays {
+            let known = s.items().find(|i| i.home.is_some() && key(&i.target) == key(&t)).and_then(|i| i.home.clone());
+            let home = known.unwrap_or_else(|| text(&self.desktop.join(Path::new(&t).file_name().unwrap_or_default())));
+            repoint(s, &t, &t, Some(&home));
+        }
+    }
+
     /// Moves desktop items that are in a fence into our folder.
     pub fn take(&self, s: &mut Settings, targets: &[String], save: Save) -> Failed {
+        self.adopt(s);
         let (mut plan, mut planned) = (Vec::new(), HashSet::new());
         for t in targets.iter().filter(|t| self.takes(t)) {
             let from = Path::new(t);
@@ -167,6 +180,7 @@ impl Shelf {
 
     /// Brings disk and record together after the last run, however it ended.
     pub fn start(&self, s: &mut Settings, save: Save) -> Failed {
+        self.adopt(s);
         let stored = self.stored(s);
         if !s.move_items {
             return if stored.is_empty() { Vec::new() } else { self.release(s, &stored, save) };
@@ -491,6 +505,25 @@ mod tests {
         assert!(t.exit().is_empty());
         assert_eq!(names(&new), ["a.txt"]);
         assert_eq!(t.item(0, 0).home, Some(text(&new.join("a.txt"))));
+    }
+
+    #[test]
+    fn a_link_into_our_folder_brings_the_file_back_too() {
+        let mut t = Test::new();
+        let a = t.file("a.txt", "1");
+        t.take(&a);
+        let stored = t.item(0, 0).target;
+        t.link(1, &stored);
+        t.run(|h, s, save| h.take(s, std::slice::from_ref(&stored), save));
+        assert_eq!(t.item(1, 0).home, Some(a.clone()));
+        t.s.fences.remove(0);
+        assert!(t.exit().is_empty());
+        assert_eq!(t.desk_names(), ["a.txt"]);
+        // Even when no other item knows where it came from.
+        t.start();
+        repoint(&mut t.s, &stored, &stored, None);
+        t.start();
+        assert_eq!(t.item(0, 0).home, Some(a));
     }
 
     #[test]

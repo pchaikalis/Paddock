@@ -79,7 +79,7 @@ What the test on 2026-12-30 showed:
 
 ### Chosen on 2026-12-30: move files into fences
 
-Not built yet. The details below are proposals and await approval.
+Built. The user confirmed this choice after the retest below.
 
 - **What moves:** a file, folder or shortcut that lies directly on the user's own desktop and is dropped on a shortcut fence. Items from elsewhere stay links, as now. So do items on the shared desktop, which would need administrator rights, and these keep showing on the desktop.
 - **Where to:** `Paddock items`, a folder next to the desktop folder. It is on the same drive, so a move is an instant rename. Where OneDrive holds the desktop, it keeps holding the files.
@@ -92,7 +92,7 @@ Known drawbacks: the path of a file changes while it is in a fence, so recent-fi
 
 ### Retest on 2026-12-30: hiding without moving files works
 
-On a healthy Explorer, hiding with notices passed: no freeze, no other icon moved, and hidden icons returned to their exact spots. Details are in `docs/spike-results.md`. The user chose moving files before this result was known, so **the choice is open again**. Recommended: hide with notices, and leave files where they are.
+On a healthy Explorer, hiding with notices passed: no freeze, no other icon moved, and hidden icons returned to their exact spots. Details are in `docs/spike-results.md`. The user chose moving files before this result was known, was asked again, and **chose moving files**. Hiding stays a tested alternative.
 
 - **Drawback:** an icon flashes for up to about 60 ms when its file is saved or something else changes on the desktop.
 - **After a crash of Paddock:** nothing is moved or marked. Hidden icons come back when the desktop is refreshed.

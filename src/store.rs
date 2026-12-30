@@ -53,9 +53,29 @@ pub fn save(dir: &Path, s: &Settings) -> io::Result<()> {
     fs::rename(&tmp, dir.join(FILE))
 }
 
+/// Notes that the desktop icons are visible again, after the app has let go of its settings.
+pub fn icons_are_back(dir: &Path) {
+    if let Ok(Loaded::Ok(mut s)) = load(dir)
+        && std::mem::take(&mut s.icons_hidden_by_us)
+    {
+        let _ = save(dir, &s);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_icons_mark_is_cleared_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = Settings { icons_hidden_by_us: true, auto_hide_secs: 42, ..Default::default() };
+        save(dir.path(), &before).unwrap();
+        icons_are_back(dir.path());
+        let Loaded::Ok(after) = load(dir.path()).unwrap() else { panic!() };
+        assert!(!after.icons_hidden_by_us);
+        assert_eq!(after.auto_hide_secs, 42);
+    }
     use crate::model::{Fence, FenceKind, ItemRef, Placement};
 
     #[test]

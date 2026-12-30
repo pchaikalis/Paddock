@@ -5,7 +5,7 @@ use super::{drop_target, editor, item_menu, new_dib};
 use crate::items::{self, IconSource, MenuMode, icon_source, is_file_path};
 use crate::layout::Rect;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -75,12 +75,20 @@ pub fn ask_name(r: Rect, dpi: u32, text: &str, select: usize) -> Option<String> 
     answer(command(&[EDIT, &n(r.x), &n(r.y), &n(r.w), &n(r.h), &dpi.to_string(), &select.to_string(), text]).ok()?)
 }
 
-pub fn show_menu(mode: MenuMode, x: i32, y: i32, target: &str) -> items::MenuResult {
+/// Calls `closed` when a chosen command starts, because its windows can stay open for long.
+pub fn show_menu(mode: MenuMode, x: i32, y: i32, target: &str, closed: impl FnOnce()) -> items::MenuResult {
     let mode = if mode == MenuMode::Portal { "portal" } else { "shortcut" };
-    match exit_code(&[MENU, mode, &x.to_string(), &y.to_string(), target]) {
-        Ok(c) => items::MenuResult::from_code(c),
-        Err(_) => items::MenuResult::Failed,
-    }
+    let run = || -> io::Result<u32> {
+        let mut c = command(&[MENU, mode, &x.to_string(), &y.to_string(), target])?;
+        c.stdout(Stdio::piped());
+        let mut child = start(c)?;
+        // One byte, not the end: programs started from the menu may hold the pipe open.
+        if child.stdout.take().is_some_and(|mut out| out.read_exact(&mut [0]).is_ok()) {
+            closed();
+        }
+        Ok(child.wait()?.code().unwrap_or(-1) as u32)
+    };
+    run().map_or(items::MenuResult::Failed, items::MenuResult::from_code)
 }
 
 /// A helper that answers one icon request after another.
@@ -284,7 +292,7 @@ fn shell_rename(target: &str, new_name: &str) -> Result<()> {
     }
 }
 
-fn print(text: &str) {
+pub fn print(text: &str) {
     let _ = io::stdout().write_all(text.as_bytes());
     let _ = io::stdout().flush();
 }

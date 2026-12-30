@@ -56,7 +56,7 @@ Changes apply at once.
 | Replace all desktop icons | Hides the normal icons and keeps the fences |
 | Start with Windows | Starts Paddock when you sign in |
 | Auto hide | Dims every fence after 1 to 600 seconds, to 10 to 90 % of its normal strength |
-| Auto collapse | Every fence opens when you point at it and closes when you leave. It stays open while its menu, a rename box or a drag is in use |
+| Auto collapse | Every fence opens when you point at it and closes when you leave. It stays open while its menu, a rename box or a drag is in use. Rolling up by double-click is off meanwhile |
 
 - Move a fence by its title, resize it by its edges, double-click the title to roll it up.
 - Right-click the title to rename or delete the fence. Deleting it does not touch your files.

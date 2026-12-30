@@ -80,9 +80,13 @@ fn stop_timer(id: usize) {
     }
 }
 
+const ICONS_HIDDEN: &str =
+    "Windows did not bring the desktop icons back. Start Paddock again, or right-click the desktop and choose View > Show desktop icons.";
+
 fn message(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let text = wide(text);
-    unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Paddock"), style | MB_SETFOREGROUND) }
+    // Over the settings window, so that nothing in it can be clicked meanwhile.
+    unsafe { MessageBoxW(settings_window::active(), PCWSTR(text.as_ptr()), w!("Paddock"), style | MB_SETFOREGROUND) }
 }
 
 struct Icon {
@@ -164,7 +168,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
         let out = Outbox { tx, notify: Notify::new(main) };
         let mut app = App {
             main,
-            dir,
+            dir: dir.clone(),
             tray: Tray::new(main),
             fences: Vec::new(),
             monitors: desktop::monitors(),
@@ -190,7 +194,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
         app.attach();
         app.check_missing(None);
         if app.settings.desktop_menu {
-            // Not worth a message at every start: the settings window reports it.
+            // Not worth a message at every start.
             let _ = registry::set_desktop_menu(true);
         }
         APP.set(Some(app));
@@ -210,6 +214,16 @@ pub fn run(first: Option<Action>) -> Result<()> {
         }
         if let Some(restart) = RESTART.take() {
             let _ = restart.join();
+            // The icons could not come back while there was no Explorer.
+            let start = Instant::now();
+            while !desktop::restore_icons() {
+                if start.elapsed() > Duration::from_secs(5) {
+                    message(ICONS_HIDDEN, MB_ICONWARNING);
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            store::icons_are_back(&dir);
         }
     }
     Ok(())
@@ -351,7 +365,10 @@ fn on_done(d: Done) {
         Done::Picked(Some(path)) => {
             with(|a| a.new_portal(path));
         }
-        Done::ItemMenu { fence, target, result } => {
+        Done::MenuClosed { fence } => {
+            with(|a| a.release(fence));
+        }
+        Done::ItemMenu { fence, target, result, closed } => {
             match result {
                 MenuResult::RemoveFromFence => {
                     with(|a| a.remove_item(fence, &target));
@@ -363,7 +380,9 @@ fn on_done(d: Done) {
                 MenuResult::Done => {}
             }
             // Last, so a rename box has taken over by now.
-            with(|a| a.release(fence));
+            if !closed {
+                with(|a| a.release(fence));
+            }
         }
         d => {
             with(|a| a.on_done(d));
@@ -371,12 +390,18 @@ fn on_done(d: Done) {
     }
 }
 
+fn restarting() -> bool {
+    let restart = RESTART.take();
+    let running = restart.as_ref().is_some_and(|r| !r.is_finished());
+    RESTART.set(restart);
+    running
+}
+
 fn quit() {
-    if with(App::wind_down) == Some(false) {
-        message(
-            "Windows did not bring the desktop icons back. Start Paddock again, or right-click the desktop and choose View > Show desktop icons.",
-            MB_ICONWARNING,
-        );
+    settings_window::close();
+    // During a restart, `run` tries again once Explorer is back.
+    if with(App::wind_down) == Some(false) && !restarting() {
+        message(ICONS_HIDDEN, MB_ICONWARNING);
     }
     // Out of the state first: dropping it closes windows, which send messages.
     let app = APP.with(|a| a.borrow_mut().take());
@@ -471,10 +496,7 @@ pub fn apply(change: Change) {
 
 fn switch_classic_menu(on: bool) {
     // One at a time: a second restart could close the Explorer the first one has just started.
-    if let Some(restart) = RESTART.take()
-        && !restart.is_finished()
-    {
-        RESTART.set(Some(restart));
+    if restarting() {
         message("Explorer is still restarting. Try again in a moment.", MB_ICONINFORMATION);
         return;
     }
@@ -500,7 +522,7 @@ fn switch_classic_menu(on: bool) {
         return;
     }
     let ask = "Windows Explorer must restart to apply this. Open folder windows will close. Restart now?\n\nChoose No to apply it the next time you sign in.";
-    if message(ask, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
+    if message(ask, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES && !restarting() {
         RESTART.set(Some(std::thread::spawn(|| {
             if let Err(e) = registry::restart_explorer() {
                 message(&format!("Explorer could not be restarted. The change applies the next time you sign in.\n\n{e}"), MB_ICONWARNING);
@@ -531,9 +553,14 @@ fn item_menu(id: u64, target: String) {
     let (x, y) = cursor();
     with(|a| {
         a.hold(id);
+        let out = a.out.clone();
         a.out.run(move || {
-            let result = helper::show_menu(mode, x, y, &target);
-            Done::ItemMenu { fence: id, target, result }
+            let mut closed = false;
+            let result = helper::show_menu(mode, x, y, &target, || {
+                closed = true;
+                out.send(Done::MenuClosed { fence: id });
+            });
+            Done::ItemMenu { fence: id, target, result, closed }
         })
     });
 }
@@ -1194,7 +1221,7 @@ impl App {
                 }
                 self.release(fence);
             }
-            Done::Picked(_) | Done::ItemMenu { .. } => {}
+            Done::Picked(_) | Done::MenuClosed { .. } | Done::ItemMenu { .. } => {}
         }
     }
 

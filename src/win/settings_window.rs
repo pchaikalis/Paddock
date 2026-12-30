@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetActiveWindow, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
@@ -83,6 +83,19 @@ pub fn open(v: &Values) {
         let _ = ShowWindow(WINDOW.get(), SW_SHOWNORMAL);
         let _ = SetForegroundWindow(WINDOW.get());
     }
+}
+
+/// Like the window's own close button: a number just typed still counts.
+pub fn close() {
+    let h = WINDOW.get();
+    if !h.is_invalid() {
+        unsafe { SendMessageW(h, WM_CLOSE, None, None) };
+    }
+}
+
+/// The window, if the user is working in it. Only on the thread that made it.
+pub fn active() -> Option<HWND> {
+    Some(WINDOW.get()).filter(|h| !h.is_invalid() && *h == unsafe { GetActiveWindow() })
 }
 
 /// Tab, Space and Esc work through this. True if the message is dealt with.

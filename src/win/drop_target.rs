@@ -71,7 +71,7 @@ fn read_items(data: &IDataObject) -> Result<Vec<ItemRef>> {
             let item = array.GetItemAt(i)?;
             let target = full_target(name(&item, SIGDN_DESKTOPABSOLUTEPARSING)?);
             let label = name(&item, SIGDN_NORMALDISPLAY).unwrap_or_else(|_| target.clone());
-            items.push(ItemRef { target, label });
+            items.push(ItemRef::link(target, label));
         }
         Ok(items)
     }
@@ -95,7 +95,7 @@ fn read_files(data: &IDataObject) -> Result<Vec<ItemRef>> {
             DragQueryFileW(list, i, Some(&mut path));
             let target = super::from_wide(&path);
             let file = Path::new(&target).file_name().map_or(target.clone(), |n| n.to_string_lossy().into_owned());
-            items.push(ItemRef { label: display_name(&file).to_string(), target });
+            items.push(ItemRef::link(target.clone(), display_name(&file).to_string()));
         }
         ReleaseStgMedium(&mut medium);
         Ok(items)

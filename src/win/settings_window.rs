@@ -25,6 +25,7 @@ pub enum Change {
     Seconds(u32),
     Percent(u32),
     AutoCollapse(bool),
+    MoveItems(bool),
 }
 
 /// What the window shows: always the real state, not what was asked for.
@@ -39,11 +40,12 @@ pub struct Values {
     pub seconds: u32,
     pub percent: u32,
     pub auto_collapse: bool,
+    pub move_items: bool,
 }
 
 const CLASS: PCWSTR = w!("PaddockSettings");
 /// Client size at 96 DPI.
-const SIZE: (i32, i32) = (430, 276);
+const SIZE: (i32, i32) = (430, 302);
 
 /// SS_ETCHEDHORZ, which the `windows` crate lacks here.
 const LINE: u32 = 0x10;
@@ -53,14 +55,15 @@ const PERCENT: i32 = 202;
 type Make = fn(bool) -> Change;
 
 /// Control id, distance from the top, label, change.
-const BOXES: [(i32, i32, &str, Make); 7] = [
+const BOXES: [(i32, i32, &str, Make); 8] = [
     (101, 14, "Double-click the desktop to hide icons and fences", Change::DoubleClick),
     (102, 40, "Classic right-click menu", Change::ClassicMenu),
     (103, 66, "\u{201C}New fence\u{201D} and \u{201C}New portal\u{201D} in the desktop's right-click menu", Change::DesktopMenu),
     (104, 92, "Replace all desktop icons", Change::ReplaceIcons),
     (105, 118, "Start with Windows", Change::Autostart),
-    (106, 158, "Auto hide: dim fences while the mouse is elsewhere", Change::AutoHide),
-    (107, 238, "Auto collapse: show only the title until the mouse is on a fence", Change::AutoCollapse),
+    (108, 144, "Move desktop items into fences, and back when Paddock closes", Change::MoveItems),
+    (106, 184, "Auto hide: dim fences while the mouse is elsewhere", Change::AutoHide),
+    (107, 264, "Auto collapse: show only the title until the mouse is on a fence", Change::AutoCollapse),
 ];
 
 thread_local! {
@@ -112,7 +115,7 @@ pub fn show(v: &Values) {
     }
     let before = SHOWN.replace(Some(*v));
     FILLING.set(true);
-    let states = [v.double_click, v.classic_menu, v.desktop_menu, v.replace_icons, v.autostart, v.auto_hide, v.auto_collapse];
+    let states = [v.double_click, v.classic_menu, v.desktop_menu, v.replace_icons, v.autostart, v.move_items, v.auto_hide, v.auto_collapse];
     unsafe {
         for ((id, ..), on) in BOXES.iter().zip(states) {
             let _ = CheckDlgButton(h, *id, if on { BST_CHECKED } else { BST_UNCHECKED });
@@ -200,16 +203,16 @@ fn fill(h: HWND) -> Result<()> {
         for (id, y, label, _) in BOXES {
             // Created in the order of the Tab key.
             if id == 107 {
-                add(WC_STATICW, "Dim after", 0, (34, 190, 60, 20), -1)?;
-                let e = add(WC_EDITW, "", tab | (ES_NUMBER | ES_RIGHT) as u32, (96, 187, 60, 23), SECONDS)?;
+                add(WC_STATICW, "Dim after", 0, (34, 216, 60, 20), -1)?;
+                let e = add(WC_EDITW, "", tab | (ES_NUMBER | ES_RIGHT) as u32, (96, 213, 60, 23), SECONDS)?;
                 spin(&add, e, SECONDS, HIDE_SECS)?;
-                add(WC_STATICW, "seconds, to", 0, (164, 190, 68, 20), -1)?;
-                let e = add(WC_EDITW, "", tab | (ES_NUMBER | ES_RIGHT) as u32, (234, 187, 60, 23), PERCENT)?;
+                add(WC_STATICW, "seconds, to", 0, (164, 216, 68, 20), -1)?;
+                let e = add(WC_EDITW, "", tab | (ES_NUMBER | ES_RIGHT) as u32, (234, 213, 60, 23), PERCENT)?;
                 spin(&add, e, PERCENT, HIDE_PERCENT)?;
-                add(WC_STATICW, "% of normal", 0, (302, 190, 100, 20), -1)?;
-                add(WC_STATICW, "", LINE, (14, 226, SIZE.0 - 28, 2), -1)?;
+                add(WC_STATICW, "% of normal", 0, (302, 216, 100, 20), -1)?;
+                add(WC_STATICW, "", LINE, (14, 252, SIZE.0 - 28, 2), -1)?;
             } else if id == 106 {
-                add(WC_STATICW, "", LINE, (14, 147, SIZE.0 - 28, 2), -1)?;
+                add(WC_STATICW, "", LINE, (14, 173, SIZE.0 - 28, 2), -1)?;
             }
             add(WC_BUTTONW, label, tab | BS_AUTOCHECKBOX as u32, (14, y, SIZE.0 - 28, 22), id)?;
         }

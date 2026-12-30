@@ -55,7 +55,7 @@ impl Drop for Watcher {
 
 /// The form without a length limit. Rust adds it to its own calls, but this one goes straight to
 /// Windows.
-fn verbatim(dir: &str) -> String {
+pub fn verbatim(dir: &str) -> String {
     if dir.starts_with(r"\\?\") || dir.starts_with(r"\\.\") {
         dir.into()
     } else if let Some(share) = dir.strip_prefix(r"\\") {

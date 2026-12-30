@@ -7,7 +7,7 @@ use super::settings_window::{Change, Values};
 use super::tray::{self, Command, Tray};
 use super::watcher::Watcher;
 use super::worker::{self, Done, IconJob, Outbox};
-use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_TRAY, WM_WATCH, desktop, drop_target, helper, mouse, registry, settings_window, wide};
+use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_TRAY, WM_WATCH, desktop, drop_target, helper, mouse, registry, relocate, settings_window, wide};
 use crate::classic_menu;
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
@@ -16,6 +16,7 @@ use crate::layout::{self, Edges, Grid, Monitor, Rect, TITLE_H, Zone, scale};
 use crate::model::{Fence, FenceKind, ItemRef, Placement, Settings};
 use crate::portal::display_name;
 use crate::presence::{self, Look, Presence, Rules};
+use crate::shelf::{Failed, Shelf};
 use crate::store::{self, Loaded};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -98,6 +99,8 @@ pub struct App {
     main: HWND,
     dir: PathBuf,
     settings: Settings,
+    /// None if Windows does not say where the desktop is: then items are only linked.
+    shelf: Option<Shelf>,
     tray: Tray,
     fences: Vec<FenceWin>,
     monitors: Vec<Monitor>,
@@ -145,10 +148,10 @@ pub fn run(first: Option<Action>) -> Result<()> {
             return Ok(());
         }
         let dir = store::settings_dir();
-        let (settings, backup) = match store::load(&dir) {
-            Ok(Loaded::Ok(s)) => (s, None),
-            Ok(Loaded::Fresh) => (Settings::default(), None),
-            Ok(Loaded::Recovered { backup }) => (Settings::default(), Some(backup)),
+        let (settings, backup, lost) = match store::load(&dir) {
+            Ok(Loaded::Ok(s)) => (s, None, false),
+            Ok(Loaded::Fresh) => (Settings::default(), None, true),
+            Ok(Loaded::Recovered { backup }) => (Settings::default(), Some(backup), true),
             Err(e) => {
                 // Starting empty would overwrite the user's fences at the next save.
                 message(&format!("Paddock could not read its settings and will not start.\n\n{e}"), MB_ICONERROR);
@@ -183,11 +186,13 @@ pub fn run(first: Option<Action>) -> Result<()> {
             missing: HashSet::new(),
             save_failed: false,
             settings,
+            shelf: relocate::shelf(),
         };
         if let Some(b) = backup {
             let name = b.file_name().unwrap_or_default().to_string_lossy();
             app.tray.notify(&format!("The settings file was damaged, so Paddock started empty. The old file was kept as {name}."));
         }
+        app.take_again(lost);
         for id in app.settings.fences.iter().map(|f| f.id).collect::<Vec<_>>() {
             app.open_window(id);
         }
@@ -371,7 +376,7 @@ fn on_done(d: Done) {
         Done::ItemMenu { fence, target, result, closed } => {
             match result {
                 MenuResult::RemoveFromFence => {
-                    with(|a| a.remove_item(fence, &target));
+                    stayed(with(|a| a.remove_item(fence, &target)).unwrap_or_default());
                 }
                 MenuResult::Rename => rename_file(fence, &target),
                 MenuResult::Failed => {
@@ -397,9 +402,31 @@ fn restarting() -> bool {
     running
 }
 
+/// A few names, one per line.
+fn names(items: &Failed) -> String {
+    const MOST: usize = 8;
+    let mut lines: Vec<String> = items.iter().take(MOST).cloned().collect();
+    if items.len() > MOST {
+        lines.push(format!("and {} more", items.len() - MOST));
+    }
+    lines.join("\n")
+}
+
+fn stayed(items: Failed) {
+    if !items.is_empty() {
+        message(&format!("These items could not be moved, probably because they are open in a program. Close them and try again.\n\n{}", names(&items)), MB_ICONWARNING);
+    }
+}
+
 fn quit() {
     settings_window::close();
     // During a restart, `run` tries again once Explorer is back.
+    let stuck = with(App::put_back).unwrap_or_default();
+    if !stuck.is_empty() {
+        let folder = with(|a| a.shelf.as_ref().map(|s| s.folder().display().to_string())).flatten().unwrap_or_default();
+        let text = format!("These items could not go back to your desktop, probably because they are open in a program:\n\n{}\n\nThey are safe in this folder:\n{folder}\n\nClose them, then start and close Paddock again.", names(&stuck));
+        message(&text, MB_ICONWARNING);
+    }
     if with(App::wind_down) == Some(false) && !restarting() {
         message(ICONS_HIDDEN, MB_ICONWARNING);
     }
@@ -485,12 +512,29 @@ pub fn apply(change: Change) {
         Change::Percent(n) => {
             with(|a| a.set(|s| s.auto_hide_percent = n));
         }
+        Change::MoveItems(on) => switch_move_items(on),
         Change::AutoCollapse(on) => {
             with(|a| a.set(|s| s.auto_collapse = on));
         }
     }
     if let Some(v) = with(|a| a.values()) {
         settings_window::show(&v);
+    }
+}
+
+fn switch_move_items(on: bool) {
+    let links = with(|a| {
+        a.set(|s| s.move_items = on);
+        if on { a.shelf.as_ref().map(|h| h.on_desktop(&a.settings)) } else { None }
+    });
+    if !on {
+        stayed(with(|a| a.let_go(None)).unwrap_or_default());
+    } else if let Some(Some(links)) = links.filter(|l| l.as_ref().is_some_and(|l| !l.is_empty())) {
+        let (what, them) = if links.len() == 1 { ("1 item in your fences is".into(), "it") } else { (format!("{} items in your fences are", links.len()), "them") };
+        let ask = format!("{what} still on your desktop. Move {them} into the fences now?\n\nEverything goes back when you close Paddock.");
+        if message(&ask, MB_YESNO | MB_ICONQUESTION) == IDYES {
+            stayed(with(|a| a.take(&links)).unwrap_or_default());
+        }
     }
 }
 
@@ -544,7 +588,7 @@ fn item_menu(id: u64, target: String) {
     if missing && !portal {
         with(|a| a.hold(id));
         if tray::popup(MAIN.get(), &[Some((1, "Remove from fence", false))]) == 1 {
-            with(|a| a.remove_item(id, &target));
+            stayed(with(|a| a.remove_item(id, &target)).unwrap_or_default());
         }
         with(|a| a.release(id));
         return;
@@ -590,8 +634,8 @@ fn fence_menu(id: u64) {
         ROLL => {
             with(|a| a.toggle_roll(id));
         }
-        DELETE if message("Delete this fence? Your files are not affected.", MB_YESNO | MB_ICONQUESTION) == IDYES => {
-            with(|a| a.delete_fence(id));
+        DELETE if message("Delete this fence? Your files are kept. Items that came from your desktop go back there.", MB_YESNO | MB_ICONQUESTION) == IDYES => {
+            stayed(with(|a| a.delete_fence(id)).unwrap_or_default());
         }
         _ => {}
     }
@@ -752,6 +796,7 @@ impl App {
             seconds: s.auto_hide_secs,
             percent: s.auto_hide_percent,
             auto_collapse: s.auto_collapse,
+            move_items: s.move_items,
         }
     }
 
@@ -883,6 +928,7 @@ impl App {
     fn wind_down(&mut self) -> bool {
         // First, because Windows allows only a few seconds at sign-out.
         self.save_now();
+        self.put_back();
         let start = Instant::now();
         while !desktop::restore_icons() {
             if start.elapsed() > Duration::from_secs(2) {
@@ -955,7 +1001,12 @@ impl App {
         self.add_fence(title, FenceKind::Portal { root: root.to_string_lossy().into_owned() });
     }
 
-    fn delete_fence(&mut self, id: u64) {
+    /// Keeps the fence if something in it could not go back to the desktop.
+    fn delete_fence(&mut self, id: u64) -> Failed {
+        let failed = self.let_go(Some(id));
+        if !failed.is_empty() {
+            return failed;
+        }
         self.settings.fences.retain(|f| f.id != id);
         if let Some(i) = self.fences.iter().position(|f| f.id == id) {
             let f = self.fences.remove(i);
@@ -965,6 +1016,7 @@ impl App {
             }
         }
         self.save_soon();
+        failed
     }
 
     fn toggle_roll(&mut self, id: u64) {
@@ -1078,20 +1130,89 @@ impl App {
 
     fn add_items(&mut self, id: u64, items: Vec<ItemRef>) {
         let Some(f) = self.fence_mut(id) else { return };
+        let targets: Vec<String> = items.iter().map(|i| i.target.clone()).collect();
         for i in items {
             f.kind.add_item(i);
+        }
+        if self.settings.move_items {
+            let failed = self.take(&targets);
+            if !failed.is_empty() {
+                self.tray.notify(&format!("Still on your desktop too, probably because it is open in a program: {}", failed.join(", ")));
+            }
         }
         self.redraw(id);
         self.save_soon();
     }
 
-    fn remove_item(&mut self, id: u64, target: &str) {
-        let Some(f) = self.fence_mut(id) else { return };
-        if f.kind.remove_item(target) {
+    // ---- Items that leave the desktop ----
+
+    /// Runs one of the shelf's jobs, which save as they go.
+    fn move_files(&mut self, job: impl FnOnce(&Shelf, &mut Settings, &mut dyn FnMut(&Settings) -> bool) -> Failed) -> Failed {
+        let Some(shelf) = self.shelf.take() else { return Failed::new() };
+        let dir = self.dir.clone();
+        let failed = job(&shelf, &mut self.settings, &mut |s| store::save(&dir, s).is_ok());
+        self.shelf = Some(shelf);
+        failed
+    }
+
+    fn take(&mut self, targets: &[String]) -> Failed {
+        let failed = self.move_files(|h, s, save| h.take(s, targets, save));
+        self.check_missing(None);
+        self.redraw_all();
+        failed
+    }
+
+    /// At the start, before the fences show.
+    fn take_again(&mut self, record_lost: bool) {
+        if record_lost {
+            let n = self.shelf.as_ref().map_or(0, |h| h.rescue());
+            if n > 0 {
+                self.tray.notify(&format!("Items that were in your fences are back on your desktop: {n}."));
+            }
+        }
+        let failed = self.move_files(|h, s, save| h.start(s, save));
+        if !failed.is_empty() {
+            self.tray.notify(&format!("Could not be moved, probably because it is open in a program: {}", failed.join(", ")));
+        }
+    }
+
+    /// At exit: the fences keep their items, but the files go back to the desktop.
+    fn put_back(&mut self) -> Failed {
+        self.move_files(|h, s, save| h.put_back(s, &h.stored(s), save))
+    }
+
+    /// Turns the items of one fence, or of all, back into plain links to the desktop.
+    fn let_go(&mut self, id: Option<u64>) -> Failed {
+        // One that another fence shows too stays where it is.
+        let others: HashSet<String> = self.settings.fences.iter().filter(|f| id.is_some_and(|id| id != f.id)).flat_map(|f| f.kind.items()).map(|i| i.target.clone()).collect();
+        self.let_go_of(|t| !others.contains(t))
+    }
+
+    fn let_go_of(&mut self, which: impl Fn(&str) -> bool) -> Failed {
+        let failed = self.move_files(|h, s, save| {
+            let stored: Vec<String> = h.stored(s).into_iter().filter(|t| which(t)).collect();
+            if stored.is_empty() { Failed::new() } else { h.release(s, &stored, save) }
+        });
+        self.check_missing(None);
+        self.redraw_all();
+        failed
+    }
+
+    fn remove_item(&mut self, id: u64, target: &str) -> Failed {
+        let shared = self.settings.fences.iter().any(|f| f.id != id && f.kind.items().iter().any(|i| i.target == target));
+        let Some(f) = self.fence(id) else { return Failed::new() };
+        let Some(index) = f.kind.items().iter().position(|i| i.target == target) else { return Failed::new() };
+        // First back to the desktop. If that fails, the item stays, or nothing would lead to it.
+        let failed = if shared { Failed::new() } else { self.let_go_of(|t| t == target) };
+        if failed.is_empty() {
+            if let Some(f) = self.fence_mut(id) {
+                f.kind.remove_at(index);
+            }
             self.clamp_scroll(id);
             self.redraw(id);
             self.save_soon();
         }
+        failed
     }
 
     /// All shortcut items, or just one.

@@ -65,6 +65,14 @@ fn place_above(fence: HWND, d: &Desktop) {
     }
 }
 
+/// Shows one fence above the others. Moves the others down, so it can never cover another program.
+pub fn raise(fence: HWND, all: &[HWND]) {
+    let Some(d) = find_desktop() else { return };
+    for f in all.iter().filter(|f| **f != fence) {
+        place_above(*f, &d);
+    }
+}
+
 /// Puts the fences back directly above the desktop if any other window has got in between.
 pub fn restack(fences: &[HWND]) {
     let Some(d) = find_desktop() else { return };

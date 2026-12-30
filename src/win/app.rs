@@ -12,9 +12,10 @@ use crate::classic_menu;
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
 use crate::items::{MenuMode, MenuResult};
-use crate::layout::{self, Grid, Monitor, Rect, TITLE_H, Zone, scale};
+use crate::layout::{self, Edges, Grid, Monitor, Rect, TITLE_H, Zone, scale};
 use crate::model::{Fence, FenceKind, ItemRef, Placement, Settings};
 use crate::portal::display_name;
+use crate::presence::{self, Look, Presence, Rules};
 use crate::store::{self, Loaded};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -25,6 +26,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{HDC, InvalidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{OleInitialize, RevokeDragDrop};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -41,6 +43,7 @@ const T_DESKTOP: usize = 3;
 const T_REFRESH: usize = 4;
 const T_LOADING: usize = 5;
 const T_RETRY: usize = 6;
+const T_PRESENCE: usize = 7;
 
 const MAX_ICONS: usize = 128;
 
@@ -327,6 +330,9 @@ fn on_timer(id: usize) {
         T_LOADING => {
             with(App::show_loading);
         }
+        T_PRESENCE => {
+            with(App::update_presence);
+        }
         T_RETRY => {
             with(App::retry_portals);
         }
@@ -339,16 +345,20 @@ fn on_done(d: Done) {
         Done::Picked(Some(path)) => {
             with(|a| a.new_portal(path));
         }
-        Done::ItemMenu { fence, target, result } => match result {
-            MenuResult::RemoveFromFence => {
-                with(|a| a.remove_item(fence, &target));
+        Done::ItemMenu { fence, target, result } => {
+            match result {
+                MenuResult::RemoveFromFence => {
+                    with(|a| a.remove_item(fence, &target));
+                }
+                MenuResult::Rename => rename_file(fence, &target),
+                MenuResult::Failed => {
+                    with(|a| a.check_missing(Some(target)));
+                }
+                MenuResult::Done => {}
             }
-            MenuResult::Rename => rename_file(fence, &target),
-            MenuResult::Failed => {
-                with(|a| a.check_missing(Some(target)));
-            }
-            MenuResult::Done => {}
-        },
+            // Last, so a rename box has taken over by now.
+            with(|a| a.release(fence));
+        }
         d => {
             with(|a| a.on_done(d));
         }
@@ -496,14 +506,17 @@ pub fn right_click(id: u64, at: (i32, i32)) {
 fn item_menu(id: u64, target: String) {
     let Some((portal, missing)) = with(|a| (a.is_portal(id), a.missing.contains(&target))) else { return };
     if missing && !portal {
+        with(|a| a.hold(id));
         if tray::popup(MAIN.get(), &[Some((1, "Remove from fence", false))]) == 1 {
             with(|a| a.remove_item(id, &target));
         }
+        with(|a| a.release(id));
         return;
     }
     let mode = if portal { MenuMode::Portal } else { MenuMode::Shortcut };
     let (x, y) = cursor();
     with(|a| {
+        a.hold(id);
         a.out.run(move || {
             let result = helper::show_menu(mode, x, y, &target);
             Done::ItemMenu { fence: id, target, result }
@@ -515,13 +528,23 @@ fn fence_menu(id: u64) {
     const RENAME: usize = 1;
     const ROLL: usize = 2;
     const DELETE: usize = 3;
-    let Some(rolled) = with(|a| a.fence(id).is_some_and(|f| f.rolled_up)) else { return };
+    let Some((rolled, by_itself)) = with(|a| {
+        a.hold(id);
+        (a.rolled(id), a.settings.auto_collapse)
+    }) else {
+        return;
+    };
     let roll = if rolled { "Unroll" } else { "Roll up" };
-    match tray::popup(MAIN.get(), &[Some((RENAME, "Rename", false)), Some((ROLL, roll, false)), None, Some((DELETE, "Delete fence", false))]) {
+    let mut entries = vec![Some((RENAME, "Rename", false)), Some((ROLL, roll, false)), None, Some((DELETE, "Delete fence", false))];
+    if by_itself {
+        entries.remove(1);
+    }
+    match tray::popup(MAIN.get(), &entries) {
         RENAME => {
-            let Some(Some((r, dpi, title))) = with(|a| a.title_box(id)) else { return };
-            let all = title.encode_utf16().count();
-            ask_name(r, dpi, title, all, Rename::Fence(id));
+            if let Some(Some((r, dpi, title))) = with(|a| a.title_box(id)) {
+                let all = title.encode_utf16().count();
+                ask_name(id, r, dpi, title, all, Rename::Fence(id));
+            }
         }
         ROLL => {
             with(|a| a.toggle_roll(id));
@@ -531,6 +554,7 @@ fn fence_menu(id: u64) {
         }
         _ => {}
     }
+    with(|a| a.release(id));
 }
 
 fn rename_file(id: u64, target: &str) {
@@ -540,14 +564,15 @@ fn rename_file(id: u64, target: &str) {
     // Like Explorer: select the name without its ending.
     let stem = if path.is_dir() { None } else { path.file_stem().map(|s| s.to_string_lossy().encode_utf16().count()) };
     let select = stem.unwrap_or(name.encode_utf16().count());
-    ask_name(r, dpi, name, select, Rename::File(path));
+    ask_name(id, r, dpi, name, select, Rename::File(path));
 }
 
-fn ask_name(r: Rect, dpi: u32, name: String, select: usize, what: Rename) {
+fn ask_name(fence: u64, r: Rect, dpi: u32, name: String, select: usize, what: Rename) {
     with(|a| {
+        a.hold(fence);
         a.out.run(move || {
             let text = helper::ask_name(r, dpi, &name, select);
-            Done::Typed { what, text }
+            Done::Typed { fence, what, text }
         })
     });
 }
@@ -579,6 +604,99 @@ impl App {
         change(&mut self.settings);
         self.settings.clamp();
         self.save_now();
+        self.update_presence();
+        // The share or the rule itself may have changed, not only who is dimmed or open.
+        for id in self.fences.iter().map(|f| f.id).collect::<Vec<_>>() {
+            self.show_dim(id);
+            self.place(id);
+        }
+    }
+
+    // ---- Auto hide and auto collapse ----
+
+    /// Whether only the title bar shows, by the user's choice or by itself.
+    fn rolled(&self, id: u64) -> bool {
+        let look = self.win(id).map_or(Look { dimmed: false, open: false }, |w| w.look);
+        presence::rolled(&Rules::of(&self.settings), look, self.fence(id).is_some_and(|f| f.rolled_up))
+    }
+
+    fn show_dim(&self, id: u64) {
+        if let Some(w) = self.win(id) {
+            fw::set_dim(w.hwnd, w.look.dimmed.then_some(self.settings.auto_hide_percent));
+        }
+    }
+
+    /// Looks at every fence, applies what changed, and sets the timer only if something is due.
+    fn update_presence(&mut self) {
+        let now = unsafe { GetTickCount64() };
+        let rules = Rules::of(&self.settings);
+        let (mut next, mut dim, mut turn) = (None::<u64>, Vec::new(), Vec::new());
+        for w in &mut self.fences {
+            w.presence.set_here(w.pointer || w.drag_over || w.busy > 0 || w.drag.is_some(), now);
+            let (look, due) = w.presence.update(&rules, now);
+            next = next.into_iter().chain(due).min();
+            let old = std::mem::replace(&mut w.look, look);
+            if old.dimmed != look.dimmed {
+                dim.push(w.id);
+            }
+            if old.open != look.open {
+                turn.push((w.id, w.hwnd, look.open));
+            }
+        }
+        match next {
+            Some(ms) => timer(T_PRESENCE, ms as u32),
+            None => stop_timer(T_PRESENCE),
+        }
+        for id in dim {
+            self.show_dim(id);
+        }
+        for (id, hwnd, open) in turn {
+            if open {
+                desktop::raise(hwnd, &self.fences.iter().map(|f| f.hwnd).collect::<Vec<_>>());
+            }
+            self.place(id);
+        }
+    }
+
+    /// Keeps a fence open and bright while something that belongs to it is on screen.
+    fn hold(&mut self, id: u64) {
+        if let Some(w) = self.win_mut(id) {
+            w.busy += 1;
+        }
+        self.update_presence();
+    }
+
+    fn release(&mut self, id: u64) {
+        if let Some(w) = self.win_mut(id) {
+            w.busy = w.busy.saturating_sub(1);
+        }
+        self.find_pointer(id);
+    }
+
+    /// Windows says nothing when a menu or a drag ends with the mouse already over a fence.
+    fn find_pointer(&mut self, id: u64) {
+        if let Some(w) = self.win_mut(id) {
+            w.pointer = fw::has_pointer(w.hwnd);
+            if w.pointer {
+                fw::track_leave(w.hwnd);
+            }
+        }
+        self.update_presence();
+    }
+
+    pub fn mouse_left(&mut self, id: u64) {
+        self.set_hover(id, None);
+        if let Some(w) = self.win_mut(id) {
+            w.pointer = false;
+        }
+        self.update_presence();
+    }
+
+    fn dragged_over(&mut self, id: u64, over: bool) {
+        if let Some(w) = self.win_mut(id) {
+            w.drag_over = over;
+        }
+        if over { self.update_presence() } else { self.find_pointer(id) }
     }
 
     fn values(&self) -> Values {
@@ -741,7 +859,7 @@ impl App {
 
     fn placed(&self, f: &Fence) -> Rect {
         let mut p = f.placement.clone();
-        if f.rolled_up {
+        if self.rolled(f.id) {
             p.h = TITLE_H;
         }
         layout::resolve(&p, &self.monitors)
@@ -757,12 +875,19 @@ impl App {
         let dropped = |id, items| {
             with(|a| a.add_items(id, items));
         };
-        let _ = drop_target::register(hwnd, portal.is_none(), id, dropped);
+        let over = |id, over| {
+            with(|a| a.dragged_over(id, over));
+        };
+        let _ = drop_target::register(hwnd, portal.is_none(), id, dropped, over);
         let is_portal = portal.is_some();
-        self.fences.push(FenceWin { id, hwnd, scroll: 0, hover: None, marker: None, drag: None, portal });
+        self.fences.push(FenceWin { id, hwnd, scroll: 0, hover: None, marker: None, drag: None, portal,
+            presence: Presence::new(unsafe { GetTickCount64() }), look: Look { dimmed: false, open: false },
+            pointer: false, drag_over: false, busy: 0,
+        });
         if is_portal {
             self.open_folder(id);
         }
+        self.update_presence();
     }
 
     fn add_fence(&mut self, title: String, kind: FenceKind) {
@@ -802,6 +927,9 @@ impl App {
     }
 
     fn toggle_roll(&mut self, id: u64) {
+        if self.settings.auto_collapse {
+            return;
+        }
         let Some(f) = self.fence_mut(id) else { return };
         f.rolled_up = !f.rolled_up;
         self.place(id);
@@ -944,7 +1072,7 @@ impl App {
         let px = scale(layout::ICON, grid.dpi);
         self.clock += 1;
         let clock = self.clock;
-        let rolled_up = self.fence(id).is_some_and(|f| f.rolled_up);
+        let rolled_up = self.rolled(id);
         let visible = if rolled_up { 0..0 } else { grid.visible() };
         let keys: Vec<(String, i32)> = visible.clone().filter_map(|i| Some((self.target(id, i)?, px))).collect();
         let mut wanted = Vec::new();
@@ -991,6 +1119,7 @@ impl App {
             title: &title,
             back,
             rolled_up,
+            arrow: !self.settings.auto_collapse,
             items: items.collect(),
             first: visible.start,
             grid,
@@ -1045,10 +1174,11 @@ impl App {
                     self.tray.notify("The file could not be renamed.");
                 }
             }
-            Done::Typed { what, text } => {
+            Done::Typed { fence, what, text } => {
                 if let Some(text) = text {
                     self.renamed(what, &text);
                 }
+                self.release(fence);
             }
             Done::Picked(_) | Done::ItemMenu { .. } => {}
         }
@@ -1061,10 +1191,10 @@ impl App {
     // ---- Mouse ----
 
     pub fn zone_at(&self, id: u64, x: i32, y: i32) -> Option<Zone> {
-        let (f, win) = (self.fence(id)?, self.win(id)?);
+        let win = self.win(id)?;
         let r = rect_of(win.hwnd);
         let back = win.portal.as_ref().is_some_and(|p| !p.nav.at_root());
-        Some(layout::zone(x, y, r.w, r.h, self.dpi(win), back, f.rolled_up))
+        Some(layout::zone(x, y, r.w, r.h, self.dpi(win), back, self.rolled(id), !self.settings.auto_collapse))
     }
 
     pub fn mouse_down(&mut self, id: u64, (x, y): (i32, i32)) {
@@ -1088,6 +1218,11 @@ impl App {
     }
 
     pub fn mouse_move(&mut self, id: u64, (x, y): (i32, i32)) {
+        if let Some(w) = self.win_mut(id).filter(|w| !w.pointer) {
+            w.pointer = true;
+            fw::track_leave(w.hwnd);
+            self.update_presence();
+        }
         let hover = self.index_at(id, x, y);
         let Some(grid) = self.grid(id) else { return };
         let now = message_cursor();
@@ -1145,10 +1280,12 @@ impl App {
                 }
                 self.redraw(id);
             }
-            Some(Drag::Move { from, .. }) => self.moved(id, from, false),
-            Some(Drag::Size { from, .. }) => self.moved(id, from, true),
+            Some(Drag::Move { from, .. }) => self.moved(id, from, None),
+            Some(Drag::Size { from, edges, .. }) => self.moved(id, from, Some(edges)),
             _ => {}
         }
+        // The mouse may have been let go elsewhere, and it was captured until now.
+        self.find_pointer(id);
     }
 
     /// Another window took the mouse: keep what was done so far.
@@ -1162,21 +1299,18 @@ impl App {
         }
     }
 
-    fn moved(&mut self, id: u64, from: Rect, sized: bool) {
+    fn moved(&mut self, id: u64, from: Rect, edges: Option<Edges>) {
         let Some(win) = self.win(id) else { return };
         let r = rect_of(win.hwnd);
         if r == from {
+            // It may have been due to open while the button was down.
+            self.place(id);
             return;
         }
         let new = layout::capture(r, &self.monitors);
         let Some(f) = self.fence_mut(id) else { return };
         let old = &f.placement;
-        // A move keeps the size, also between monitors with different scaling.
-        let (w, h) = match (sized, f.rolled_up) {
-            (false, _) => (old.w, old.h),
-            (true, true) => (new.w, old.h),
-            (true, false) => (new.w, new.h),
-        };
+        let (w, h) = layout::stored_size(edges, (old.w, old.h), (new.w, new.h));
         f.placement = Placement { w, h, ..new };
         self.place(id);
         self.save_soon();
@@ -1223,7 +1357,7 @@ impl App {
     }
 
     pub fn wheel(&mut self, id: u64, delta: i32) {
-        if self.fence(id).is_none_or(|f| f.rolled_up) {
+        if self.rolled(id) {
             return;
         }
         let Some(grid) = self.grid(id) else { return };
@@ -1235,7 +1369,7 @@ impl App {
     }
 
     fn clamp_scroll(&mut self, id: u64) {
-        if self.fence(id).is_some_and(|f| f.rolled_up) {
+        if self.rolled(id) {
             return;
         }
         let Some(max) = self.grid(id).map(|g| g.max_scroll()) else { return };

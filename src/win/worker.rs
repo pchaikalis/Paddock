@@ -18,7 +18,7 @@ pub enum Done {
     Picked(Option<PathBuf>),
     Opened { target: String, ok: bool },
     ItemMenu { fence: u64, target: String, result: MenuResult },
-    Typed { what: Rename, text: Option<String> },
+    Typed { fence: u64, what: Rename, text: Option<String> },
     Renamed { ok: bool },
 }
 

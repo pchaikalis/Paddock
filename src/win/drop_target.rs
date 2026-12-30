@@ -16,6 +16,7 @@ struct Target {
     accept: bool,
     fence: u64,
     on_drop: fn(u64, Vec<ItemRef>),
+    on_over: fn(u64, bool),
 }
 
 /// Never "move": with that, the source could delete the original.
@@ -25,14 +26,16 @@ fn effect(accept: bool, allowed: DROPEFFECT) -> DROPEFFECT {
 }
 
 /// `accept` false shows the "not allowed" cursor, for portals.
-pub fn register(hwnd: HWND, accept: bool, fence: u64, on_drop: fn(u64, Vec<ItemRef>)) -> Result<()> {
-    let target: IDropTarget = Target { accept, fence, on_drop }.into();
+/// `on_over` hears when a drag arrives and when it has left or was dropped.
+pub fn register(hwnd: HWND, accept: bool, fence: u64, on_drop: fn(u64, Vec<ItemRef>), on_over: fn(u64, bool)) -> Result<()> {
+    let target: IDropTarget = Target { accept, fence, on_drop, on_over }.into();
     unsafe { RegisterDragDrop(hwnd, &target) }
 }
 
 impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(&self, _: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, _: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
         unsafe { *e = effect(self.accept, *e) };
+        (self.on_over)(self.fence, true);
         Ok(())
     }
 
@@ -42,6 +45,7 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn DragLeave(&self) -> Result<()> {
+        (self.on_over)(self.fence, false);
         Ok(())
     }
 
@@ -54,6 +58,7 @@ impl IDropTarget_Impl for Target_Impl {
                 Err(_) => unsafe { *e = DROPEFFECT_NONE },
             }
         }
+        (self.on_over)(self.fence, false);
         Ok(())
     }
 }

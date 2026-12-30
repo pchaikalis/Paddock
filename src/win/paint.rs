@@ -23,6 +23,8 @@ pub struct FenceView<'a> {
     pub title: &'a str,
     pub back: bool,
     pub rolled_up: bool,
+    /// Off while fences collapse by themselves.
+    pub arrow: bool,
     pub items: Vec<ItemView<'a>>,
     /// Index of `items[0]`: only the visible items are passed in.
     pub first: usize,
@@ -114,8 +116,10 @@ fn draw(dc: HDC, width: i32, height: i32, v: &FenceView) {
     let side = s(layout::TITLE_H);
     let one_line = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
     let left = if v.back { side } else { s(10) };
-    text(dc, v.title, rect(left, 0, width - left - side, top), TEXT, one_line | DT_LEFT);
-    text(dc, if v.rolled_up { "\u{25BE}" } else { "\u{25B4}" }, rect(width - side, 0, side, top), DIM, one_line | DT_CENTER);
+    text(dc, v.title, rect(left, 0, width - left - if v.arrow { side } else { s(10) }, top), TEXT, one_line | DT_LEFT);
+    if v.arrow {
+        text(dc, if v.rolled_up { "\u{25BE}" } else { "\u{25B4}" }, rect(width - side, 0, side, top), DIM, one_line | DT_CENTER);
+    }
     if v.back {
         text(dc, "\u{2190}", rect(0, 0, side, top), TEXT, one_line | DT_CENTER);
     }

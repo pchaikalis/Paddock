@@ -1,0 +1,82 @@
+# Settings window, desktop menu entries, auto hide and icons in fences
+
+Status: parts 1 and 3 approved on 2026-12-30. **Part 2 is open:** its approved method failed in a test (see below).
+
+## Why
+
+Version 1 keeps its switches in the tray menu and never touches the desktop icons one by one. The user wants to choose which features run, create fences from the desktop itself, have fences step back when not in use, and see an item in its fence only, not on the desktop as well.
+
+## Goals
+
+- One window to turn each feature on or off. Changes apply at once.
+- "New fence" and "New portal" in the desktop's right-click menu, classic and Windows 11.
+- Fences and portals that dim, collapse, or both, when the mouse is elsewhere.
+- An item dragged from the desktop to a fence no longer shows on the desktop. It returns when removed from the fence, when the fence is deleted, and when Paddock closes.
+
+## Limits that stay
+
+All limits of the [first design](2026-12-30-desktop-fences-design.md) hold: under 10 MB, about 0% CPU when idle, no administrator rights for the app, no network, no global mouse hook, no UI framework. Files are never moved, renamed or deleted unasked. Nothing stays hidden after Paddock exits.
+
+## Part 1: settings window, auto hide and collapse, classic menu entries
+
+### Settings window
+
+Opened from the tray menu, which shrinks to New fence, New portal, Hide or Show, Settings, Exit. An ordinary Windows window with standard controls. Opening it twice brings the first one forward.
+
+| Setting | Default |
+|---|---|
+| Double-click the desktop to hide icons and fences | on |
+| Classic right-click menu (asks before restarting Explorer) | as now |
+| "New fence" and "New portal" in the desktop menu | on |
+| Replace all desktop icons | off |
+| Start with Windows | off |
+| Auto hide: dim after 1 to 600 seconds, to 10 to 90 % | off; 5 seconds, 30 % |
+| Auto collapse | off |
+
+"Hide desktop icons that are in a fence" joins the window with part 2.
+
+With double-click off, Hide in the tray menu still works.
+
+### Auto hide
+
+A fence dims to the chosen share of its normal opacity once the mouse has been away for the chosen time. Pointing at it, or dragging something over it, restores it at once.
+
+### Auto collapse
+
+The request said "collapse when the mouse is over it". It was read as the usual behaviour, and approved: a fence shows only its title bar, opens when pointed at, and closes shortly after the mouse leaves.
+
+- Opens after 150 ms, so crossing the screen does not flash every fence. Closes 400 ms after leaving.
+- Stays open while it is dragged, resized, renamed, shows a menu, or something is dragged over it.
+- The roll-up arrow is hidden while this is on. Each fence's own rolled-up state is kept and returns when the setting is turned off.
+- An open fence is drawn above the other fences, never above other apps.
+
+Both settings apply to all fences and portals. No timer runs while nothing is due to change.
+
+### Classic menu entries
+
+Two per-user entries under `Software\Classes\DesktopBackground\Shell`, shown in the classic menu and under "Show more options". They run `paddock.exe --new-fence` or `--new-portal`. A running Paddock does the work; otherwise Paddock starts and then does it. Turning the setting off removes exactly these two entries. They are refreshed at start, in case the program was moved.
+
+## Part 2: icons in fences (open)
+
+**Approved method: move the icon out of view. Tested on 2026-12-30, and it does not work.** Explorer accepted a position far off screen but put the icon at the edge of the visible desktop instead. A desktop refresh then rearranged other icons too. Details are in [the test results](../../spike-results.md).
+
+| Way | Effect | Limits |
+|---|---|---|
+| **Mark the item hidden and system (proposed)** | Explorer hides it unless "Hide protected operating system files" is off. The file stays where it is | Not tested. Items on the shared desktop need administrator rights. Changes the file's attributes. A crash leaves items hidden until the next start. OneDrive's reaction is unknown |
+| Mark it hidden only | As above | Still shown, faded, where "show hidden files" is on |
+| Move the file to a Paddock folder | Works for every own item | Leaves a synced desktop on every device; a crash leaves files elsewhere |
+| Hide all icons and show the rest in fences | Exists already as "Replace all desktop icons" | All or nothing |
+
+Whatever is chosen: Paddock records an item before hiding it, restores only what it recorded, and restores it to the attributes it had before. The method must pass a test with a new, empty file before any real item is touched.
+
+## Part 3: Windows 11 menu entries
+
+Microsoft shows an app in the new menu only if it has package identity and an `IExplorerCommand` handler. This needs a small extra DLL and a signed identity package that points at `paddock.exe`.
+
+- The package is signed with a certificate made on this PC. The PC must trust it; that may need administrator approval once. Ask the user before making or trusting it.
+- Other people must make their own certificate, or the project needs a paid signing service. The README will say so.
+- The setting in part 1 covers both menus once this is installed.
+
+## Order
+
+Three pull requests, in the order above. Part 1 does not depend on the other two.

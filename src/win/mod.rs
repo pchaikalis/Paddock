@@ -15,6 +15,7 @@ pub mod relocate;
 pub mod settings_window;
 pub mod tray;
 pub mod ui;
+pub mod uninstall;
 pub mod veil;
 pub mod watcher;
 pub mod worker;

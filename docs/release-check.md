@@ -121,3 +121,13 @@ Measured with one hidden icon: 3.2 MB private memory (2.7 MB without), no CPU in
 Light and high contrast were looked at in a test build that pretends them. Windows' accessibility
 interface gives the right name, kind and state for every control that was asked. Memory 3.7 MB with 12
 openings of the settings window, and GDI and USER objects did not build up.
+
+### Installer
+
+20. Install with an older Paddock running: it closes, its items return, the new one starts. Update with fences in use.
+    Uninstall with an item open in a program: Cancel removes nothing, Retry goes on. Uninstall with and
+    without deleting the settings. Autostart, menu entries and the classic menu are gone afterwards.
+
+| Check | Result |
+|---|---|
+| 20 | Pass with the installer in silent mode, also after ending Paddock by force. The entries of another copy stay. Not checked: a PC without Rust and Visual Studio, removing autostart and menu entries on the real registry (unit tests only), clicking through the whole wizard |

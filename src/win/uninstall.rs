@@ -1,0 +1,163 @@
+//! What the installer needs from the program: closing the copy that runs, and undoing everything
+//! Paddock has changed before its files are deleted.
+
+use super::{app, desktop, registry, relocate, wide};
+use crate::model::Settings;
+use crate::shelf::{self, Shelf};
+use crate::store::{self, Loaded};
+use crate::classic_menu;
+use std::ffi::OsString;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Ole::OleInitialize;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{Owned, PCWSTR, w};
+
+/// Closes Paddock as Exit does, and waits for it.
+const CLOSE: &str = "--close";
+/// Also brings every item back and removes what is in the registry.
+const UNINSTALL: &str = "--uninstall";
+/// After `UNINSTALL`: deletes the settings as well.
+const FORGET: &str = "--forget";
+
+/// Does the job named by the arguments: 0 if it is done, 1 if not. None: they are not ours.
+pub fn run(args: &[OsString]) -> Option<u32> {
+    let is = |i: usize, a: &str| args.get(i).is_some_and(|b| b == a);
+    let done = if is(0, CLOSE) {
+        close().is_some()
+    } else if is(0, UNINSTALL) {
+        uninstall(is(1, FORGET))
+    } else {
+        return None;
+    };
+    Some(!done as u32)
+}
+
+/// Keeps Paddock from starting for as long as it lives. None if a running copy does not close.
+fn close() -> Option<Owned<HANDLE>> {
+    let start = Instant::now();
+    // It may be asking the user something first, such as where items should go.
+    while start.elapsed() < Duration::from_secs(300) {
+        unsafe {
+            let lock = Owned::new(CreateMutexW(None, false, w!(r"Local\Paddock")).ok()?);
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                return Some(lock);
+            }
+            drop(lock);
+            // None while it is still starting, or already on its way out.
+            if let Ok(h) = FindWindowW(w!("PaddockMain"), None) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
+                if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                    let p = Owned::new(p);
+                    let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    let left = Duration::from_secs(300).saturating_sub(start.elapsed());
+                    WaitForSingleObject(*p, left.as_millis() as u32);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+fn message(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    let text = wide(text);
+    unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Remove Paddock"), style | MB_ICONWARNING | MB_SETFOREGROUND) }
+}
+
+fn uninstall(forget: bool) -> bool {
+    let Some(_lock) = close() else {
+        message("Paddock does not close. Choose Exit in the menu of its tray icon, then try again.", MB_OK);
+        return false;
+    };
+    unsafe {
+        let _ = OleInitialize(None);
+    }
+    let dir = store::settings_dir();
+    let mut s = match store::load(&dir) {
+        Ok(Loaded::Ok(s)) => s,
+        // What is in our folder goes back to the desktop without a record, too.
+        Ok(_) => Settings::default(),
+        Err(e) => {
+            message(&format!("Paddock could not read its settings, so nothing was removed.\n\n{e}"), MB_OK);
+            return false;
+        }
+    };
+    let mut save = |s: &Settings| store::save(&dir, s).is_ok();
+    // Nothing is left to do here after a normal exit, but the last run may have ended by force.
+    while let Some(text) = still_away(&mut s, relocate::shelf().as_ref(), &mut save) {
+        if message(&text, MB_RETRYCANCEL) != IDRETRY {
+            return false;
+        }
+    }
+    desktop::note_icons_hidden(s.icons_hidden_by_us);
+    if desktop::restore_icons() {
+        s.icons_hidden_by_us = false;
+    } else {
+        message(app::ICONS_HIDDEN, MB_OK);
+    }
+    // What cannot be removed only does nothing from now on.
+    let _ = registry::forget_program();
+    let _ = classic_menu::turn_off(&mut registry::HkcuClsids::default(), &mut s.classic_menu_keys_added);
+    if forget {
+        let _ = store::forget(&dir);
+    } else if dir.exists() {
+        save(&s);
+    }
+    true
+}
+
+/// Brings everything back to the desktop. What to tell the user if something stays behind.
+fn still_away(s: &mut Settings, shelf: Option<&Shelf>, save: &mut dyn FnMut(&Settings) -> bool) -> Option<String> {
+    let failed = match shelf {
+        Some(h) => h.clear(s, save),
+        None => shelf::no_desktop(&shelf::stored(s)),
+    };
+    (!failed.is_empty()).then(|| {
+        format!("Paddock was not removed, because these items could not go back to your desktop:\n\n{}\n\nThey are safe in this folder:\n{}\n\nIf one is open in a program, close it and choose Retry.", shelf::describe(&failed), shelf::folders(&failed))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io;
+    use std::path::Path;
+
+    #[test]
+    fn only_its_own_arguments_are_taken() {
+        assert_eq!(run(&[]), None);
+        assert_eq!(run(&["--new-fence".into()]), None);
+        assert_eq!(run(&["--forget".into()]), None);
+    }
+
+    fn rename(a: &Path, b: &Path) -> io::Result<()> {
+        if a.file_name().is_some_and(|n| n == "open.txt") { Err(io::Error::from_raw_os_error(32)) } else { fs::rename(a, b) }
+    }
+
+    #[test]
+    fn everything_returns_or_the_user_is_told() {
+        let t = tempfile::tempdir().unwrap();
+        let desktop = t.path().join("Desktop");
+        fs::create_dir(&desktop).unwrap();
+        let shelf = Shelf::new(desktop.clone(), "PC", Vec::new(), rename).unwrap();
+        fs::create_dir(shelf.folder()).unwrap();
+        fs::write(shelf.folder().join("a.txt"), "a").unwrap();
+        let mut s = Settings::default();
+        // Not on record, as after losing the settings.
+        assert_eq!(still_away(&mut s, Some(&shelf), &mut |_| true), None);
+        assert_eq!(fs::read_to_string(desktop.join("a.txt")).unwrap(), "a");
+
+        fs::create_dir_all(shelf.folder()).unwrap();
+        fs::write(shelf.folder().join("open.txt"), "o").unwrap();
+        let text = still_away(&mut s, Some(&shelf), &mut |_| true).unwrap();
+        assert!(text.contains("open.txt") && text.contains(&*shelf.folder().to_string_lossy()), "{text}");
+        assert!(shelf.folder().join("open.txt").exists());
+        // Nothing in fences: a missing desktop is no reason to stay.
+        assert_eq!(still_away(&mut s, None, &mut |_| true), None);
+    }
+}

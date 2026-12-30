@@ -85,7 +85,7 @@ fn stop_timer(id: usize) {
     }
 }
 
-const ICONS_HIDDEN: &str =
+pub const ICONS_HIDDEN: &str =
     "Windows did not bring the desktop icons back. Start Paddock again, or right-click the desktop and choose View > Show desktop icons.";
 
 fn message(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {

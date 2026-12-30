@@ -90,6 +90,14 @@ Not built yet. The details below are proposals and await approval.
 
 Known drawbacks: the path of a file changes while it is in a fence, so recent-file lists and links to it break until it returns. Each start and exit moves the files, which OneDrive syncs. Icons return to the first free spot, not their old one.
 
+### Retest on 2026-12-30: hiding without moving files works
+
+On a healthy Explorer, hiding with notices passed: no freeze, no other icon moved, and hidden icons returned to their exact spots. Details are in `docs/spike-results.md`. The user chose moving files before this result was known, so **the choice is open again**. Recommended: hide with notices, and leave files where they are.
+
+- **Drawback:** an icon flashes for up to about 60 ms when its file is saved or something else changes on the desktop.
+- **After a crash of Paddock:** nothing is moved or marked. Hidden icons come back when the desktop is refreshed.
+- **To prove before release:** folders and shortcuts, items on the shared desktop, and Explorer restarting while items are hidden.
+
 ## Part 3: Windows 11 menu entries
 
 Microsoft shows an app in the new menu only if it has package identity and an `IExplorerCommand` handler. This needs a small extra DLL and a signed identity package that points at `paddock.exe`.

@@ -35,9 +35,25 @@ showing a folder.*
 | Processor, idle | close to zero |
 | Program size | about 790 KB, one file |
 
+## Install
+
+1. Download `Paddock-Setup-<version>.exe` from the
+   [latest release](https://github.com/pchaikalis/Paddock/releases/latest).
+2. Run it. It installs for your account only and needs no administrator rights.
+
+It needs 64-bit Windows 11. The installer is not signed yet, so Windows may show "Windows protected your PC".
+If you downloaded it from the page above, choose **More info**, then **Run anyway**. To check the file first,
+compare its SHA-256 with the one in the release:
+
+```
+Get-FileHash Paddock-Setup-<version>.exe
+```
+
+To update, run the newer installer. Your fences and settings stay.
+
 ## Use
 
-Start `paddock.exe`. Everything is in the menu of its tray icon and in the settings window.
+Start Paddock from the Start menu. Everything is in the menu of its tray icon and in the settings window.
 
 ![The tray menu](docs/images/tray-menu.png)
 
@@ -98,7 +114,15 @@ cargo test
 cargo build --release
 ```
 
-The program is `target\release\paddock.exe`. It is not signed, so Windows may warn about it.
+The program is `target\release\paddock.exe`.
+
+The installer needs [Inno Setup 6](https://jrsoftware.org/isinfo.php) as well:
+
+```
+powershell -ExecutionPolicy Bypass -File installer\build.ps1
+```
+
+It makes `target\installer\Paddock-Setup-<version>.exe` and its checksum.
 
 ## How it works
 
@@ -110,6 +134,7 @@ program. That keeps Paddock small, and another program's faulty Explorer add-on 
 |---|---|
 | `src/` | The rules, with unit tests: settings, layout, portals, items |
 | `src/win/` | The Windows layer: windows, drawing, menus, dropping, registry |
+| `installer/` | The installer and its icon |
 | `docs/` | Design, build plan, experiment results and release checks |
 
 ## Settings
@@ -119,9 +144,15 @@ and the app starts empty. Set `PADDOCK_HOME` to use another folder.
 
 ## Remove Paddock
 
-Before you delete the program, turn off these settings, because they are kept in the Windows
-registry: Classic right-click menu, "New fence" and "New portal", and Start with Windows. Then
-choose Exit and delete `paddock.exe` and `%APPDATA%\Paddock`.
+Uninstall it in Windows Settings > Apps > Installed apps. Paddock closes first, so desktop items leave the
+fences and return to the desktop. If one cannot, you are told which, and nothing is removed.
+
+This also removes "Start with Windows", the entries in the desktop's right-click menu and, if Paddock
+turned it on, the classic menu (from the next sign-in). You are asked whether to delete your fences and
+settings as well.
+
+If you use `paddock.exe` without the installer, run `paddock.exe --uninstall` before you delete it. Add
+`--forget` to delete the settings too.
 
 ## If something goes wrong
 

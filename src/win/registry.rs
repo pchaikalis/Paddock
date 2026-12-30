@@ -107,13 +107,30 @@ pub fn set_autostart(on: bool) -> io::Result<()> {
 
 /// True only for this very program: an entry left by a copy that was moved away does nothing.
 fn runs_at_start(run: &str) -> bool {
-    let (Ok(key), Ok(wanted)) = (open(run, KEY_READ), run_command()) else { return false };
+    run_command().is_ok_and(|wanted| text_of(run, Some(RUN_NAME)).is_some_and(|t| t.eq_ignore_ascii_case(&wanted)))
+}
+
+fn text_of(path: &str, name: Option<&str>) -> Option<String> {
+    let key = open(path, KEY_READ).ok()?;
+    let name = name.map(HSTRING::from);
+    let name = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
     let mut b = [0u16; 1024];
     let mut size = size_of_val(&b) as u32;
-    let read = unsafe {
-        RegQueryValueExW(key.0, &HSTRING::from(RUN_NAME), None, None, Some(b.as_mut_ptr() as *mut u8), Some(&mut size))
-    };
-    read == ERROR_SUCCESS && super::from_wide(&b).eq_ignore_ascii_case(&wanted)
+    let read = unsafe { RegQueryValueExW(key.0, name, None, None, Some(b.as_mut_ptr() as *mut u8), Some(&mut size)) };
+    (read == ERROR_SUCCESS).then(|| super::from_wide(&b))
+}
+
+/// Removes what starts this very program. Entries of another copy stay.
+pub fn forget_program() -> io::Result<()> {
+    let exe = std::env::current_exe()?.display().to_string();
+    let menu = forget_menu(DESKTOP_MENU, &exe);
+    if autostart() { set_autostart(false)? }
+    menu
+}
+
+fn forget_menu(root: &str, exe: &str) -> io::Result<()> {
+    let ours = |e: &desktop_menu::Entry| text_of(&format!(r"{root}\{}\command", e.key), None).is_some_and(|c| c.eq_ignore_ascii_case(&e.command));
+    if desktop_menu::entries(exe).iter().any(ours) { remove_menu(root) } else { Ok(()) }
 }
 
 fn run_command() -> io::Result<String> {
@@ -345,11 +362,19 @@ mod tests {
     }
 
     fn text_of(path: &str) -> Option<String> {
-        let key = open(path, KEY_READ).ok()?;
-        let mut b = [0u16; 512];
-        let mut size = size_of_val(&b) as u32;
-        let read = unsafe { RegQueryValueExW(key.0, None, None, None, Some(b.as_mut_ptr() as *mut u8), Some(&mut size)) };
-        (read == ERROR_SUCCESS).then(|| crate::win::from_wide(&b))
+        super::text_of(path, None)
+    }
+
+    #[test]
+    fn uninstalling_leaves_the_menu_of_another_copy() {
+        let s = Scratch::new("menu2");
+        let root = &s.0.root;
+        write_menu(root, r"C:\one\paddock.exe").unwrap();
+        forget_menu(root, r"C:\two\paddock.exe").unwrap();
+        assert!(text_of(&format!(r"{root}\Paddock.NewFence")).is_some());
+        forget_menu(root, r"C:\ONE\paddock.exe").unwrap();
+        assert!(text_of(&format!(r"{root}\Paddock.NewFence")).is_none());
+        forget_menu(root, r"C:\one\paddock.exe").unwrap(); // already gone
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "settings.json";
+const TEMP: &str = "settings.json.tmp";
 
 #[derive(Debug)]
 pub enum Loaded {
@@ -45,7 +46,7 @@ pub fn load(dir: &Path) -> io::Result<Loaded> {
 
 pub fn save(dir: &Path, s: &Settings) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let tmp = dir.join("settings.json.tmp");
+    let tmp = dir.join(TEMP);
     let mut f = fs::File::create(&tmp)?;
     f.write_all(&serde_json::to_vec_pretty(s)?)?;
     f.sync_all()?;
@@ -62,9 +63,48 @@ pub fn icons_are_back(dir: &Path) {
     }
 }
 
+/// Deletes the settings, and the folder if nothing else is in it.
+pub fn forget(dir: &Path) -> io::Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for f in fs::read_dir(dir)? {
+        let f = f?;
+        let name = f.file_name().to_string_lossy().into_owned();
+        let backup = name.strip_prefix("settings.damaged-").and_then(|n| n.strip_suffix(".json"));
+        if name == FILE || name == TEMP || backup.is_some_and(|n| n.parse::<u32>().is_ok()) {
+            fs::remove_file(f.path())?;
+        }
+    }
+    // Fails if something else is in it, and then it stays.
+    let _ = fs::remove_dir(dir);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_deletes_only_our_own_files() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("Paddock");
+        forget(&dir).unwrap();
+        for other in [true, false] {
+            fs::create_dir_all(&dir).unwrap();
+            for f in ["settings.json", "settings.json.tmp", "settings.damaged-1.json", "settings.damaged-12.json"] {
+                fs::write(dir.join(f), "x").unwrap();
+            }
+            if other {
+                fs::write(dir.join("settings.damaged-by-me.txt"), "mine").unwrap();
+            }
+            forget(&dir).unwrap();
+            let left: Vec<_> = fs::read_dir(&dir).map(|d| d.map(|f| f.unwrap().file_name()).collect()).unwrap_or_default();
+            assert_eq!(left.len(), other as usize, "{left:?}");
+            assert_eq!(dir.exists(), other);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn the_icons_mark_is_cleared_and_nothing_else() {

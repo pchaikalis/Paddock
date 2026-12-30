@@ -95,7 +95,8 @@ pub enum Zone {
 }
 
 /// `w` and `h` are the window size in pixels. A rolled-up fence resizes only sideways.
-pub fn zone(x: i32, y: i32, w: i32, h: i32, dpi: u32, back: bool, rolled_up: bool) -> Zone {
+#[allow(clippy::too_many_arguments)]
+pub fn zone(x: i32, y: i32, w: i32, h: i32, dpi: u32, back: bool, rolled_up: bool, arrow: bool) -> Zone {
     let grip = scale(5, dpi);
     let edges = Edges {
         left: x < grip,
@@ -110,10 +111,20 @@ pub fn zone(x: i32, y: i32, w: i32, h: i32, dpi: u32, back: bool, rolled_up: boo
         Zone::Body
     } else if back && x < side {
         Zone::Back
-    } else if x >= w - side {
+    } else if arrow && x >= w - side {
         Zone::Arrow
     } else {
         Zone::Title
+    }
+}
+
+/// The size to remember after a drag. `edges` is None for a move, which keeps the size, also
+/// between monitors with different scaling. Rolled up, the height is not the user's choice.
+pub fn stored_size(edges: Option<Edges>, old: (i32, i32), new: (i32, i32)) -> (i32, i32) {
+    match edges {
+        None => old,
+        Some(e) if e.top || e.bottom => new,
+        Some(_) => (new.0, old.1),
     }
 }
 
@@ -275,21 +286,36 @@ mod tests {
 
     #[test]
     fn zones_of_a_fence() {
-        let z = |x, y| zone(x, y, 320, 220, 96, true, false);
+        let z = |x, y| zone(x, y, 320, 220, 96, true, false, true);
         assert_eq!(z(1, 100), Zone::Edge(Edges { left: true, ..Default::default() }));
         assert_eq!(z(318, 218), Zone::Edge(Edges { right: true, bottom: true, ..Default::default() }));
         assert_eq!(z(15, 14), Zone::Back);
         assert_eq!(z(305, 14), Zone::Arrow);
         assert_eq!(z(150, 14), Zone::Title);
         assert_eq!(z(150, 100), Zone::Body);
-        assert_eq!(zone(15, 14, 320, 220, 96, false, false), Zone::Title);
+        assert_eq!(zone(15, 14, 320, 220, 96, false, false, true), Zone::Title);
+    }
+
+    #[test]
+    fn without_an_arrow_its_place_is_title() {
+        assert_eq!(zone(305, 14, 320, 220, 96, false, false, false), Zone::Title);
+        assert_eq!(zone(305, 14, 320, 220, 96, false, false, true), Zone::Arrow);
+    }
+
+    #[test]
+    fn only_a_dragged_top_or_bottom_edge_changes_the_stored_height() {
+        let side = Edges { right: true, ..Default::default() };
+        let corner = Edges { right: true, bottom: true, ..Default::default() };
+        assert_eq!(stored_size(None, (320, 220), (300, 28)), (320, 220));
+        assert_eq!(stored_size(Some(side), (320, 220), (400, 28)), (400, 220));
+        assert_eq!(stored_size(Some(corner), (320, 220), (400, 300)), (400, 300));
     }
 
     #[test]
     fn rolled_up_fence_resizes_only_sideways() {
-        assert_eq!(zone(150, 27, 320, 28, 96, false, true), Zone::Title);
-        assert_eq!(zone(150, 0, 320, 28, 96, false, true), Zone::Title);
-        assert_eq!(zone(0, 27, 320, 28, 96, false, true), Zone::Edge(Edges { left: true, ..Default::default() }));
+        assert_eq!(zone(150, 27, 320, 28, 96, false, true, true), Zone::Title);
+        assert_eq!(zone(150, 0, 320, 28, 96, false, true, true), Zone::Title);
+        assert_eq!(zone(0, 27, 320, 28, 96, false, true, true), Zone::Edge(Edges { left: true, ..Default::default() }));
     }
 
     #[test]

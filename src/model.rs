@@ -12,7 +12,20 @@ pub struct Settings {
     pub icons_hidden_by_us: bool,
     /// Registry keys this app created, so turning the classic menu off removes only those.
     pub classic_menu_keys_added: Vec<String>,
+    pub double_click_hides: bool,
+    /// "New fence" and "New portal" in the desktop's right-click menu.
+    pub desktop_menu: bool,
+    /// Dim fences the mouse has been away from.
+    pub auto_hide: bool,
+    pub auto_hide_secs: u32,
+    /// How much of the normal opacity is left.
+    pub auto_hide_percent: u32,
+    /// Show only the title bar until the mouse is there.
+    pub auto_collapse: bool,
 }
+
+pub const HIDE_SECS: (u32, u32) = (1, 600);
+pub const HIDE_PERCENT: (u32, u32) = (10, 90);
 
 impl Default for Settings {
     fn default() -> Self {
@@ -22,6 +35,12 @@ impl Default for Settings {
             replace_desktop_icons: false,
             icons_hidden_by_us: false,
             classic_menu_keys_added: Vec::new(),
+            double_click_hides: true,
+            desktop_menu: true,
+            auto_hide: false,
+            auto_hide_secs: 5,
+            auto_hide_percent: 30,
+            auto_collapse: false,
         }
     }
 }
@@ -60,6 +79,12 @@ pub struct Placement {
 }
 
 impl Settings {
+    /// Holds the numbers to their limits: the file may have been edited by hand.
+    pub fn clamp(&mut self) {
+        self.auto_hide_secs = self.auto_hide_secs.clamp(HIDE_SECS.0, HIDE_SECS.1);
+        self.auto_hide_percent = self.auto_hide_percent.clamp(HIDE_PERCENT.0, HIDE_PERCENT.1);
+    }
+
     pub fn next_id(&self) -> u64 {
         self.fences.iter().map(|f| f.id).max().unwrap_or(0) + 1
     }
@@ -115,6 +140,24 @@ mod tests {
             rolled_up: false,
             kind: FenceKind::Shortcuts { items: vec![] },
         }
+    }
+
+    #[test]
+    fn old_settings_get_the_new_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"version":1,"fences":[],"replace_desktop_icons":true}"#).unwrap();
+        assert!(s.replace_desktop_icons && s.double_click_hides && s.desktop_menu);
+        assert!(!s.auto_hide && !s.auto_collapse);
+        assert_eq!((s.auto_hide_secs, s.auto_hide_percent), (5, 30));
+    }
+
+    #[test]
+    fn limits_are_kept() {
+        let mut s = Settings { auto_hide_secs: 0, auto_hide_percent: 500, ..Default::default() };
+        s.clamp();
+        assert_eq!((s.auto_hide_secs, s.auto_hide_percent), (1, 90));
+        let mut s = Settings { auto_hide_secs: 9999, auto_hide_percent: 0, ..Default::default() };
+        s.clamp();
+        assert_eq!((s.auto_hide_secs, s.auto_hide_percent), (600, 10));
     }
 
     #[test]

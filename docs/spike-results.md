@@ -40,3 +40,35 @@ Learned the hard way, so Task 4 must keep to it:
 
 Limits: input was simulated, all on the primary monitor. The five fences were empty;
 icons will add memory.
+
+## Moving a desktop icon out of view (2026-12-30)
+
+Question: can Paddock hide one desktop icon by moving it off screen with `IFolderView::SelectAndPositionItems`?
+
+**No.** Auto-arrange was off, three monitors, 12 icons.
+
+| Target | Result of the call | Where the icon went | After a desktop refresh |
+|---|---|---|---|
+| -10000, -10000 | OK | 40, 2: visible, top left | 25, 2, and other icons had moved |
+| 20000, 20000 | OK | 3764, 948: a spot already in use | Icons swapped places |
+
+Explorer keeps every icon on a visible grid spot, and a refresh applies its own saved layout over ours. Item indexes also change after a refresh, so positions must be recorded by name, never by index.
+
+One read-only run failed once with an empty error and did not fail again in 30 runs. Code that asks Explorer for its desktop view must allow for a retry.
+
+## Hiding a desktop icon with file marks (2026-12-30)
+
+Question: does an item leave the desktop when it is marked hidden and system, on a PC that shows hidden files but not protected system files?
+
+**Yes, if Explorer is told.** One new, empty file on a desktop synced by OneDrive; deleted afterwards.
+
+| Step | Icon |
+|---|---|
+| Marks set, no notice | Still there after 15 s |
+| Marks set, `SHCNE_ATTRIBUTES` or `SHCNE_UPDATEITEM` sent | Still there |
+| Marks set, `SHCNE_DELETE` sent | Gone |
+| Then `SHCNE_UPDATEDIR` for the desktop | Still gone |
+| Marks removed, `SHCNE_CREATE` sent | Back in the same place |
+| No marks, `SHCNE_DELETE` sent | Gone, but back after `SHCNE_UPDATEDIR` |
+
+The other 12 icons did not move in any step.

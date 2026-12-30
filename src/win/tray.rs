@@ -17,17 +17,8 @@ pub enum Command {
     NewFence = 1,
     NewPortal,
     HideShow,
-    ClassicMenu,
-    ReplaceIcons,
-    StartWithWindows,
+    Settings,
     Exit,
-}
-
-pub struct Checks {
-    pub hidden: bool,
-    pub classic_menu: bool,
-    pub replace_icons: bool,
-    pub start_with_windows: bool,
 }
 
 impl Tray {
@@ -76,7 +67,7 @@ impl Drop for Tray {
     }
 }
 
-fn make_icon() -> HICON {
+pub fn make_icon() -> HICON {
     unsafe {
         let px = GetSystemMetrics(SM_CXSMICON);
         let Some(color) = paint::tray_pixels(px) else { return HICON::default() };
@@ -114,18 +105,16 @@ pub fn popup(owner: HWND, entries: &[Option<(usize, &str, bool)>]) -> usize {
     }
 }
 
-pub fn menu(owner: HWND, c: &Checks) -> Option<Command> {
+pub fn menu(owner: HWND, hidden: bool) -> Option<Command> {
     use Command::*;
-    let all = [NewFence, NewPortal, HideShow, ClassicMenu, ReplaceIcons, StartWithWindows, Exit];
-    let hide = if c.hidden { "Show fences and icons" } else { "Hide fences and icons" };
+    let all = [NewFence, NewPortal, HideShow, Settings, Exit];
+    let hide = if hidden { "Show fences and icons" } else { "Hide fences and icons" };
     let id = popup(owner, &[
         Some((NewFence as usize, "New fence", false)),
         Some((NewPortal as usize, "New portal...", false)),
         None,
         Some((HideShow as usize, hide, false)),
-        Some((ReplaceIcons as usize, "Replace desktop icons", c.replace_icons)),
-        Some((ClassicMenu as usize, "Classic right-click menu", c.classic_menu)),
-        Some((StartWithWindows as usize, "Start with Windows", c.start_with_windows)),
+        Some((Settings as usize, "Settings...", false)),
         None,
         Some((Exit as usize, "Exit", false)),
     ]);

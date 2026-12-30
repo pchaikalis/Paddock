@@ -22,6 +22,13 @@ there may land in a private copy.
 11. Unplug and reconnect a monitor, change one monitor's scaling, sleep and wake: every fence
     returns to its place.
 
+12. Settings window: every switch works and survives a restart. Tab, Space and Esc work. It is
+    sharp after moving it to a monitor with different scaling.
+13. Auto hide and auto collapse, on shortcut fences and portals: dims, opens and closes. Stays
+    open under its menu, an item menu, a rename box, a drag and a file dragged from Explorer.
+14. "New fence" and "New portal" from the desktop menu, with Paddock running and closed.
+15. Classic menu on, answer Yes, then exit Paddock at once: the taskbar comes back.
+
 ## Results, 30 December 2026
 
 Windows 11 26H2 build 26300.10251, three monitors (one at 125%), simulated input.
@@ -46,3 +53,17 @@ Measured with three shortcut fences and two portals, 50 items:
 | CPU | 0.0017% of one core over 30 s; 0.17% over 10 minutes while the PC was in use |
 | After 50 folder changes and 50 menu helpers | 3.3 MB; handles, GDI and USER objects unchanged |
 | Program size | 600 KB |
+
+### Settings window, auto hide and auto collapse
+
+| Check | Result |
+|---|---|
+| 12 | Pass, except: the classic menu switch was not checked to the end, and different scaling was not checked |
+| 13 | Pass. The fence also closes while a Properties window opened from it stays open |
+| 14 | Pass for the commands themselves; the entries were not yet clicked in Explorer |
+| 15 | Not checked. An earlier build left the user without a taskbar for about half a minute; the exit now waits for Explorer |
+
+Measured with five fences, both features on: 2.9 MB private memory; 16 ms of CPU in 20 idle
+seconds. Memory was level after 50 openings of a fence. Each
+opening of the settings window adds about 13 KB, slowing down over 60 openings. Handles, GDI and USER
+objects did not build up in either.

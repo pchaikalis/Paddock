@@ -31,7 +31,8 @@ pub fn load(dir: &Path) -> io::Result<Loaded> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Loaded::Fresh),
         Err(e) => return Err(e),
     };
-    if let Ok(s) = serde_json::from_slice(&bytes) {
+    if let Ok(mut s) = serde_json::from_slice::<Settings>(&bytes) {
+        s.clamp();
         return Ok(Loaded::Ok(s));
     }
     let backup = (1..)
@@ -52,9 +53,29 @@ pub fn save(dir: &Path, s: &Settings) -> io::Result<()> {
     fs::rename(&tmp, dir.join(FILE))
 }
 
+/// Notes that the desktop icons are visible again, after the app has let go of its settings.
+pub fn icons_are_back(dir: &Path) {
+    if let Ok(Loaded::Ok(mut s)) = load(dir)
+        && std::mem::take(&mut s.icons_hidden_by_us)
+    {
+        let _ = save(dir, &s);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_icons_mark_is_cleared_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = Settings { icons_hidden_by_us: true, auto_hide_secs: 42, ..Default::default() };
+        save(dir.path(), &before).unwrap();
+        icons_are_back(dir.path());
+        let Loaded::Ok(after) = load(dir.path()).unwrap() else { panic!() };
+        assert!(!after.icons_hidden_by_us);
+        assert_eq!(after.auto_hide_secs, 42);
+    }
     use crate::model::{Fence, FenceKind, ItemRef, Placement};
 
     #[test]
@@ -93,6 +114,13 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         fs::write(d.path().join(FILE), r#"{"version":1,"fences":[]}"#).unwrap();
         assert!(matches!(load(d.path()).unwrap(), Loaded::Ok(got) if got == Settings::default()));
+    }
+
+    #[test]
+    fn loaded_settings_are_within_limits() {
+        let d = tempfile::tempdir().unwrap();
+        save(d.path(), &Settings { auto_hide_secs: 0, ..Default::default() }).unwrap();
+        assert!(matches!(load(d.path()).unwrap(), Loaded::Ok(got) if got.auto_hide_secs == 1));
     }
 
     #[test]

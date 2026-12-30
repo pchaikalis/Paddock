@@ -18,6 +18,9 @@ showing a folder.*
   The originals are never moved.
 - **Portal fences** show a folder that lives somewhere else and follow its changes.
 - **Double-click the empty desktop** to hide the icons and fences, and again to bring them back.
+- **Auto hide** dims fences while the mouse is elsewhere, after a time you choose.
+- **Auto collapse** shows only a fence's title until you point at it.
+- **New fence and New portal** in the desktop's own right-click menu.
 - **Classic right-click menu** switches back to the menu from before Windows 11.
 - **Replace desktop icons** hides the normal icons, so only the fences are left.
 
@@ -25,11 +28,11 @@ showing a folder.*
 |---|---|
 | Memory | about 3 MB (private) |
 | Processor, idle | close to zero |
-| Program size | about 620 KB, one file |
+| Program size | about 640 KB, one file |
 
 ## Use
 
-Start `paddock.exe`. Everything is in the menu of its tray icon.
+Start `paddock.exe`. Everything is in the menu of its tray icon and in the settings window.
 
 ![The tray menu](docs/images/tray-menu.png)
 
@@ -38,10 +41,22 @@ Start `paddock.exe`. Everything is in the menu of its tray icon.
 | New fence | Adds an empty shortcut fence |
 | New portal... | Asks for a folder and shows it in a fence |
 | Hide fences and icons | The same as double-clicking the empty desktop |
-| Replace desktop icons | Hides the normal icons and keeps the fences |
-| Classic right-click menu | Switches the menu for your user account. Asks before restarting Explorer |
-| Start with Windows | Starts Paddock when you sign in |
+| Settings... | Opens the settings window |
 | Exit | Closes Paddock and brings hidden icons back |
+
+![The settings window](docs/images/settings.png)
+
+Changes apply at once.
+
+| Setting | What it does |
+|---|---|
+| Double-click the desktop... | Off: double-clicking the desktop does nothing. Hide in the tray menu still works |
+| Classic right-click menu | Switches the menu for your user account. Asks before restarting Explorer |
+| "New fence" and "New portal"... | Adds both to the desktop's right-click menu. In the Windows 11 menu they are under "Show more options". On by default |
+| Replace all desktop icons | Hides the normal icons and keeps the fences |
+| Start with Windows | Starts Paddock when you sign in |
+| Auto hide | Dims every fence after 1 to 600 seconds, to 10 to 90 % of its normal strength |
+| Auto collapse | Every fence opens when you point at it and closes when you leave. It stays open while its menu, a rename box or a drag is in use. Rolling up by double-click is off meanwhile |
 
 - Move a fence by its title, resize it by its edges, double-click the title to roll it up.
 - Right-click the title to rename or delete the fence. Deleting it does not touch your files.
@@ -77,6 +92,12 @@ program. That keeps Paddock small, and another program's faulty Explorer add-on 
 Kept in `%APPDATA%\Paddock\settings.json`. A damaged file is kept as `settings.damaged-1.json`
 and the app starts empty. Set `PADDOCK_HOME` to use another folder.
 
+## Remove Paddock
+
+Before you delete the program, turn off these settings, because they are kept in the Windows
+registry: Classic right-click menu, "New fence" and "New portal", and Start with Windows. Then
+choose Exit and delete `paddock.exe` and `%APPDATA%\Paddock`.
+
 ## If something goes wrong
 
 **The desktop icons stay hidden.** Start Paddock again: it restores them. Or right-click the
@@ -87,6 +108,13 @@ desktop and choose View > Show desktop icons.
 ```
 reg delete "HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}" /f
 reg delete "HKCU\Software\Classes\CLSID\{51668040-5e31-4023-bbe3-149163bd80f1}" /f
+```
+
+**Remove "New fence" and "New portal" by hand.**
+
+```
+reg delete "HKCU\Software\Classes\DesktopBackground\Shell\Paddock.NewFence" /f
+reg delete "HKCU\Software\Classes\DesktopBackground\Shell\Paddock.NewPortal" /f
 ```
 
 ## Known limits

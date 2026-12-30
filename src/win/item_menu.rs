@@ -1,6 +1,6 @@
 //! Shows the normal Windows menu for a file. Runs in the helper process only.
 
-use super::wide;
+use super::{helper, wide};
 use crate::items::{MenuMode, MenuResult, is_blocked};
 use std::cell::RefCell;
 use windows::Win32::Foundation::*;
@@ -59,6 +59,7 @@ fn show(mode: MenuMode, x: i32, y: i32, target: &str) -> Result<MenuResult> {
         if name.eq_ignore_ascii_case("rename") {
             return Ok(MenuResult::Rename);
         }
+        helper::print(".");
         let which = (id - FIRST) as usize;
         let info = CMINVOKECOMMANDINFOEX {
             cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,

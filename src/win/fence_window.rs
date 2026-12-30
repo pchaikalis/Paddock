@@ -5,6 +5,7 @@ use super::watcher::Watcher;
 use super::point;
 use crate::layout::{Edges, Rect, Zone, scale};
 use crate::portal::{Entry, PortalNav};
+use crate::presence::{Look, Presence};
 use std::path::PathBuf;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -26,7 +27,19 @@ pub struct FenceWin {
     pub marker: Option<usize>,
     pub drag: Option<Drag>,
     pub portal: Option<PortalView>,
+    pub presence: Presence,
+    /// How it looks right now, as `presence` last said.
+    pub look: Look,
+    /// The mouse is over it.
+    pub pointer: bool,
+    /// Something from another program is being dragged over it.
+    pub drag_over: bool,
+    /// Open menus and rename boxes that belong to it.
+    pub busy: u32,
 }
+
+/// Opacity of a fence that is not dimmed, of 255.
+const ALPHA: u32 = 230;
 
 #[derive(Clone, Copy)]
 pub enum Drag {
@@ -89,11 +102,25 @@ pub fn create(id: u64, r: Rect) -> Result<HWND> {
             None, None, Some(GetModuleHandleW(None)?.into()), None,
         )?;
         SetWindowLongPtrW(h, GWLP_USERDATA, id as isize);
-        SetLayeredWindowAttributes(h, COLORREF(0), 230, LWA_ALPHA)?;
+        SetLayeredWindowAttributes(h, COLORREF(0), ALPHA as u8, LWA_ALPHA)?;
         let round = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, size_of_val(&round) as u32);
         Ok(h)
     }
+}
+
+/// `percent` of the normal opacity; None is all of it.
+pub fn set_dim(h: HWND, percent: Option<u32>) {
+    let alpha = ALPHA * percent.unwrap_or(100) / 100;
+    unsafe {
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), alpha as u8, LWA_ALPHA);
+    }
+}
+
+/// Whether the mouse is over this window and not over something in front of it.
+pub fn has_pointer(h: HWND) -> bool {
+    let (x, y) = cursor();
+    unsafe { WindowFromPoint(POINT { x, y }) == h }
 }
 
 pub fn rect_of(h: HWND) -> Rect {
@@ -183,7 +210,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 return LRESULT(0);
             }
             WM_MOUSELEAVE => {
-                app::with(|a| a.set_hover(id, None));
+                app::with(|a| a.mouse_left(id));
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {

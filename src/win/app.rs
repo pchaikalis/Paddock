@@ -3,26 +3,31 @@
 
 use super::fence_window::{self as fw, Drag, FenceWin, PortalView, Rename, cursor, message_cursor, rect_of};
 use super::paint::{self, FenceView, ItemView};
+use super::settings_window::{Change, Values};
 use super::tray::{self, Command, Tray};
 use super::watcher::Watcher;
 use super::worker::{self, Done, IconJob, Outbox};
-use super::{Bitmap, Notify, WM_DONE, WM_DOUBLE_CLICK, WM_TRAY, WM_WATCH, desktop, drop_target, helper, mouse, registry, wide};
+use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_TRAY, WM_WATCH, desktop, drop_target, helper, mouse, registry, settings_window, wide};
 use crate::classic_menu;
+use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
 use crate::items::{MenuMode, MenuResult};
-use crate::layout::{self, Grid, Monitor, Rect, TITLE_H, Zone, scale};
+use crate::layout::{self, Edges, Grid, Monitor, Rect, TITLE_H, Zone, scale};
 use crate::model::{Fence, FenceKind, ItemRef, Placement, Settings};
 use crate::portal::display_name;
+use crate::presence::{self, Look, Presence, Rules};
 use crate::store::{self, Loaded};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{HDC, InvalidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{OleInitialize, RevokeDragDrop};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -39,6 +44,7 @@ const T_DESKTOP: usize = 3;
 const T_REFRESH: usize = 4;
 const T_LOADING: usize = 5;
 const T_RETRY: usize = 6;
+const T_PRESENCE: usize = 7;
 
 const MAX_ICONS: usize = 128;
 
@@ -47,6 +53,8 @@ thread_local! {
     static MAIN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static RECHECK_MS: Cell<u32> = const { Cell::new(0) };
+    /// Explorer is being restarted. Ending the program now would leave the user without a taskbar.
+    static RESTART: Cell<Option<JoinHandle<()>>> = const { Cell::new(None) };
 }
 
 /// Runs `f` with the app state. None if it is in use, or the app is starting or ending.
@@ -72,9 +80,13 @@ fn stop_timer(id: usize) {
     }
 }
 
+const ICONS_HIDDEN: &str =
+    "Windows did not bring the desktop icons back. Start Paddock again, or right-click the desktop and choose View > Show desktop icons.";
+
 fn message(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let text = wide(text);
-    unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Paddock"), style | MB_SETFOREGROUND) }
+    // Over the settings window, so that nothing in it can be clicked meanwhile.
+    unsafe { MessageBoxW(settings_window::active(), PCWSTR(text.as_ptr()), w!("Paddock"), style | MB_SETFOREGROUND) }
 }
 
 struct Icon {
@@ -103,10 +115,33 @@ pub struct App {
     save_failed: bool,
 }
 
-pub fn run() -> Result<()> {
+/// Another copy is running: it does the work. It may still be starting, so wait a little for it.
+fn hand_over(action: Action) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        unsafe {
+            if let Ok(h) = FindWindowW(w!("PaddockMain"), None) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                // The click was ours, so only we can let the folder dialog come to the front.
+                let _ = AllowSetForegroundWindow(pid);
+                let _ = PostMessageW(Some(h), WM_ACTION, WPARAM(action as usize), LPARAM(0));
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `first` is done once the app is up, here or in the copy that is already running.
+pub fn run(first: Option<Action>) -> Result<()> {
+
     unsafe {
         let _mutex = CreateMutexW(None, false, w!(r"Local\Paddock"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Some(a) = first {
+                hand_over(a);
+            }
             return Ok(());
         }
         let dir = store::settings_dir();
@@ -133,7 +168,7 @@ pub fn run() -> Result<()> {
         let out = Outbox { tx, notify: Notify::new(main) };
         let mut app = App {
             main,
-            dir,
+            dir: dir.clone(),
             tray: Tray::new(main),
             fences: Vec::new(),
             monitors: desktop::monitors(),
@@ -158,15 +193,37 @@ pub fn run() -> Result<()> {
         }
         app.attach();
         app.check_missing(None);
+        if app.settings.desktop_menu {
+            // Not worth a message at every start.
+            let _ = registry::set_desktop_menu(true);
+        }
         APP.set(Some(app));
+        if let Some(a) = first {
+            Notify::new(main).post(WM_ACTION, a as usize, 0);
+        }
 
         mouse::start(Notify::new(main));
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if !settings_window::is_dialog_message(&msg) {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if let Some(restart) = RESTART.take() {
+            let _ = restart.join();
+            // The icons could not come back while there was no Explorer.
+            let start = Instant::now();
+            while !desktop::restore_icons() {
+                if start.elapsed() > Duration::from_secs(5) {
+                    message(ICONS_HIDDEN, MB_ICONWARNING);
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            store::icons_are_back(&dir);
         }
     }
     Ok(())
@@ -205,7 +262,14 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     unsafe {
         match msg {
             WM_DOUBLE_CLICK => {
-                with(App::toggle_hidden);
+                with(|a| if a.settings.double_click_hides { a.toggle_hidden() });
+                return LRESULT(0);
+            }
+            WM_ACTION => {
+                if let Some(a) = Action::from_code(wp.0) {
+                    let _ = SetForegroundWindow(h);
+                    act(a);
+                }
                 return LRESULT(0);
             }
             WM_TIMER => {
@@ -286,6 +350,9 @@ fn on_timer(id: usize) {
         T_LOADING => {
             with(App::show_loading);
         }
+        T_PRESENCE => {
+            with(App::update_presence);
+        }
         T_RETRY => {
             with(App::retry_portals);
         }
@@ -298,28 +365,43 @@ fn on_done(d: Done) {
         Done::Picked(Some(path)) => {
             with(|a| a.new_portal(path));
         }
-        Done::ItemMenu { fence, target, result } => match result {
-            MenuResult::RemoveFromFence => {
-                with(|a| a.remove_item(fence, &target));
+        Done::MenuClosed { fence } => {
+            with(|a| a.release(fence));
+        }
+        Done::ItemMenu { fence, target, result, closed } => {
+            match result {
+                MenuResult::RemoveFromFence => {
+                    with(|a| a.remove_item(fence, &target));
+                }
+                MenuResult::Rename => rename_file(fence, &target),
+                MenuResult::Failed => {
+                    with(|a| a.check_missing(Some(target)));
+                }
+                MenuResult::Done => {}
             }
-            MenuResult::Rename => rename_file(fence, &target),
-            MenuResult::Failed => {
-                with(|a| a.check_missing(Some(target)));
+            // Last, so a rename box has taken over by now.
+            if !closed {
+                with(|a| a.release(fence));
             }
-            MenuResult::Done => {}
-        },
+        }
         d => {
             with(|a| a.on_done(d));
         }
     }
 }
 
+fn restarting() -> bool {
+    let restart = RESTART.take();
+    let running = restart.as_ref().is_some_and(|r| !r.is_finished());
+    RESTART.set(restart);
+    running
+}
+
 fn quit() {
-    if with(App::wind_down) == Some(false) {
-        message(
-            "Windows did not bring the desktop icons back. Start Paddock again, or right-click the desktop and choose View > Show desktop icons.",
-            MB_ICONWARNING,
-        );
+    settings_window::close();
+    // During a restart, `run` tries again once Explorer is back.
+    if with(App::wind_down) == Some(false) && !restarting() {
+        message(ICONS_HIDDEN, MB_ICONWARNING);
     }
     // Out of the state first: dropping it closes windows, which send messages.
     let app = APP.with(|a| a.borrow_mut().take());
@@ -340,39 +422,85 @@ fn quit() {
 
 // ---- Menus ----
 
-fn tray_menu() {
-    let checks = |a: &mut App| tray::Checks {
-        hidden: a.state.hidden,
-        classic_menu: classic_menu::is_on(&registry::HkcuClsids::default()),
-        replace_icons: a.state.replace,
-        start_with_windows: registry::autostart(),
+fn act(a: Action) {
+    match a {
+        Action::NewFence => with(App::new_fence),
+        Action::NewPortal => with(|a| a.out.run(|| Done::Picked(helper::pick_folder()))),
     };
-    let Some(c) = with(checks) else { return };
-    match tray::menu(MAIN.get(), &c) {
+}
+
+fn tray_menu() {
+    let Some(hidden) = with(|a| a.state.hidden) else { return };
+    match tray::menu(MAIN.get(), hidden) {
         Some(Command::NewFence) => {
-            with(App::new_fence);
+            act(Action::NewFence);
         }
         Some(Command::NewPortal) => {
-            with(|a| a.out.run(|| Done::Picked(helper::pick_folder())));
+            act(Action::NewPortal);
         }
         Some(Command::HideShow) => {
             with(App::toggle_hidden);
         }
-        Some(Command::ReplaceIcons) => {
-            with(App::toggle_replace);
-        }
-        Some(Command::StartWithWindows) => {
-            if let Err(e) = registry::set_autostart(!c.start_with_windows) {
-                message(&format!("This setting could not be changed.\n\n{e}"), MB_ICONWARNING);
+        Some(Command::Settings) => {
+            if let Some(v) = with(|a| a.values()) {
+                settings_window::open(&v);
             }
         }
-        Some(Command::ClassicMenu) => switch_classic_menu(!c.classic_menu),
         Some(Command::Exit) => quit(),
         None => {}
     }
 }
 
+/// Puts one changed setting into effect. The window then shows what is really so: a change that
+/// failed or was refused flips back.
+pub fn apply(change: Change) {
+    let worked = |r: std::io::Result<()>| {
+        if let Err(e) = &r {
+            message(&format!("This setting could not be changed.\n\n{e}"), MB_ICONWARNING);
+        }
+        r.is_ok()
+    };
+    match change {
+        Change::ClassicMenu(on) => switch_classic_menu(on),
+        Change::Autostart(on) => {
+            worked(registry::set_autostart(on));
+        }
+        Change::ReplaceIcons(on) => {
+            with(|a| if a.state.replace != on { a.toggle_replace() });
+        }
+        Change::DesktopMenu(on) => {
+            if worked(registry::set_desktop_menu(on)) {
+                with(|a| a.set(|s| s.desktop_menu = on));
+            }
+        }
+        Change::DoubleClick(on) => {
+            with(|a| a.set(|s| s.double_click_hides = on));
+        }
+        Change::AutoHide(on) => {
+            with(|a| a.set(|s| s.auto_hide = on));
+        }
+        Change::Seconds(n) => {
+            with(|a| a.set(|s| s.auto_hide_secs = n));
+        }
+        Change::Percent(n) => {
+            with(|a| a.set(|s| s.auto_hide_percent = n));
+        }
+        Change::AutoCollapse(on) => {
+            with(|a| a.set(|s| s.auto_collapse = on));
+        }
+    }
+    if let Some(v) = with(|a| a.values()) {
+        settings_window::show(&v);
+    }
+}
+
 fn switch_classic_menu(on: bool) {
+    // One at a time: a second restart could close the Explorer the first one has just started.
+    if restarting() {
+        message("Explorer is still restarting. Try again in a moment.", MB_ICONINFORMATION);
+        return;
+    }
+
     let result = with(|a| {
         let mut keys = registry::HkcuClsids::default();
         let added = &mut a.settings.classic_menu_keys_added;
@@ -394,12 +522,12 @@ fn switch_classic_menu(on: bool) {
         return;
     }
     let ask = "Windows Explorer must restart to apply this. Open folder windows will close. Restart now?\n\nChoose No to apply it the next time you sign in.";
-    if message(ask, MB_YESNO | MB_ICONQUESTION) == IDYES {
-        std::thread::spawn(|| {
+    if message(ask, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES && !restarting() {
+        RESTART.set(Some(std::thread::spawn(|| {
             if let Err(e) = registry::restart_explorer() {
                 message(&format!("Explorer could not be restarted. The change applies the next time you sign in.\n\n{e}"), MB_ICONWARNING);
             }
-        });
+        })));
     }
 }
 
@@ -414,17 +542,25 @@ pub fn right_click(id: u64, at: (i32, i32)) {
 fn item_menu(id: u64, target: String) {
     let Some((portal, missing)) = with(|a| (a.is_portal(id), a.missing.contains(&target))) else { return };
     if missing && !portal {
+        with(|a| a.hold(id));
         if tray::popup(MAIN.get(), &[Some((1, "Remove from fence", false))]) == 1 {
             with(|a| a.remove_item(id, &target));
         }
+        with(|a| a.release(id));
         return;
     }
     let mode = if portal { MenuMode::Portal } else { MenuMode::Shortcut };
     let (x, y) = cursor();
     with(|a| {
+        a.hold(id);
+        let out = a.out.clone();
         a.out.run(move || {
-            let result = helper::show_menu(mode, x, y, &target);
-            Done::ItemMenu { fence: id, target, result }
+            let mut closed = false;
+            let result = helper::show_menu(mode, x, y, &target, || {
+                closed = true;
+                out.send(Done::MenuClosed { fence: id });
+            });
+            Done::ItemMenu { fence: id, target, result, closed }
         })
     });
 }
@@ -433,13 +569,23 @@ fn fence_menu(id: u64) {
     const RENAME: usize = 1;
     const ROLL: usize = 2;
     const DELETE: usize = 3;
-    let Some(rolled) = with(|a| a.fence(id).is_some_and(|f| f.rolled_up)) else { return };
+    let Some((rolled, by_itself)) = with(|a| {
+        a.hold(id);
+        (a.rolled(id), a.settings.auto_collapse)
+    }) else {
+        return;
+    };
     let roll = if rolled { "Unroll" } else { "Roll up" };
-    match tray::popup(MAIN.get(), &[Some((RENAME, "Rename", false)), Some((ROLL, roll, false)), None, Some((DELETE, "Delete fence", false))]) {
+    let mut entries = vec![Some((RENAME, "Rename", false)), Some((ROLL, roll, false)), None, Some((DELETE, "Delete fence", false))];
+    if by_itself {
+        entries.remove(1);
+    }
+    match tray::popup(MAIN.get(), &entries) {
         RENAME => {
-            let Some(Some((r, dpi, title))) = with(|a| a.title_box(id)) else { return };
-            let all = title.encode_utf16().count();
-            ask_name(r, dpi, title, all, Rename::Fence(id));
+            if let Some(Some((r, dpi, title))) = with(|a| a.title_box(id)) {
+                let all = title.encode_utf16().count();
+                ask_name(id, r, dpi, title, all, Rename::Fence(id));
+            }
         }
         ROLL => {
             with(|a| a.toggle_roll(id));
@@ -449,6 +595,7 @@ fn fence_menu(id: u64) {
         }
         _ => {}
     }
+    with(|a| a.release(id));
 }
 
 fn rename_file(id: u64, target: &str) {
@@ -458,14 +605,15 @@ fn rename_file(id: u64, target: &str) {
     // Like Explorer: select the name without its ending.
     let stem = if path.is_dir() { None } else { path.file_stem().map(|s| s.to_string_lossy().encode_utf16().count()) };
     let select = stem.unwrap_or(name.encode_utf16().count());
-    ask_name(r, dpi, name, select, Rename::File(path));
+    ask_name(id, r, dpi, name, select, Rename::File(path));
 }
 
-fn ask_name(r: Rect, dpi: u32, name: String, select: usize, what: Rename) {
+fn ask_name(fence: u64, r: Rect, dpi: u32, name: String, select: usize, what: Rename) {
     with(|a| {
+        a.hold(fence);
         a.out.run(move || {
             let text = helper::ask_name(r, dpi, &name, select);
-            Done::Typed { what, text }
+            Done::Typed { fence, what, text }
         })
     });
 }
@@ -491,6 +639,120 @@ impl App {
 
     fn is_portal(&self, id: u64) -> bool {
         self.win(id).is_some_and(|f| f.portal.is_some())
+    }
+
+    fn set(&mut self, change: impl FnOnce(&mut Settings)) {
+        change(&mut self.settings);
+        self.settings.clamp();
+        self.save_now();
+        self.update_presence();
+        // The share or the rule itself may have changed, not only who is dimmed or open.
+        for id in self.fences.iter().map(|f| f.id).collect::<Vec<_>>() {
+            self.show_dim(id);
+            self.place(id);
+        }
+    }
+
+    // ---- Auto hide and auto collapse ----
+
+    /// Whether only the title bar shows, by the user's choice or by itself.
+    fn rolled(&self, id: u64) -> bool {
+        let look = self.win(id).map_or(Look { dimmed: false, open: false }, |w| w.look);
+        presence::rolled(&Rules::of(&self.settings), look, self.fence(id).is_some_and(|f| f.rolled_up))
+    }
+
+    fn show_dim(&self, id: u64) {
+        if let Some(w) = self.win(id) {
+            fw::set_dim(w.hwnd, w.look.dimmed.then_some(self.settings.auto_hide_percent));
+        }
+    }
+
+    /// Looks at every fence, applies what changed, and sets the timer only if something is due.
+    fn update_presence(&mut self) {
+        let now = unsafe { GetTickCount64() };
+        let rules = Rules::of(&self.settings);
+        let (mut next, mut dim, mut turn) = (None::<u64>, Vec::new(), Vec::new());
+        for w in &mut self.fences {
+            w.presence.set_here(w.pointer || w.drag_over || w.busy > 0 || w.drag.is_some(), now);
+            let (look, due) = w.presence.update(&rules, now);
+            next = next.into_iter().chain(due).min();
+            let old = std::mem::replace(&mut w.look, look);
+            if old.dimmed != look.dimmed {
+                dim.push(w.id);
+            }
+            if old.open != look.open {
+                turn.push((w.id, w.hwnd, look.open));
+            }
+        }
+        match next {
+            Some(ms) => timer(T_PRESENCE, ms as u32),
+            None => stop_timer(T_PRESENCE),
+        }
+        for id in dim {
+            self.show_dim(id);
+        }
+        for (id, hwnd, open) in turn {
+            if open {
+                desktop::raise(hwnd, &self.fences.iter().map(|f| f.hwnd).collect::<Vec<_>>());
+            }
+            self.place(id);
+        }
+    }
+
+    /// Keeps a fence open and bright while something that belongs to it is on screen.
+    fn hold(&mut self, id: u64) {
+        if let Some(w) = self.win_mut(id) {
+            w.busy += 1;
+        }
+        self.update_presence();
+    }
+
+    fn release(&mut self, id: u64) {
+        if let Some(w) = self.win_mut(id) {
+            w.busy = w.busy.saturating_sub(1);
+        }
+        self.find_pointer(id);
+    }
+
+    /// Windows says nothing when a menu or a drag ends with the mouse already over a fence.
+    fn find_pointer(&mut self, id: u64) {
+        if let Some(w) = self.win_mut(id) {
+            w.pointer = fw::has_pointer(w.hwnd);
+            if w.pointer {
+                fw::track_leave(w.hwnd);
+            }
+        }
+        self.update_presence();
+    }
+
+    pub fn mouse_left(&mut self, id: u64) {
+        self.set_hover(id, None);
+        if let Some(w) = self.win_mut(id) {
+            w.pointer = false;
+        }
+        self.update_presence();
+    }
+
+    fn dragged_over(&mut self, id: u64, over: bool) {
+        if let Some(w) = self.win_mut(id) {
+            w.drag_over = over;
+        }
+        if over { self.update_presence() } else { self.find_pointer(id) }
+    }
+
+    fn values(&self) -> Values {
+        let s = &self.settings;
+        Values {
+            double_click: s.double_click_hides,
+            classic_menu: classic_menu::is_on(&registry::HkcuClsids::default()),
+            desktop_menu: s.desktop_menu,
+            replace_icons: self.state.replace,
+            autostart: registry::autostart(),
+            auto_hide: s.auto_hide,
+            seconds: s.auto_hide_secs,
+            percent: s.auto_hide_percent,
+            auto_collapse: s.auto_collapse,
+        }
     }
 
     pub fn save_soon(&mut self) {
@@ -638,7 +900,7 @@ impl App {
 
     fn placed(&self, f: &Fence) -> Rect {
         let mut p = f.placement.clone();
-        if f.rolled_up {
+        if self.rolled(f.id) {
             p.h = TITLE_H;
         }
         layout::resolve(&p, &self.monitors)
@@ -654,12 +916,19 @@ impl App {
         let dropped = |id, items| {
             with(|a| a.add_items(id, items));
         };
-        let _ = drop_target::register(hwnd, portal.is_none(), id, dropped);
+        let over = |id, over| {
+            with(|a| a.dragged_over(id, over));
+        };
+        let _ = drop_target::register(hwnd, portal.is_none(), id, dropped, over);
         let is_portal = portal.is_some();
-        self.fences.push(FenceWin { id, hwnd, scroll: 0, hover: None, marker: None, drag: None, portal });
+        self.fences.push(FenceWin { id, hwnd, scroll: 0, hover: None, marker: None, drag: None, portal,
+            presence: Presence::new(unsafe { GetTickCount64() }), look: Look { dimmed: false, open: false },
+            pointer: false, drag_over: false, busy: 0,
+        });
         if is_portal {
             self.open_folder(id);
         }
+        self.update_presence();
     }
 
     fn add_fence(&mut self, title: String, kind: FenceKind) {
@@ -699,6 +968,9 @@ impl App {
     }
 
     fn toggle_roll(&mut self, id: u64) {
+        if self.settings.auto_collapse {
+            return;
+        }
         let Some(f) = self.fence_mut(id) else { return };
         f.rolled_up = !f.rolled_up;
         self.place(id);
@@ -841,7 +1113,7 @@ impl App {
         let px = scale(layout::ICON, grid.dpi);
         self.clock += 1;
         let clock = self.clock;
-        let rolled_up = self.fence(id).is_some_and(|f| f.rolled_up);
+        let rolled_up = self.rolled(id);
         let visible = if rolled_up { 0..0 } else { grid.visible() };
         let keys: Vec<(String, i32)> = visible.clone().filter_map(|i| Some((self.target(id, i)?, px))).collect();
         let mut wanted = Vec::new();
@@ -888,6 +1160,7 @@ impl App {
             title: &title,
             back,
             rolled_up,
+            arrow: !self.settings.auto_collapse,
             items: items.collect(),
             first: visible.start,
             grid,
@@ -942,12 +1215,13 @@ impl App {
                     self.tray.notify("The file could not be renamed.");
                 }
             }
-            Done::Typed { what, text } => {
+            Done::Typed { fence, what, text } => {
                 if let Some(text) = text {
                     self.renamed(what, &text);
                 }
+                self.release(fence);
             }
-            Done::Picked(_) | Done::ItemMenu { .. } => {}
+            Done::Picked(_) | Done::MenuClosed { .. } | Done::ItemMenu { .. } => {}
         }
     }
 
@@ -958,10 +1232,10 @@ impl App {
     // ---- Mouse ----
 
     pub fn zone_at(&self, id: u64, x: i32, y: i32) -> Option<Zone> {
-        let (f, win) = (self.fence(id)?, self.win(id)?);
+        let win = self.win(id)?;
         let r = rect_of(win.hwnd);
         let back = win.portal.as_ref().is_some_and(|p| !p.nav.at_root());
-        Some(layout::zone(x, y, r.w, r.h, self.dpi(win), back, f.rolled_up))
+        Some(layout::zone(x, y, r.w, r.h, self.dpi(win), back, self.rolled(id), !self.settings.auto_collapse))
     }
 
     pub fn mouse_down(&mut self, id: u64, (x, y): (i32, i32)) {
@@ -985,6 +1259,11 @@ impl App {
     }
 
     pub fn mouse_move(&mut self, id: u64, (x, y): (i32, i32)) {
+        if let Some(w) = self.win_mut(id).filter(|w| !w.pointer) {
+            w.pointer = true;
+            fw::track_leave(w.hwnd);
+            self.update_presence();
+        }
         let hover = self.index_at(id, x, y);
         let Some(grid) = self.grid(id) else { return };
         let now = message_cursor();
@@ -1042,10 +1321,12 @@ impl App {
                 }
                 self.redraw(id);
             }
-            Some(Drag::Move { from, .. }) => self.moved(id, from, false),
-            Some(Drag::Size { from, .. }) => self.moved(id, from, true),
+            Some(Drag::Move { from, .. }) => self.moved(id, from, None),
+            Some(Drag::Size { from, edges, .. }) => self.moved(id, from, Some(edges)),
             _ => {}
         }
+        // The mouse may have been let go elsewhere, and it was captured until now.
+        self.find_pointer(id);
     }
 
     /// Another window took the mouse: keep what was done so far.
@@ -1059,21 +1340,18 @@ impl App {
         }
     }
 
-    fn moved(&mut self, id: u64, from: Rect, sized: bool) {
+    fn moved(&mut self, id: u64, from: Rect, edges: Option<Edges>) {
         let Some(win) = self.win(id) else { return };
         let r = rect_of(win.hwnd);
         if r == from {
+            // It may have been due to open while the button was down.
+            self.place(id);
             return;
         }
         let new = layout::capture(r, &self.monitors);
         let Some(f) = self.fence_mut(id) else { return };
         let old = &f.placement;
-        // A move keeps the size, also between monitors with different scaling.
-        let (w, h) = match (sized, f.rolled_up) {
-            (false, _) => (old.w, old.h),
-            (true, true) => (new.w, old.h),
-            (true, false) => (new.w, new.h),
-        };
+        let (w, h) = layout::stored_size(edges, (old.w, old.h), (new.w, new.h));
         f.placement = Placement { w, h, ..new };
         self.place(id);
         self.save_soon();
@@ -1120,7 +1398,7 @@ impl App {
     }
 
     pub fn wheel(&mut self, id: u64, delta: i32) {
-        if self.fence(id).is_none_or(|f| f.rolled_up) {
+        if self.rolled(id) {
             return;
         }
         let Some(grid) = self.grid(id) else { return };
@@ -1132,7 +1410,7 @@ impl App {
     }
 
     fn clamp_scroll(&mut self, id: u64) {
-        if self.fence(id).is_some_and(|f| f.rolled_up) {
+        if self.rolled(id) {
             return;
         }
         let Some(max) = self.grid(id).map(|g| g.max_scroll()) else { return };

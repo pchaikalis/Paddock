@@ -17,8 +17,11 @@ pub enum Done {
     Listed { fence: u64, generation: u64, result: io::Result<Vec<Entry>> },
     Picked(Option<PathBuf>),
     Opened { target: String, ok: bool },
-    ItemMenu { fence: u64, target: String, result: MenuResult },
-    Typed { what: Rename, text: Option<String> },
+    /// The menu is gone, but what was chosen may keep a window open for hours.
+    MenuClosed { fence: u64 },
+    /// `closed`: `MenuClosed` came before this.
+    ItemMenu { fence: u64, target: String, result: MenuResult, closed: bool },
+    Typed { fence: u64, what: Rename, text: Option<String> },
     Renamed { ok: bool },
 }
 

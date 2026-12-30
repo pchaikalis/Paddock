@@ -1,2 +1,99 @@
 # Paddock
-Desktop organization app
+
+Lightweight desktop fences for Windows 11: small panels on the desktop that keep your programs,
+files and folders in order. Written in Rust with plain Windows calls. No background service, no
+network connections, no administrator rights.
+
+![Two fences with shortcuts and files, and one rolled up](docs/images/fences.png)
+
+*Demo files on a plain background. Left: shortcut fences, one of them rolled up. Right: a portal
+showing a folder.*
+
+> Early version. What has and has not been tested is listed in
+> [docs/release-check.md](docs/release-check.md).
+
+## Features
+
+- **Shortcut fences** hold links to programs, files, folders and Start menu apps. Drop them in.
+  The originals are never moved.
+- **Portal fences** show a folder that lives somewhere else and follow its changes.
+- **Double-click the empty desktop** to hide the icons and fences, and again to bring them back.
+- **Classic right-click menu** switches back to the menu from before Windows 11.
+- **Replace desktop icons** hides the normal icons, so only the fences are left.
+
+| | Measured with five fences |
+|---|---|
+| Memory | about 3 MB (private) |
+| Processor, idle | close to zero |
+| Program size | about 620 KB, one file |
+
+## Use
+
+Start `paddock.exe`. Everything is in the menu of its tray icon.
+
+![The tray menu](docs/images/tray-menu.png)
+
+| Menu entry | What it does |
+|---|---|
+| New fence | Adds an empty shortcut fence |
+| New portal... | Asks for a folder and shows it in a fence |
+| Hide fences and icons | The same as double-clicking the empty desktop |
+| Replace desktop icons | Hides the normal icons and keeps the fences |
+| Classic right-click menu | Switches the menu for your user account. Asks before restarting Explorer |
+| Start with Windows | Starts Paddock when you sign in |
+| Exit | Closes Paddock and brings hidden icons back |
+
+- Move a fence by its title, resize it by its edges, double-click the title to roll it up.
+- Right-click the title to rename or delete the fence. Deleting it does not touch your files.
+- In a shortcut fence, drag items to reorder them. The item menu leaves out Delete, Rename and
+  Cut, because they would act on the original. Entries added by other programs are not filtered.
+- In a portal the files are real: Delete and Rename in the item menu act on them.
+
+## Build
+
+Needs [Rust](https://rustup.rs) and Visual Studio's "Desktop development with C++" workload.
+
+```
+cargo test
+cargo build --release
+```
+
+The program is `target\release\paddock.exe`. It is not signed, so Windows may warn about it.
+
+## How it works
+
+Fences are windows that belong to the desktop, so they stay visible with Win+D and behind normal
+windows. Icons, item menus, opening and renaming run in short-lived helper processes of the same
+program. That keeps Paddock small, and another program's faulty Explorer add-on cannot crash it.
+
+| Folder | Contents |
+|---|---|
+| `src/` | The rules, with unit tests: settings, layout, portals, items |
+| `src/win/` | The Windows layer: windows, drawing, menus, dropping, registry |
+| `docs/` | Design, build plan, experiment results and release checks |
+
+## Settings
+
+Kept in `%APPDATA%\Paddock\settings.json`. A damaged file is kept as `settings.damaged-1.json`
+and the app starts empty. Set `PADDOCK_HOME` to use another folder.
+
+## If something goes wrong
+
+**The desktop icons stay hidden.** Start Paddock again: it restores them. Or right-click the
+desktop and choose View > Show desktop icons.
+
+**Undo the classic menu by hand.** Delete these two keys and restart Explorer:
+
+```
+reg delete "HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}" /f
+reg delete "HKCU\Software\Classes\CLSID\{51668040-5e31-4023-bbe3-149163bd80f1}" /f
+```
+
+## Known limits
+
+- The classic menu relies on undocumented registry keys. A Windows update may break it.
+- You cannot drop files into a portal.
+- While a portal shows a USB drive, Windows may say the drive is in use when you eject it.
+- With swapped mouse buttons, double-click hiding may react to the wrong button.
+- While a portal is open, Windows refuses to rename the folders above it.
+- Some network folders do not report changes. Those portals refresh every 30 seconds.

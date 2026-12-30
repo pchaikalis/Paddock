@@ -1,0 +1,129 @@
+//! Loading and saving settings without ever losing the user's file.
+
+use crate::model::Settings;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+const FILE: &str = "settings.json";
+
+#[derive(Debug)]
+pub enum Loaded {
+    Ok(Settings),
+    /// No settings yet: first run.
+    Fresh,
+    /// The file was damaged. It was kept as `backup` and the app starts empty.
+    Recovered { backup: PathBuf },
+}
+
+/// `PADDOCK_HOME` if set, else `%APPDATA%\Paddock`.
+pub fn settings_dir() -> PathBuf {
+    match std::env::var_os("PADDOCK_HOME") {
+        Some(dir) if !dir.is_empty() => dir.into(),
+        _ => PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Paddock"),
+    }
+}
+
+pub fn load(dir: &Path) -> io::Result<Loaded> {
+    let file = dir.join(FILE);
+    let bytes = match fs::read(&file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Loaded::Fresh),
+        Err(e) => return Err(e),
+    };
+    if let Ok(s) = serde_json::from_slice(&bytes) {
+        return Ok(Loaded::Ok(s));
+    }
+    let backup = (1..)
+        .map(|n| dir.join(format!("settings.damaged-{n}.json")))
+        .find(|p| !p.exists())
+        .expect("some number is free");
+    fs::rename(&file, &backup)?;
+    Ok(Loaded::Recovered { backup })
+}
+
+pub fn save(dir: &Path, s: &Settings) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join("settings.json.tmp");
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(&serde_json::to_vec_pretty(s)?)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, dir.join(FILE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Fence, FenceKind, ItemRef, Placement};
+
+    #[test]
+    fn round_trips_greek_and_long_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Settings::default();
+        s.fences.push(Fence {
+            id: 1,
+            title: "Δουλειά".into(),
+            placement: Placement { monitor: "A".into(), x: -5, y: 10, w: 320, h: 220 },
+            rolled_up: true,
+            kind: FenceKind::Shortcuts {
+                items: vec![ItemRef { target: format!(r"C:\{}\Τιμολόγιο.pdf", "α".repeat(300)), label: "Τιμολόγιο".into() }],
+            },
+        });
+        save(d.path(), &s).unwrap();
+        assert!(matches!(load(d.path()).unwrap(), Loaded::Ok(got) if got == s));
+    }
+
+    #[test]
+    fn creates_the_folder_on_first_save() {
+        let d = tempfile::tempdir().unwrap();
+        let sub = d.path().join("a").join("b");
+        save(&sub, &Settings::default()).unwrap();
+        assert!(sub.join(FILE).exists());
+    }
+
+    #[test]
+    fn missing_file_is_fresh() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(matches!(load(d.path()).unwrap(), Loaded::Fresh));
+    }
+
+    #[test]
+    fn older_file_without_new_fields_still_loads() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join(FILE), r#"{"version":1,"fences":[]}"#).unwrap();
+        assert!(matches!(load(d.path()).unwrap(), Loaded::Ok(got) if got == Settings::default()));
+    }
+
+    #[test]
+    fn damaged_file_is_kept() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join(FILE), "{ broken").unwrap();
+        let Loaded::Recovered { backup } = load(d.path()).unwrap() else { panic!() };
+        assert_eq!(fs::read_to_string(backup).unwrap(), "{ broken");
+        assert!(!d.path().join(FILE).exists());
+    }
+
+    #[test]
+    fn second_backup_does_not_replace_first() {
+        let d = tempfile::tempdir().unwrap();
+        let mut backups = vec![];
+        for text in ["one", "two"] {
+            fs::write(d.path().join(FILE), text).unwrap();
+            let Loaded::Recovered { backup } = load(d.path()).unwrap() else { panic!() };
+            backups.push(backup);
+        }
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "one");
+        assert_eq!(fs::read_to_string(&backups[1]).unwrap(), "two");
+    }
+
+    #[test]
+    fn save_replaces_and_leaves_no_temp_file() {
+        let d = tempfile::tempdir().unwrap();
+        save(d.path(), &Settings::default()).unwrap();
+        save(d.path(), &Settings { replace_desktop_icons: true, ..Default::default() }).unwrap();
+        let names: Vec<_> = fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, [FILE]);
+        assert!(matches!(load(d.path()).unwrap(), Loaded::Ok(s) if s.replace_desktop_icons));
+    }
+}

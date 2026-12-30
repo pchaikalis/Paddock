@@ -97,3 +97,7 @@ reg delete "HKCU\Software\Classes\CLSID\{51668040-5e31-4023-bbe3-149163bd80f1}" 
 - With swapped mouse buttons, double-click hiding may react to the wrong button.
 - While a portal is open, Windows refuses to rename the folders above it.
 - Some network folders do not report changes. Those portals refresh every 30 seconds.
+
+## License
+
+[MIT](LICENSE)

@@ -2,6 +2,7 @@
 name = "paddock"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Lightweight desktop fences for Windows 11"
 
 [dependencies]

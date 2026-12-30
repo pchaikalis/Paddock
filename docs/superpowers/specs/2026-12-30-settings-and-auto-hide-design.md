@@ -1,6 +1,6 @@
 # Settings window, desktop menu entries, auto hide and icons in fences
 
-Status: parts 1 and 3 approved on 2026-12-30. **Part 2 is open:** its approved method failed in a test (see below).
+Status: parts 1 and 3 approved on 2026-12-30. Part 2: the first method failed in a test; its replacement passed one and awaits approval (see below).
 
 ## Why
 
@@ -56,18 +56,25 @@ Both settings apply to all fences and portals. No timer runs while nothing is du
 
 Two per-user entries under `Software\Classes\DesktopBackground\Shell`, shown in the classic menu and under "Show more options". They run `paddock.exe --new-fence` or `--new-portal`. A running Paddock does the work; otherwise Paddock starts and then does it. Turning the setting off removes exactly these two entries. They are refreshed at start, in case the program was moved.
 
-## Part 2: icons in fences (open)
+## Part 2: icons in fences
 
 **Approved method: move the icon out of view. Tested on 2026-12-30, and it does not work.** Explorer accepted a position far off screen but put the icon at the edge of the visible desktop instead. A desktop refresh then rearranged other icons too. Details are in [the test results](../../spike-results.md).
 
 | Way | Effect | Limits |
 |---|---|---|
-| **Mark the item hidden and system (proposed)** | Explorer hides it unless "Hide protected operating system files" is off. The file stays where it is | Not tested. Items on the shared desktop need administrator rights. Changes the file's attributes. A crash leaves items hidden until the next start. OneDrive's reaction is unknown |
+| **Mark the item hidden and system (proposed)** | Explorer hides it unless "Hide protected operating system files" is off. The file stays where it is | Tested with one empty file: works, if Explorer is also told. Items on the shared desktop need administrator rights. Changes the file's attributes. A crash leaves items hidden until the next start. OneDrive's reaction is unknown |
 | Mark it hidden only | As above | Still shown, faded, where "show hidden files" is on |
 | Move the file to a Paddock folder | Works for every own item | Leaves a synced desktop on every device; a crash leaves files elsewhere |
 | Hide all icons and show the rest in fences | Exists already as "Replace all desktop icons" | All or nothing |
 
-Whatever is chosen: Paddock records an item before hiding it, restores only what it recorded, and restores it to the attributes it had before. The method must pass a test with a new, empty file before any real item is touched.
+Whatever is chosen: Paddock records an item before hiding it, restores only what it recorded, and restores it to the attributes it had before. 
+
+What the test on 2026-12-30 showed:
+
+- Setting the marks is not enough: Explorer missed the change and kept the icon. Paddock must also send Explorer the notice for a deleted item, and the notice for a new item when it shows the item again.
+- With both, the icon went away, stayed away when Explorer re-read the desktop, and came back. No other icon moved.
+- Without the marks the notice alone hides the icon only until the next re-read. That could serve items on the shared desktop, but they would keep coming back.
+- Not tested: whether an item returns to its old spot when that spot is not the first free one, and what OneDrive does on other devices.
 
 ## Part 3: Windows 11 menu entries
 

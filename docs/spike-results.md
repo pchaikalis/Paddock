@@ -55,3 +55,20 @@ Question: can Paddock hide one desktop icon by moving it off screen with `IFolde
 Explorer keeps every icon on a visible grid spot, and a refresh applies its own saved layout over ours. Item indexes also change after a refresh, so positions must be recorded by name, never by index.
 
 One read-only run failed once with an empty error and did not fail again in 30 runs. Code that asks Explorer for its desktop view must allow for a retry.
+
+## Hiding a desktop icon with file marks (2026-12-30)
+
+Question: does an item leave the desktop when it is marked hidden and system, on a PC that shows hidden files but not protected system files?
+
+**Yes, if Explorer is told.** One new, empty file on a desktop synced by OneDrive; deleted afterwards.
+
+| Step | Icon |
+|---|---|
+| Marks set, no notice | Still there after 15 s |
+| Marks set, `SHCNE_ATTRIBUTES` or `SHCNE_UPDATEITEM` sent | Still there |
+| Marks set, `SHCNE_DELETE` sent | Gone |
+| Then `SHCNE_UPDATEDIR` for the desktop | Still gone |
+| Marks removed, `SHCNE_CREATE` sent | Back in the same place |
+| No marks, `SHCNE_DELETE` sent | Gone, but back after `SHCNE_UPDATEDIR` |
+
+The other 12 icons did not move in any step.

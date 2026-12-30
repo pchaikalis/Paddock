@@ -4,12 +4,13 @@ use super::{desktop, wide};
 use crate::classic_menu::ClsidStore;
 use crate::desktop_menu;
 use std::io;
+use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::RestartManager::*;
 use windows::Win32::System::Threading::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, Owned, PCWSTR, PWSTR, w};
 
 const CLSIDS: &str = r"Software\Classes\CLSID";
 const DESKTOP_MENU: &str = r"Software\Classes\DesktopBackground\Shell";
@@ -161,17 +162,74 @@ fn remove_menu(root: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq)]
+enum Next {
+    Start,
+    /// Its windows are gone but the process is not: it would freeze every new taskbar.
+    End,
+    /// It did not close at all, so nothing is broken.
+    Leave,
+}
+
+fn after_shutdown(running: bool, has_desktop: bool) -> Next {
+    match (running, has_desktop) {
+        (false, _) => Next::Start,
+        (true, false) => Next::End,
+        (true, true) => Next::Leave,
+    }
+}
+
+/// Waits for a process to go, then ends it. True if it had to be ended.
+fn end_leftover(process: HANDLE, wait_ms: u32) -> io::Result<bool> {
+    unsafe {
+        if WaitForSingleObject(process, wait_ms) == WAIT_OBJECT_0 {
+            return Ok(false);
+        }
+        TerminateProcess(process, 1)?;
+        if WaitForSingleObject(process, 5000) != WAIT_OBJECT_0 {
+            return Err(io::Error::other("the old Explorer did not end"));
+        }
+    }
+    Ok(true)
+}
+
+fn owner(h: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    pid
+}
+
+/// True while Explorer shows the progress of copying, moving or deleting files.
+fn is_busy(pid: u32) -> bool {
+    let mut last = None;
+    while let Ok(h) = unsafe { FindWindowExW(None, last, w!("OperationStatusWindow"), None) } {
+        // Explorer keeps a hidden one around when nothing is going on.
+        if owner(h) == pid && unsafe { IsWindowVisible(h) }.as_bool() {
+            return true;
+        }
+        last = Some(h);
+    }
+    false
+}
+
+fn taskbar_answers() -> bool {
+    unsafe {
+        FindWindowW(w!("Shell_TrayWnd"), None)
+            .is_ok_and(|h| SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None).0 != 0)
+    }
+}
+
 /// Asks Explorer to close properly and starts it again. Takes seconds: not for the UI thread.
 pub fn restart_explorer() -> io::Result<()> {
-    let d = desktop::find_desktop().ok_or(io::ErrorKind::NotFound)?;
+    let pid = owner(desktop::find_desktop().ok_or(io::ErrorKind::NotFound)?.host);
+    if is_busy(pid) {
+        return Err(io::Error::other("Explorer is still copying, moving or deleting files."));
+    }
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(d.host, Some(&mut pid));
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+        let process = Owned::new(OpenProcess(access, false, pid)?);
         let (mut start, mut a, mut b, mut c) = Default::default();
-        let times = GetProcessTimes(process, &mut start, &mut a, &mut b, &mut c);
-        let _ = CloseHandle(process);
-        times?;
+        GetProcessTimes(*process, &mut start, &mut a, &mut b, &mut c)?;
         let mut session = 0;
         let mut name = [0u16; CCH_RM_SESSION_KEY as usize + 1];
         check(RmStartSession(&mut session, None, PWSTR(name.as_mut_ptr())))?;
@@ -179,25 +237,64 @@ pub fn restart_explorer() -> io::Result<()> {
         let mut result = check(RmRegisterResources(session, None, Some(&[app]), None));
         if result.is_ok() {
             result = check(RmShutdown(session, 0, None));
-            let restarted = check(RmRestart(session, None, None));
-            result = result.and(restarted);
+            let running = WaitForSingleObject(*process, 0) != WAIT_OBJECT_0;
+            let has_desktop = desktop::find_desktop().is_some_and(|d| owner(d.host) == pid);
+            match after_shutdown(running, has_desktop) {
+                Next::Start => result = check(RmRestart(session, None, None)),
+                // Windows starts the desktop again by itself when it was ended like this.
+                Next::End => result = end_leftover(*process, 3000).map(|_| ()),
+                Next::Leave => {}
+            }
         }
         let _ = RmEndSession(session);
         // Whatever happened, never leave the user without a taskbar.
-        for _ in 0..20 {
-            if !GetShellWindow().is_invalid() {
+        for i in 0..60 {
+            if !GetShellWindow().is_invalid() && taskbar_answers() {
                 return result;
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            if i == 20 && GetShellWindow().is_invalid() {
+                std::process::Command::new("explorer.exe").spawn()?;
+            }
+            std::thread::sleep(Duration::from_millis(500));
         }
-        std::process::Command::new("explorer.exe").spawn()?;
-        result
+        result.and(Err(io::Error::other("The new taskbar does not respond.")))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stand_in() -> std::process::Child {
+        std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap()
+    }
+
+    fn handle(c: &std::process::Child) -> HANDLE {
+        HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(c))
+    }
+
+    #[test]
+    fn a_process_that_stays_is_ended() {
+        let mut c = stand_in();
+        assert!(end_leftover(handle(&c), 50).unwrap());
+        assert!(c.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_process_that_is_gone_is_left_at_that() {
+        let mut c = stand_in();
+        c.kill().unwrap();
+        c.wait().unwrap();
+        assert!(!end_leftover(handle(&c), 50).unwrap());
+    }
+
+    #[test]
+    fn explorer_is_only_ended_once_its_desktop_is_gone() {
+        assert_eq!(after_shutdown(false, false), Next::Start);
+        assert_eq!(after_shutdown(true, false), Next::End);
+        // It refused to close: the user still has a working desktop.
+        assert_eq!(after_shutdown(true, true), Next::Leave);
+    }
 
     const ID: &str = "{00000000-0000-0000-0000-00000000F3CE}";
 

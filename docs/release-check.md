@@ -28,6 +28,7 @@ there may land in a private copy.
     open under its menu, an item menu, a rename box, a drag and a file dragged from Explorer.
 14. "New fence" and "New portal" from the desktop menu, with Paddock running and closed.
 15. Classic menu on, answer Yes, then exit Paddock at once: the taskbar comes back.
+    Afterwards only the new Explorer runs, and the taskbar and Start menu respond to clicks.
 
 ## Results, 30 December 2026
 

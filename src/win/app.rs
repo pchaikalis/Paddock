@@ -21,6 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{HDC, InvalidateRect};
@@ -52,6 +53,8 @@ thread_local! {
     static MAIN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static RECHECK_MS: Cell<u32> = const { Cell::new(0) };
+    /// Explorer is being restarted. Ending the program now would leave the user without a taskbar.
+    static RESTART: Cell<Option<JoinHandle<()>>> = const { Cell::new(None) };
 }
 
 /// Runs `f` with the app state. None if it is in use, or the app is starting or ending.
@@ -204,6 +207,9 @@ pub fn run(first: Option<Action>) -> Result<()> {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+        if let Some(restart) = RESTART.take() {
+            let _ = restart.join();
         }
     }
     Ok(())
@@ -464,6 +470,14 @@ pub fn apply(change: Change) {
 }
 
 fn switch_classic_menu(on: bool) {
+    // One at a time: a second restart could close the Explorer the first one has just started.
+    if let Some(restart) = RESTART.take()
+        && !restart.is_finished()
+    {
+        RESTART.set(Some(restart));
+        message("Explorer is still restarting. Try again in a moment.", MB_ICONINFORMATION);
+        return;
+    }
 
     let result = with(|a| {
         let mut keys = registry::HkcuClsids::default();
@@ -486,12 +500,12 @@ fn switch_classic_menu(on: bool) {
         return;
     }
     let ask = "Windows Explorer must restart to apply this. Open folder windows will close. Restart now?\n\nChoose No to apply it the next time you sign in.";
-    if message(ask, MB_YESNO | MB_ICONQUESTION) == IDYES {
-        std::thread::spawn(|| {
+    if message(ask, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
+        RESTART.set(Some(std::thread::spawn(|| {
             if let Err(e) = registry::restart_explorer() {
                 message(&format!("Explorer could not be restarted. The change applies the next time you sign in.\n\n{e}"), MB_ICONWARNING);
             }
-        });
+        })));
     }
 }
 

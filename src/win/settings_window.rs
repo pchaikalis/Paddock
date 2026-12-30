@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
@@ -66,6 +66,8 @@ const BOXES: [(i32, i32, &str, Make); 7] = [
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static FONT: Cell<HFONT> = const { Cell::new(HFONT(std::ptr::null_mut())) };
+    /// The control that had the keyboard when the window was last in front.
+    static FOCUS: Cell<i32> = const { Cell::new(0) };
     static SHOWN: RefCell<Option<Values>> = const { RefCell::new(None) };
     /// The program itself is filling in the controls.
     static FILLING: Cell<bool> = const { Cell::new(false) };
@@ -142,6 +144,7 @@ fn create() -> Result<()> {
             WS_EX_CONTROLPARENT, CLASS, w!("Paddock settings"), style, p.x, p.y, 10, 10, None, None, Some(inst.into()), None,
         )?;
         WINDOW.set(h);
+        FOCUS.set(BOXES[0].0);
         let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut m);
         let dpi = GetDpiForWindow(h);
@@ -288,6 +291,19 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             WM_TIMER => {
                 let _ = KillTimer(Some(h), wp.0);
                 take_number(h, wp.0 as i32, false);
+                return LRESULT(0);
+            }
+            // Windows gives the keyboard to the window itself, where Space would do nothing.
+            WM_ACTIVATE if wp.0 & 0xFFFF == WA_INACTIVE as usize => {
+                let id = GetDlgCtrlID(GetFocus());
+                if id > 0 {
+                    FOCUS.set(id);
+                }
+            }
+            WM_SETFOCUS => {
+                if let Ok(c) = GetDlgItem(Some(h), FOCUS.get()) {
+                    let _ = SetFocus(Some(c));
+                }
                 return LRESULT(0);
             }
             WM_DPICHANGED => {

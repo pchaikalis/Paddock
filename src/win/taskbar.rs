@@ -50,8 +50,10 @@ pub const THREAD: &str = "taskbar";
 const STEP: u32 = 60;
 /// A change in the tray alone sends no notice.
 const LOOK_AGAIN: u32 = 15_000;
+/// While Explorer starts, its buttons can come late, and it may undo a shape.
+const SOON: u32 = 1000;
 /// The first answers about the buttons can be empty. After this time they count.
-const PATIENCE: Duration = Duration::from_secs(3);
+const PATIENCE: Duration = Duration::from_secs(10);
 
 /// This run made the taskbars see-through, so that is ours to undo.
 static LAYERED: AtomicBool = AtomicBool::new(false);
@@ -327,6 +329,7 @@ struct Bar {
     shown: Vec<Shape>,
     shown_box: RECT,
     unknown_since: Option<Instant>,
+    found: Instant,
 }
 
 struct Worker {
@@ -338,15 +341,28 @@ struct Worker {
     ending: Arc<AtomicBool>,
 }
 
+/// How long until the next look, in milliseconds. `moving`: something is not still yet.
+/// `unknown`: for how long no buttons could be read. `newest`: how long the newest taskbar is known.
+fn pause(moving: bool, unknown: Option<Duration>, newest: Option<Duration>) -> u32 {
+    let within = |t: Option<Duration>, secs| t.is_some_and(|t| t < Duration::from_secs(secs));
+    if moving || within(unknown, 3) {
+        STEP
+    } else if within(unknown, 60) || newest.is_none() || within(newest, 10) {
+        SOON
+    } else {
+        LOOK_AGAIN
+    }
+}
+
 impl Worker {
-    /// Brings all taskbars up to date. True if they have to be looked at again soon.
-    fn check(&mut self) -> bool {
+    /// Brings all taskbars up to date. Returns how long that is good for.
+    fn check(&mut self) -> u32 {
         let found = taskbars();
         if !found.iter().eq(self.bars.iter().map(|b| &b.h)) {
             let mut old = std::mem::take(&mut self.bars);
             self.bars = found.iter().map(|h| match old.iter().position(|b| b.h == *h) {
                 Some(i) => old.swap_remove(i),
-                None => Bar { h: *h, seen: None, shown: Vec::new(), shown_box: visible_box(*h), unknown_since: None },
+                None => Bar { h: *h, seen: None, shown: Vec::new(), shown_box: visible_box(*h), unknown_since: None, found: Instant::now() },
             }).collect();
         }
         // Classic does not need to know where the buttons are.
@@ -354,19 +370,20 @@ impl Worker {
         if self.reader.as_ref().map(|r| r.main) != main.copied() {
             self.reader = main.and_then(|h| Reader::open(*h).ok());
         }
-        let mut again = false;
+        let mut moving = false;
         for i in 0..self.bars.len() {
             if self.ending.load(Ordering::Relaxed) {
-                return false;
+                return STEP;
             }
-            again |= self.check_bar(i);
+            moving |= self.check_bar(i);
         }
         let supported = self.bars.first().is_none_or(|b| b.unknown_since.is_none_or(|t| t.elapsed() < PATIENCE));
         if supported != self.supported {
             self.supported = supported;
             self.out.send(Done::Taskbar { supported });
         }
-        again
+        let unknown = self.bars.iter().filter_map(|b| b.unknown_since).max().map(|t| t.elapsed());
+        pause(moving, unknown, self.bars.iter().map(|b| b.found).max().map(|t| t.elapsed()))
     }
 
     fn check_bar(&mut self, i: usize) -> bool {
@@ -393,9 +410,9 @@ impl Worker {
             None => cut(layout, &adjust, size, &apps, &tray, dpi),
         };
         if new == Cut::Unknown {
-            let since = *bar.unknown_since.get_or_insert_with(Instant::now);
-            if since.elapsed() < PATIENCE {
-                return true;
+            // Whatever shows now stays for a while. `pause` decides when to ask again.
+            if bar.unknown_since.get_or_insert_with(Instant::now).elapsed() < PATIENCE {
+                return false;
             }
         } else {
             bar.unknown_since = None;
@@ -439,7 +456,7 @@ fn run(wanted: Wanted, asks: Receiver<Ask>, wake: OwnedHandle, out: Outbox, endi
     let mut done = None;
     'run: loop {
         CHANGED.set(false);
-        let again = w.check();
+        let good_for = w.check();
         let from = Instant::now();
         loop {
             match asks.try_recv() {
@@ -454,7 +471,7 @@ fn run(wanted: Wanted, asks: Receiver<Ask>, wake: OwnedHandle, out: Outbox, endi
                 }
                 Err(TryRecvError::Disconnected) => break 'run,
                 Err(TryRecvError::Empty) => {
-                    let ms = if again || CHANGED.get() { STEP } else { LOOK_AGAIN };
+                    let ms = if CHANGED.get() { STEP } else { good_for };
                     let left = ms.saturating_sub(from.elapsed().as_millis() as u32);
                     if left == 0 {
                         break;
@@ -491,6 +508,21 @@ mod tests {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
+    }
+
+    #[test]
+    fn a_taskbar_that_is_not_ready_is_looked_at_again_soon() {
+        let s = |n| Some(Duration::from_secs(n));
+        // Explorer is gone, or has just started.
+        assert_eq!(pause(false, None, None), SOON);
+        assert_eq!(pause(false, None, s(2)), SOON);
+        assert_eq!(pause(false, None, s(60)), LOOK_AGAIN);
+        // The buttons move, or cannot be read yet.
+        assert_eq!(pause(true, None, s(60)), STEP);
+        assert_eq!(pause(false, s(1), s(60)), STEP);
+        assert_eq!(pause(false, s(5), s(60)), SOON);
+        // This Windows is not supported: no reason to keep trying hard.
+        assert_eq!(pause(false, s(90), s(90)), LOOK_AGAIN);
     }
 
     #[test]

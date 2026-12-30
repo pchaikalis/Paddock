@@ -141,7 +141,8 @@ Tried with a separate copy of the program that has no access to desktop items.
 | 21, hiding itself | Pass on the main monitor after a fix: pointing at any place along the edge brings it up, and the layout returns once it is in place |
 | 21, other edges | Pass for Dock and Clear at the left, top and right on all three monitors, changed while Windows was running. Together with hiding itself: unit test only |
 | 21, scaling | Pass: one monitor from 100 % to the next step and back, with Dock and Clear running |
-| Not checked | Restarting Explorer, Widgets (unit test only), the uninstaller (unit test for the alignment only), a hanging Explorer |
+| 21, restarting Explorer | Pass after a fix. Dock and Clear return on all three monitors within about a second of Explorer showing its buttons, which took 3 to 11 seconds. Classic keeps the buttons at the left (checked before the fix, which does not touch it) |
+| Not checked | Widgets (unit test only), the uninstaller (unit test for the alignment only), a hanging Explorer |
 
 Measured side by side over 10 minutes while the PC was in use and 42 programs were opened: 3.35 MB private memory with Dock
 and 1.98 MB with it off, without fences. 1.6 s of processor time with Dock (0.3 % of one core), 0.05 s without. No

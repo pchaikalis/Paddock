@@ -40,7 +40,8 @@ So the shape is read again until the buttons are still. A change only in the tra
 A taskbar at another edge works the same way. One that hides itself leaves a strip of 2 pixels on the screen, which a
 shape would cut away. So while any part of the taskbar is off the screen, all that is on it stays visible.
 
-Not tried yet: restarting Explorer.
+After Explorer restarts, the new taskbar can stay empty for 10 seconds and longer. So a taskbar that is new, or whose
+buttons cannot be read, is read again every second, for up to a minute.
 
 ## Approaches
 

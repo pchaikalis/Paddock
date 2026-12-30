@@ -19,7 +19,7 @@ use crate::presence::{self, Look, Presence, Rules};
 use crate::shelf::{self, Failed, Shelf};
 use crate::store::{self, Loaded};
 use crate::style::Style;
-use crate::taskbar::{Alignment, Layout, enter_classic, leave_classic};
+use crate::taskbar::{Alignment, Layout, TaskbarSettings, enter_classic, leave_classic};
 use crate::veil as hiding;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -442,6 +442,16 @@ fn on_done(d: Done) {
                 with(|a| a.release(fence));
             }
         }
+        Done::Taskbar { supported } => {
+            let now = with(|a| {
+                // One that comes after it was turned off is out of date.
+                a.taskbar_supported = supported || a.bars.is_none();
+                a.values()
+            });
+            if let Some(v) = now {
+                settings_window::show(&v);
+            }
+        }
         d => {
             with(|a| a.on_done(d));
         }
@@ -561,10 +571,25 @@ pub fn apply(change: Change) {
         Change::AutoCollapse(on) => {
             with(|a| a.set(|s| s.auto_collapse = on));
         }
+        Change::Taskbar(on) => change_taskbar(|t| t.on = on),
+        Change::TaskbarLayout(l) => change_taskbar(|t| t.layout = l),
+        Change::TaskbarOpacity(n) => change_taskbar(|t| t.now_mut().opacity = n),
+        Change::TaskbarCorners(n) => change_taskbar(|t| t.now_mut().corners = n as i32),
+        Change::TaskbarSpace(n) => change_taskbar(|t| t.now_mut().space = n as i32),
+        Change::TaskbarFull(on) => change_taskbar(|t| t.now_mut().full = on),
     }
     if let Some(v) = with(|a| a.values()) {
         settings_window::show(&v);
     }
+}
+
+fn change_taskbar(change: impl FnOnce(&mut TaskbarSettings)) {
+    with(|a| {
+        change(&mut a.settings.taskbar);
+        a.settings.clamp();
+        a.save_now();
+        a.update_taskbar();
+    });
 }
 
 fn switch_move_items(on: bool) {
@@ -923,6 +948,10 @@ impl App {
             percent: s.auto_hide_percent,
             auto_collapse: s.auto_collapse,
             move_items: s.move_items,
+            taskbar: s.taskbar.on,
+            layout: s.taskbar.layout,
+            adjust: s.taskbar.now(),
+            taskbar_supported: self.taskbar_supported,
         }
     }
 
@@ -1594,8 +1623,7 @@ impl App {
                 hiding::set_spot(&mut self.settings, &target, spot);
                 self.save_soon();
             }
-            Done::Taskbar { supported } => self.taskbar_supported = supported || self.bars.is_none(),
-            Done::Spot { .. } | Done::Picked(_) | Done::Colored { .. } | Done::MenuClosed { .. } | Done::ItemMenu { .. } => {}
+            Done::Spot { .. } | Done::Taskbar { .. } | Done::Picked(_) | Done::Colored { .. } | Done::MenuClosed { .. } | Done::ItemMenu { .. } => {}
         }
     }
 

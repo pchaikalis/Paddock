@@ -5,6 +5,7 @@ use super::paint::{Layer, color};
 use super::{from_wide, wide};
 use crate::layout::{Rect, scale};
 use crate::style::{Rgb, coverage, ink_on, stand_out};
+use crate::taskbar::Layout;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
@@ -196,7 +197,8 @@ pub const LABEL: i32 = 100;
 
 /// `name` is for screen readers. They read it from a label before the slider, which takes no room.
 pub fn slider(h: HWND, name: &str, r: Rect, id: i32, (min, max): (u32, u32), page: isize) -> Result<HWND> {
-    add(h, WC_STATICW, name, 0, Rect { w: 0, h: 0, ..r }, id + LABEL)?;
+    // The arrow keys of a group of choices before it must not get here.
+    add(h, WC_STATICW, name, WS_GROUP.0, Rect { w: 0, h: 0, ..r }, id + LABEL)?;
     let c = add(h, TRACKBAR_CLASSW, name, WS_TABSTOP.0 | TBS_NOTICKS, r, id)?;
     unsafe {
         SendMessageW(c, TBM_SETRANGEMIN, Some(WPARAM(0)), Some(LPARAM(min as isize)));
@@ -226,6 +228,8 @@ pub enum Kind<'a> {
     Category(&'a str),
     /// One of a few choices next to each other.
     Choice(&'a str),
+    /// A taskbar layout, with a drawing of it above its name.
+    Layout(Layout),
     Push,
     /// Shows a colour.
     Swatch(Rgb),
@@ -251,19 +255,25 @@ pub fn draw(d: &NMCUSTOMDRAW, look: &Look, fonts: &Fonts, dpi: u32, under: Rgb, 
     let on = unsafe { SendMessageW(h, BM_GETCHECK, None, None) }.0 == BST_CHECKED.0 as isize;
     let whole = Rect { x: 0, y: 0, w: cx, h: cy };
     let (hot, down) = (has(CDIS_HOT), has(CDIS_SELECTED));
-    let ink = if has(CDIS_DISABLED) { look.line } else { look.text };
+    let off = has(CDIS_DISABLED);
+    let ink = if off { look.line } else { look.text };
+    // For what is still worth reading while it is off.
+    let pale = if off { look.faint } else { look.text };
     match kind {
         Kind::Switch(about) => {
             c.framed(whole, s(6), s(1), if look.card == look.back { look.line } else { look.card }, if hot { look.hot } else { look.card });
             let (sw, sh) = (s(40), s(20));
             let r = Rect { x: cx - sw - s(16), y: (cy - sh) / 2, w: sw, h: sh };
             let room = r.x - s(32);
-            c.text(fonts.body, &name(h), Rect { x: s(16), y: s(9), w: room, h: s(20) }, ink, DT_LEFT);
+            c.text(fonts.body, &name(h), Rect { x: s(16), y: s(9), w: room, h: s(20) }, pale, DT_LEFT);
             c.text(fonts.small, about, Rect { x: s(16), y: s(30), w: room, h: s(18) }, look.faint, DT_LEFT);
             let k = if down { s(14) } else { s(12) };
             let knob = |x| Rect { x, y: r.y + (sh - k) / 2, w: k, h: k };
             let gap = (sh - k) / 2;
-            if on {
+            if on && off {
+                c.round(r, sh / 2, look.line);
+                c.round(knob(r.x + sw - k - gap), k / 2, look.card);
+            } else if on {
                 c.round(r, sh / 2, look.accent);
                 c.round(knob(r.x + sw - k - gap), k / 2, look.on_accent);
             } else {
@@ -280,6 +290,15 @@ pub fn draw(d: &NMCUSTOMDRAW, look: &Look, fonts: &Fonts, dpi: u32, under: Rgb, 
             }
             c.text(fonts.icon, icon, Rect { x: s(10), y: 0, w: s(24), h: cy }, ink, DT_CENTER);
             c.text(fonts.body, &name(h), Rect { x: s(42), y: 0, w: cx - s(46), h: cy }, ink, DT_LEFT);
+        }
+        Kind::Layout(l) => {
+            let line = if on && off { look.faint } else if on { look.accent } else if look.card == look.back { look.line } else { look.card };
+            c.framed(whole, s(6), s(2), line, if hot || down { look.hot } else { look.card });
+            let screen = Rect { x: s(16), y: s(14), w: cx - 2 * s(16), h: s(56) };
+            c.framed(screen, s(4), s(1), look.line, look.back);
+            let icons = if on && !off { look.accent } else { look.faint };
+            draw_taskbar(&mut c, l, screen, dpi, look.line, icons);
+            c.text(fonts.body, &name(h), Rect { x: 0, y: s(74), w: cx, h: s(28) }, pale, DT_CENTER);
         }
         Kind::Choice(_) | Kind::Push => {
             let (line, inside, ink) = if on { (look.accent, look.accent, look.on_accent) } else { (look.line, if hot || down { look.hot } else { look.card }, ink) };
@@ -307,6 +326,34 @@ pub fn draw(d: &NMCUSTOMDRAW, look: &Look, fonts: &Fonts, dpi: u32, under: Rgb, 
     }
     c.show(d.hdc);
     LRESULT(CDRF_SKIPDEFAULT as isize)
+}
+
+/// A small taskbar at the bottom of a drawn screen: four buttons and two tray icons.
+fn draw_taskbar(c: &mut Canvas, l: Layout, screen: Rect, dpi: u32, bar: Rgb, icons: Rgb) {
+    let s = |n| scale(n, dpi);
+    let (step, dot, high) = (s(9), s(5), s(11));
+    let y = screen.y + screen.h - high - s(3);
+    let left = if l == Layout::Classic { screen.x + s(5) } else { screen.x + (screen.w - 3 * step - dot) / 2 };
+    let right = screen.x + screen.w - s(6) - step - dot;
+    let parts = [(left, 4), (right, 2)];
+    if l == Layout::Classic {
+        let edge = s(1);
+        c.round(Rect { x: screen.x + edge, y: y + s(2), w: screen.w - 2 * edge, h: high }, 0, bar);
+    }
+    for (x, count) in parts {
+        let wide = (count - 1) * step + dot;
+        if l == Layout::Dock {
+            c.round(Rect { x: x - s(4), y, w: wide + s(8), h: high }, s(4), bar);
+        }
+        for i in 0..count {
+            let down = if l == Layout::Classic { s(2) } else { 0 };
+            let r = Rect { x: x + i * step, y: y + (high - dot) / 2 + down, w: dot, h: dot };
+            if l == Layout::Clear {
+                c.round(Rect { x: r.x - s(1), y: r.y - s(1), w: dot + s(2), h: dot + s(2) }, s(2), bar);
+            }
+            c.round(r, s(1), icons);
+        }
+    }
 }
 
 /// A line inside the edge that leaves what is in it as it is.

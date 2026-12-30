@@ -26,6 +26,7 @@ showing a folder.*
 - **Customize** each fence: colors, title alignment, background opacity and corner radius.
 - **Fences at the bottom of the screen** keep their title at the bottom edge and open upwards.
 - **New fence and New portal** in the desktop's own right-click menu.
+- **Taskbar layouts:** Classic, Clear or Dock, with your own opacity, corners and spacing.
 - **Classic right-click menu** switches back to the menu from before Windows 11.
 - **Replace desktop icons** hides the normal icons, so only the fences are left.
 
@@ -67,7 +68,7 @@ Start Paddock from the Start menu. Everything is in the menu of its tray icon an
 
 ![The settings window](docs/images/settings.png)
 
-The settings are in three categories. Changes apply at once. The window follows the light or dark theme
+The settings are in four categories. Changes apply at once. The window follows the light or dark theme
 and the accent color of Windows.
 
 | General | What it does |
@@ -80,6 +81,20 @@ and the accent color of Windows.
 | Replace desktop icons | Hides the normal icons and keeps the fences |
 | Classic right-click menu | Switches the menu for your user account. Asks before restarting Explorer |
 | Paddock in the desktop menu | Adds "New fence" and "New portal" to the desktop's right-click menu. In the Windows 11 menu they are under "Show more options". On by default |
+
+| Taskbar | What it does |
+|---|---|
+| Customize the taskbar | Off by default. The taskbar is normal again when you turn this off or close Paddock |
+| Classic | Full width, with the buttons at the left |
+| Clear | Only a small tile around each button. The desktop shows between them |
+| Dock | A rounded bar around the buttons and one around the tray |
+| Opacity | 40 to 100 %. It fades the icons as well |
+| Corners | How round they are, in Clear and Dock |
+| Space around the buttons | In Dock |
+| Full width | In Dock: one bar from edge to edge |
+
+Paddock only cuts the shape of the Windows taskbar, on every monitor. Nothing runs inside Explorer. The color
+stays the one set in Windows, under Settings > Personalization > Colors.
 
 | Fences | What it does |
 |---|---|
@@ -150,7 +165,7 @@ Uninstall it in Windows Settings > Apps > Installed apps. Paddock closes first, 
 fences and return to the desktop. If one cannot, you are told which, and nothing is removed.
 
 This also removes "Start with Windows", the entries in the desktop's right-click menu and, if Paddock
-turned it on, the classic menu (from the next sign-in). You are asked whether to delete your fences and
+turned it on, the classic menu (from the next sign-in). The taskbar returns to normal. You are asked whether to delete your fences and
 settings as well.
 
 If you use `paddock.exe` without the installer, run `paddock.exe --uninstall` before you delete it. Add
@@ -171,6 +186,10 @@ Paddock moves such copies to the desktop when it starts or closes.
 
 **The desktop icons stay hidden.** Start Paddock again: it restores them. Or right-click the
 desktop and choose View > Show desktop icons.
+
+**The taskbar keeps its shape, or its buttons stay at the left.** This can happen if Paddock was ended by
+force. Start Paddock again and choose Exit. Or restart Explorer, and choose the alignment in Windows Settings >
+Personalization > Taskbar.
 
 **Undo the classic menu by hand.** Delete these two keys and restart Explorer:
 
@@ -196,6 +215,9 @@ reg delete "HKCU\Software\Classes\DesktopBackground\Shell\Paddock.NewPortal" /f
 - If your desktop folder moves to another drive while items are in fences, Paddock cannot bring them
   back by itself. It tells you where they are. Choose Exit before you move the desktop.
 - `paddock.exe`, its settings and the folders around them are never moved into a fence.
+- The edges of a taskbar layout are cut hard, without smoothing, and there is no blur or shadow.
+- A taskbar layout follows a change of the tray icons within 15 seconds, other changes at once.
+- If Paddock cannot read the taskbar of a Windows version, it leaves the taskbar as it is and says so in the settings.
 - The classic menu relies on undocumented registry keys. A Windows update may break it.
 - You cannot drop files into a portal.
 - While a portal shows a USB drive, Windows may say the drive is in use when you eject it.

@@ -3,6 +3,7 @@
 use super::{desktop, wide};
 use crate::classic_menu::ClsidStore;
 use crate::desktop_menu;
+use crate::taskbar::Alignment;
 use std::io;
 use std::time::Duration;
 use windows::Win32::Foundation::*;
@@ -163,9 +164,13 @@ pub fn taskbar_alignment() -> Option<u32> {
     number(TASKBAR, ALIGNMENT)
 }
 
-/// None removes the value. The taskbar follows at once.
-pub fn set_taskbar_alignment(to: Option<u32>) -> io::Result<()> {
-    set_number(TASKBAR, ALIGNMENT, to)?;
+/// The taskbar follows at once.
+pub fn align_taskbar(what: Alignment) -> io::Result<()> {
+    match what {
+        Alignment::Leave => return Ok(()),
+        Alignment::Write(v) => set_number(TASKBAR, ALIGNMENT, Some(v))?,
+        Alignment::Remove => set_number(TASKBAR, ALIGNMENT, None)?,
+    }
     unsafe {
         if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), None) {
             SendMessageTimeoutW(h, WM_SETTINGCHANGE, WPARAM(0), LPARAM(w!("TraySettings").as_ptr() as isize), SMTO_ABORTIFHUNG, 1000, None);

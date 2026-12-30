@@ -19,7 +19,7 @@ use crate::presence::{self, Look, Presence, Rules};
 use crate::shelf::{self, Failed, Shelf};
 use crate::store::{self, Loaded};
 use crate::style::Style;
-use crate::taskbar::{Alignment, Layout, TaskbarSettings, enter_classic, leave_classic};
+use crate::taskbar::{Layout, TaskbarSettings, enter_classic, leave_classic};
 use crate::veil as hiding;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -1249,11 +1249,7 @@ impl App {
         let result = if left && changed && !self.save_now() {
             Err(None)
         } else {
-            match what {
-                Alignment::Leave => Ok(()),
-                Alignment::Write(v) => registry::set_taskbar_alignment(Some(v)).map_err(Some),
-                Alignment::Remove => registry::set_taskbar_alignment(None).map_err(Some),
-            }
+            registry::align_taskbar(what).map_err(Some)
         };
         if let Err(e) = result {
             self.settings.taskbar.alignment_before = before;

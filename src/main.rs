@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+use paddock::desktop_menu::Action;
 use paddock::win::{app, helper};
 use std::process::ExitCode;
 
@@ -9,7 +10,8 @@ fn main() -> ExitCode {
         // Not a normal return: exit codes above 255 and other companies' threads.
         std::process::exit(code as i32);
     }
-    match app::run() {
+    let action = args.first().and_then(|a| Action::from_arg(&a.to_string_lossy()));
+    match app::run(action) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }

@@ -2,6 +2,7 @@
 
 use super::{desktop, wide};
 use crate::classic_menu::ClsidStore;
+use crate::desktop_menu;
 use std::io;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Registry::*;
@@ -11,6 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadPro
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 const CLSIDS: &str = r"Software\Classes\CLSID";
+const DESKTOP_MENU: &str = r"Software\Classes\DesktopBackground\Shell";
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "Paddock";
 
@@ -131,6 +133,34 @@ fn set_run_at_start(run: &str, on: bool) -> io::Result<()> {
     }
 }
 
+/// Adds or removes the two entries in the desktop's right-click menu. Adding again points them at
+/// this very program, so they keep working after it was moved.
+pub fn set_desktop_menu(on: bool) -> io::Result<()> {
+    if on {
+        write_menu(DESKTOP_MENU, &std::env::current_exe()?.display().to_string())
+    } else {
+        remove_menu(DESKTOP_MENU)
+    }
+}
+
+fn write_menu(root: &str, exe: &str) -> io::Result<()> {
+    for e in desktop_menu::entries(exe) {
+        let path = format!(r"{root}\{}", e.key);
+        // The command first: an entry without one would do nothing when clicked.
+        set_text(&create(&format!(r"{path}\command"))?, None, &e.command)?;
+        set_text(&create(&path)?, None, e.text)?;
+    }
+    Ok(())
+}
+
+fn remove_menu(root: &str) -> io::Result<()> {
+    for e in desktop_menu::entries("") {
+        delete(&format!(r"{root}\{}\command", e.key))?;
+        delete(&format!(r"{root}\{}", e.key))?;
+    }
+    Ok(())
+}
+
 /// Asks Explorer to close properly and starts it again. Takes seconds: not for the UI thread.
 pub fn restart_explorer() -> io::Result<()> {
     let d = desktop::find_desktop().ok_or(io::ErrorKind::NotFound)?;
@@ -215,6 +245,31 @@ mod tests {
     #[test]
     fn removing_what_is_not_there_is_fine() {
         assert!(Scratch::new("c").0.remove(ID).is_ok());
+    }
+
+    fn text_of(path: &str) -> Option<String> {
+        let key = open(path, KEY_READ).ok()?;
+        let mut b = [0u16; 512];
+        let mut size = size_of_val(&b) as u32;
+        let read = unsafe { RegQueryValueExW(key.0, None, None, None, Some(b.as_mut_ptr() as *mut u8), Some(&mut size)) };
+        (read == ERROR_SUCCESS).then(|| crate::win::from_wide(&b))
+    }
+
+    #[test]
+    fn menu_entries_follow_a_moved_program_and_leave_others_alone() {
+        let s = Scratch::new("menu");
+        let root = &s.0.root;
+        set_text(&create(&format!(r"{root}\Neighbour")).unwrap(), None, "mine").unwrap();
+        write_menu(root, r"C:\old\paddock.exe").unwrap();
+        write_menu(root, r"C:\new\paddock.exe").unwrap();
+        assert_eq!(text_of(&format!(r"{root}\Paddock.NewFence")).unwrap(), "New fence");
+        assert_eq!(text_of(&format!(r"{root}\Paddock.NewFence\command")).unwrap(), r#""C:\new\paddock.exe" --new-fence"#);
+        assert_eq!(text_of(&format!(r"{root}\Paddock.NewPortal\command")).unwrap(), r#""C:\new\paddock.exe" --new-portal"#);
+        remove_menu(root).unwrap();
+        remove_menu(root).unwrap(); // already gone
+        assert!(open(&format!(r"{root}\Paddock.NewFence"), KEY_READ).is_err());
+        assert!(open(&format!(r"{root}\Paddock.NewPortal"), KEY_READ).is_err());
+        assert_eq!(text_of(&format!(r"{root}\Neighbour")).unwrap(), "mine");
     }
 
     #[test]

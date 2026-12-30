@@ -25,6 +25,8 @@ pub const WM_DONE: u32 = WM_APP + 2;
 pub const WM_WATCH: u32 = WM_APP + 3;
 /// Someone double-clicked the empty desktop.
 pub const WM_DOUBLE_CLICK: u32 = WM_APP + 6;
+/// wparam: a `desktop_menu::Action`, from another copy of the program.
+pub const WM_ACTION: u32 = WM_APP + 7;
 
 /// A window handle that may be handed to other threads, only to post messages to it.
 #[derive(Clone, Copy)]

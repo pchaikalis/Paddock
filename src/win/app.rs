@@ -6,8 +6,9 @@ use super::paint::{self, FenceView, ItemView};
 use super::tray::{self, Command, Tray};
 use super::watcher::Watcher;
 use super::worker::{self, Done, IconJob, Outbox};
-use super::{Bitmap, Notify, WM_DONE, WM_DOUBLE_CLICK, WM_TRAY, WM_WATCH, desktop, drop_target, helper, mouse, registry, wide};
+use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_TRAY, WM_WATCH, desktop, drop_target, helper, mouse, registry, wide};
 use crate::classic_menu;
+use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
 use crate::items::{MenuMode, MenuResult};
 use crate::layout::{self, Grid, Monitor, Rect, TITLE_H, Zone, scale};
@@ -103,10 +104,33 @@ pub struct App {
     save_failed: bool,
 }
 
-pub fn run() -> Result<()> {
+/// Another copy is running: it does the work. It may still be starting, so wait a little for it.
+fn hand_over(action: Action) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        unsafe {
+            if let Ok(h) = FindWindowW(w!("PaddockMain"), None) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                // The click was ours, so only we can let the folder dialog come to the front.
+                let _ = AllowSetForegroundWindow(pid);
+                let _ = PostMessageW(Some(h), WM_ACTION, WPARAM(action as usize), LPARAM(0));
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `first` is done once the app is up, here or in the copy that is already running.
+pub fn run(first: Option<Action>) -> Result<()> {
+
     unsafe {
         let _mutex = CreateMutexW(None, false, w!(r"Local\Paddock"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Some(a) = first {
+                hand_over(a);
+            }
             return Ok(());
         }
         let dir = store::settings_dir();
@@ -158,7 +182,14 @@ pub fn run() -> Result<()> {
         }
         app.attach();
         app.check_missing(None);
+        if app.settings.desktop_menu {
+            // Not worth a message at every start: the settings window reports it.
+            let _ = registry::set_desktop_menu(true);
+        }
         APP.set(Some(app));
+        if let Some(a) = first {
+            Notify::new(main).post(WM_ACTION, a as usize, 0);
+        }
 
         mouse::start(Notify::new(main));
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
@@ -206,6 +237,13 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         match msg {
             WM_DOUBLE_CLICK => {
                 with(App::toggle_hidden);
+                return LRESULT(0);
+            }
+            WM_ACTION => {
+                if let Some(a) = Action::from_code(wp.0) {
+                    let _ = SetForegroundWindow(h);
+                    act(a);
+                }
                 return LRESULT(0);
             }
             WM_TIMER => {
@@ -340,6 +378,13 @@ fn quit() {
 
 // ---- Menus ----
 
+fn act(a: Action) {
+    match a {
+        Action::NewFence => with(App::new_fence),
+        Action::NewPortal => with(|a| a.out.run(|| Done::Picked(helper::pick_folder()))),
+    };
+}
+
 fn tray_menu() {
     let checks = |a: &mut App| tray::Checks {
         hidden: a.state.hidden,
@@ -350,10 +395,10 @@ fn tray_menu() {
     let Some(c) = with(checks) else { return };
     match tray::menu(MAIN.get(), &c) {
         Some(Command::NewFence) => {
-            with(App::new_fence);
+            act(Action::NewFence);
         }
         Some(Command::NewPortal) => {
-            with(|a| a.out.run(|| Done::Picked(helper::pick_folder())));
+            act(Action::NewPortal);
         }
         Some(Command::HideShow) => {
             with(App::toggle_hidden);

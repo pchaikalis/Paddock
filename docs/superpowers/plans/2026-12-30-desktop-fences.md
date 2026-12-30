@@ -227,7 +227,7 @@ impl Grid {
 
 **Files:** Create `src/win/{mod,app,desktop,fence_window,paint,tray}.rs`. Modify `src/main.rs`, `src/lib.rs`. Delete `examples/spike.rs`.
 
-**Interfaces — Consumes:** Tasks 2 and 3; the attachment method from `docs/spike-results.md` (method B: owned by the desktop, plus the order check on foreground changes; never force the order in `WM_WINDOWPOSCHANGING`). **Produces:**
+**Interfaces — Consumes:** Tasks 2 and 3; the attachment method from `docs/spike-results.md` (method B: owned by the desktop, plus the order check on foreground changes with its series of re-checks; never force the order in `WM_WINDOWPOSCHANGING`). **Produces:**
 
 ```rust
 pub struct App;                                               // owns Settings, fences, tray; one per UI thread

@@ -31,6 +31,7 @@ thread_local! {
     static FENCES: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
     static METHOD: Cell<char> = const { Cell::new('a') };
     static RAISING: Cell<bool> = const { Cell::new(false) };
+    static RECHECK_MS: Cell<u32> = const { Cell::new(0) };
     static HID_ICONS: Cell<bool> = const { Cell::new(false) };
     static LAST_DOWN: Cell<(u32, i32, i32)> = const { Cell::new((0, i32::MIN, 0)) };
     static LAST_STATE: RefCell<String> = const { RefCell::new(String::new()) };
@@ -163,7 +164,8 @@ fn restack() {
 
 unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
     restack();
-    // The desktop is sometimes raised just after the event, so look once more.
+    // Windows can reorder well after the event, so look again at 150, 300, 600 and 1200 ms.
+    RECHECK_MS.set(150);
     if let Some(f) = FENCES.with_borrow(|f| f.first().copied()) {
         unsafe { SetTimer(Some(f), T_RECHECK, 150, None); }
     }
@@ -306,6 +308,11 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 T_RECHECK => {
                     let _ = KillTimer(Some(h), T_RECHECK);
                     restack();
+                    let next = RECHECK_MS.get() * 2;
+                    if next <= 1200 {
+                        RECHECK_MS.set(next);
+                        SetTimer(Some(h), T_RECHECK, next, None);
+                    }
                 }
                 _ => {}
             },

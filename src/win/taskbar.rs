@@ -5,7 +5,7 @@
 use super::registry;
 use super::worker::{Done, Outbox};
 use crate::layout::Rect;
-use crate::taskbar::{Adjust, Before, Cut, Layout, Part, Shape, cut, during, leave_classic, part_of};
+use crate::taskbar::{Adjust, Before, Cut, Layout, Part, Shape, cut, during, leave_classic, part_of, sliding};
 use std::cell::Cell;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
@@ -212,6 +212,18 @@ fn show(h: HWND, shapes: &[Shape]) {
     }
 }
 
+fn screen_of(h: HWND) -> RECT {
+    let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m);
+    }
+    m.rcMonitor
+}
+
+fn rect(r: RECT) -> Rect {
+    Rect { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top }
+}
+
 fn set_opacity(h: HWND, percent: u32) {
     unsafe {
         let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
@@ -365,16 +377,21 @@ impl Worker {
         }
         let at = place(bar.h);
         let size = (at.right - at.left, at.bottom - at.top);
+        let dpi = unsafe { GetDpiForWindow(bar.h) };
+        let hidden = if layout == Layout::Classic { None } else { sliding(rect(at), rect(screen_of(bar.h)), dpi) };
         let (apps, tray) = match &self.reader {
-            Some(r) => r.buttons(bar.h, &at).unwrap_or_default(),
-            None => Default::default(),
+            Some(r) if hidden.is_none() => r.buttons(bar.h, &at).unwrap_or_default(),
+            _ => Default::default(),
         };
         // One that hides itself is on its way, so the places do not belong together.
         if place(bar.h) != at {
             return true;
         }
         change(|| set_opacity(bar.h, adjust.opacity));
-        let new = cut(layout, &adjust, size, &apps, &tray, unsafe { GetDpiForWindow(bar.h) });
+        let new = match hidden {
+            Some(all) => Cut::Shapes(vec![all]),
+            None => cut(layout, &adjust, size, &apps, &tray, dpi),
+        };
         if new == Cut::Unknown {
             let since = *bar.unknown_since.get_or_insert_with(Instant::now);
             if since.elapsed() < PATIENCE {
@@ -389,7 +406,7 @@ impl Worker {
             Cut::Whole | Cut::Unknown => Vec::new(),
         };
         let shapes = match &bar.seen {
-            Some(Cut::Shapes(old)) if !still && !shapes.is_empty() => during(old, &shapes),
+            Some(Cut::Shapes(old)) if !still && hidden.is_none() && !shapes.is_empty() => during(old, &shapes),
             _ => shapes,
         };
         bar.seen = Some(new);

@@ -130,6 +130,23 @@ pub enum Cut {
     Unknown,
 }
 
+/// For a taskbar that is hidden or on its way, both in screen pixels: all of it that is on the
+/// screen, because the mouse has to find it there. None if it is in its place.
+pub fn sliding(bar: Rect, screen: Rect, dpi: u32) -> Option<Shape> {
+    let (left, top) = (bar.x.max(screen.x), bar.y.max(screen.y));
+    let (right, bottom) = ((bar.x + bar.w).min(screen.x + screen.w), (bar.y + bar.h).min(screen.y + screen.h));
+    let slack = scale(4, dpi);
+    if bar.w - (right - left) <= slack && bar.h - (bottom - top) <= slack {
+        return None;
+    }
+    let rect = if right > left && bottom > top {
+        Rect { x: left - bar.x, y: top - bar.y, w: right - left, h: bottom - top }
+    } else {
+        Rect { x: 0, y: 0, ..bar }
+    };
+    Some(Shape { rect, radius: 0 })
+}
+
 /// From and to, along the taskbar.
 type Span = (i32, i32);
 
@@ -332,6 +349,22 @@ mod tests {
         let b = |y, h| Rect { x: 0, y, w: 48, h };
         assert_eq!(shapes(Dock, std(Dock), (48, 1080), &[b(300, 44), b(344, 44)], &[], 96), [shape(2, 294, 44, 100, 14)]);
         assert_eq!(shapes(Clear, std(Clear), (48, 1080), &[b(300, 44)], &[], 96), [shape(4, 302, 40, 40, 8)]);
+    }
+
+    #[test]
+    fn a_hidden_taskbar_keeps_all_that_is_left_of_it() {
+        let screen = Rect { x: 0, y: 0, w: 1920, h: 1080 };
+        let bar = |x, y, w, h| sliding(Rect { x, y, w, h }, screen, 96);
+        assert_eq!(bar(0, 1032, 1920, 48), None);
+        assert_eq!(bar(0, 1078, 1920, 48), Some(shape(0, 0, 1920, 2, 0)));
+        assert_eq!(bar(0, 1060, 1920, 48), Some(shape(0, 0, 1920, 20, 0)));
+        assert_eq!(bar(0, -46, 1920, 48), Some(shape(0, 46, 1920, 2, 0)));
+        assert_eq!(bar(-46, 0, 48, 1080), Some(shape(46, 0, 2, 1080, 0)));
+        assert_eq!(bar(1918, 0, 48, 1080), Some(shape(0, 0, 2, 1080, 0)));
+        // Nothing left at all: then nothing is cut.
+        assert_eq!(bar(0, 1090, 1920, 48), Some(shape(0, 0, 1920, 48, 0)));
+        // Not hidden, only placed a little off.
+        assert_eq!(bar(-1, 1033, 1922, 48), None);
     }
 
     #[test]

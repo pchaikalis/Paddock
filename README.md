@@ -32,9 +32,9 @@ showing a folder.*
 
 | | Measured with five fences |
 |---|---|
-| Memory | about 3 MB (private) |
+| Memory | about 3 MB (private), 1.4 MB more with a taskbar layout |
 | Processor, idle | close to zero |
-| Program size | about 790 KB, one file |
+| Program size | about 1 MB, one file |
 
 ## Install
 

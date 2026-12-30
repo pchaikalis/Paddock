@@ -321,11 +321,15 @@ fn create() -> Result<()> {
         let mut r = RECT { left: 0, top: 0, right: scale(SIZE.0, dpi), bottom: scale(SIZE.1, dpi) };
         let _ = AdjustWindowRectExForDpi(&mut r, style, false, WS_EX_CONTROLPARENT, dpi);
         let (cx, cy) = (r.right - r.left, r.bottom - r.top);
-        let work = m.rcWork;
-        let (x, y) = ((work.left + work.right - cx) / 2, (work.top + work.bottom - cy) / 2);
+        let (x, y) = centered(&m.rcWork, cx, cy);
         let _ = SetWindowPos(h, None, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
         fill(h)
     }
+}
+
+/// If there is not enough room, the title bar stays in reach.
+fn centered(work: &RECT, cx: i32, cy: i32) -> (i32, i32) {
+    (((work.left + work.right - cx) / 2).max(work.left), ((work.top + work.bottom - cy) / 2).max(work.top))
 }
 
 /// Makes all controls for the window's scaling, replacing earlier ones.
@@ -508,6 +512,13 @@ mod tests {
         }
         let card = slider_card(FENCES, 2);
         assert!(ROWS.iter().filter(|r| r.page == FENCES).all(|r| bottom(row_place(r.slot)) < card.y) && bottom(card) < SIZE.1);
+    }
+
+    #[test]
+    fn the_title_bar_stays_on_the_screen() {
+        let work = RECT { left: 0, top: 48, right: 1920, bottom: 1080 };
+        assert_eq!(centered(&work, 1000, 800), (460, 164));
+        assert_eq!(centered(&work, 1296, 1040), (312, 48));
     }
 
     fn bottom(r: Rect) -> i32 {

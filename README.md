@@ -216,6 +216,8 @@ reg delete "HKCU\Software\Classes\DesktopBackground\Shell\Paddock.NewPortal" /f
   back by itself. It tells you where they are. Choose Exit before you move the desktop.
 - `paddock.exe`, its settings and the folders around them are never moved into a fence.
 - The edges of a taskbar layout are cut hard, without smoothing, and there is no blur or shadow.
+- In Clear, and in Dock without Full width, the empty parts of the taskbar belong to what is behind them. The
+  "Show desktop" strip in the corner is cut away in Clear and with Full width.
 - A taskbar layout follows a change of the tray icons within 15 seconds, other changes at once.
 - If Paddock cannot read the taskbar of a Windows version, it leaves the taskbar as it is and says so in the settings.
 - The classic menu relies on undocumented registry keys. A Windows update may break it.

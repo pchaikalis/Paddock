@@ -105,7 +105,9 @@ fn uninstall(forget: bool) -> bool {
     if registry::align_taskbar(what).is_err() {
         s.taskbar.alignment_before = known;
     }
-    taskbar::restore(s.taskbar.on);
+    if s.taskbar.changed && taskbar::restore(true) {
+        s.taskbar.changed = false;
+    }
     // What cannot be removed only does nothing from now on.
     let _ = registry::forget_program();
     let _ = classic_menu::turn_off(&mut registry::HkcuClsids::default(), &mut s.classic_menu_keys_added);

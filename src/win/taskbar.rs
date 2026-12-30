@@ -2,11 +2,13 @@
 //! runs inside Explorer. A thread reads where the buttons are and follows them; it exists only
 //! while a layout is on. See docs/superpowers/specs/2026-12-30-taskbar-design.md.
 
+use super::registry;
 use super::worker::{Done, Outbox};
 use crate::layout::Rect;
-use crate::taskbar::{Adjust, Cut, Layout, Shape, cut, during};
+use crate::taskbar::{Adjust, Before, Cut, Layout, Part, Shape, cut, during, leave_classic, part_of};
 use std::cell::Cell;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
@@ -29,14 +31,20 @@ enum Ask {
     Set(Wanted),
     /// Explorer has started again, or monitors or scaling changed.
     Again,
-    End(Sender<()>),
+    /// Answers whether everything is undone.
+    End(Sender<bool>),
 }
 
 /// Keeps the taskbars in the wanted look. They are normal again after `stop`.
 pub struct Bars {
     asks: Sender<Ask>,
     wake: OwnedHandle,
+    /// Set at the end, so that a check does not go on for long.
+    ending: Arc<AtomicBool>,
 }
+
+/// Its thread's name.
+pub const THREAD: &str = "taskbar";
 
 /// Buttons slide to their places. They are read this often until they are still.
 const STEP: u32 = 60;
@@ -47,6 +55,12 @@ const PATIENCE: Duration = Duration::from_secs(3);
 
 /// This run made the taskbars see-through, so that is ours to undo.
 static LAYERED: AtomicBool = AtomicBool::new(false);
+/// The program is crashing: from now on the taskbars stay as `crashed` leaves them.
+static ENDED: AtomicBool = AtomicBool::new(false);
+/// Held while the thread changes a taskbar.
+static CHANGING: Mutex<()> = Mutex::new(());
+/// For `crashed`: the alignment before Classic.
+static ALIGNMENT: Mutex<Option<Before>> = Mutex::new(None);
 
 thread_local! {
     static CHANGED: Cell<bool> = const { Cell::new(false) };
@@ -61,8 +75,10 @@ impl Bars {
         let wake = unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, false, false, None).ok()?.0) };
         let theirs = wake.try_clone().ok()?;
         let (asks, rx) = channel();
-        std::thread::Builder::new().stack_size(256 * 1024).spawn(move || run(w, rx, theirs, out)).ok()?;
-        Some(Bars { asks, wake })
+        let ending = Arc::new(AtomicBool::new(false));
+        let end = ending.clone();
+        std::thread::Builder::new().name(THREAD.into()).stack_size(256 * 1024).spawn(move || run(w, rx, theirs, out, end)).ok()?;
+        Some(Bars { asks, wake, ending })
     }
 
     fn ask(&self, a: Ask) {
@@ -80,28 +96,64 @@ impl Bars {
         self.ask(Ask::Again);
     }
 
-    /// Undoes everything, then ends.
-    pub fn stop(self) {
+    /// Undoes everything, then ends. False if that is not certain: then `restore` has to follow.
+    pub fn stop(self) -> bool {
         let (tx, rx) = channel();
+        self.ending.store(true, Ordering::Relaxed);
         self.ask(Ask::End(tx));
         // Not forever: Explorer may hang.
-        let _ = rx.recv_timeout(Duration::from_secs(2));
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
     }
 }
 
 /// The normal taskbar, on every monitor. Safe at any time, also while panicking. `was_killed`: an
-/// earlier run may have left it see-through.
-pub fn restore(was_killed: bool) {
+/// earlier run may have left it see-through. False if Explorer hangs, so it has to be done again.
+pub fn restore(was_killed: bool) -> bool {
     let layered = LAYERED.swap(false, Ordering::Relaxed) || was_killed;
+    let mut all = true;
     for h in taskbars() {
         // Changing a window waits for its owner.
         if unsafe { IsHungAppWindow(h) }.as_bool() {
+            all = false;
             continue;
         }
         show(h, &[]);
         if layered {
             set_solid(h);
         }
+    }
+    all
+}
+
+/// Remembers the alignment before Classic, in case of a crash.
+pub fn note_alignment(before: Option<Before>) {
+    *ALIGNMENT.lock().unwrap_or_else(PoisonError::into_inner) = before;
+}
+
+/// The program is about to end by a crash: undoes everything, and nothing is changed after that.
+pub fn crashed() {
+    ENDED.store(true, Ordering::Relaxed);
+    // A change that has begun is let finish, but it must not hold this up.
+    let start = Instant::now();
+    let _held = loop {
+        match CHANGING.try_lock() {
+            Ok(g) => break Some(g),
+            Err(TryLockError::Poisoned(g)) => break Some(g.into_inner()),
+            Err(_) if start.elapsed() > Duration::from_millis(500) => break None,
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    restore(false);
+    if let Ok(mut before) = ALIGNMENT.try_lock() {
+        let _ = registry::align_taskbar(leave_classic(registry::taskbar_alignment(), &mut before));
+    }
+}
+
+/// For the thread's changes: does nothing after a crash.
+fn change(f: impl FnOnce()) {
+    let _held = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
+    if !ENDED.load(Ordering::Relaxed) {
+        f();
     }
 }
 
@@ -220,7 +272,7 @@ impl Reader {
                 let _ = ui.SetTransactionTimeout(1000);
             }
             let fields = ui.CreateCacheRequest()?;
-            for p in [UIA_BoundingRectanglePropertyId, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId] {
+            for p in [UIA_BoundingRectanglePropertyId, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId] {
                 fields.AddProperty(p)?;
             }
             let all = ui.CreateTrueCondition()?;
@@ -240,12 +292,11 @@ impl Reader {
                 let e = found.GetElement(i)?;
                 let r = e.CachedBoundingRectangle()?;
                 let id = String::from_utf16_lossy(&e.CachedAutomationId()?);
-                let list = if matches!(id.as_str(), "StartButton" | "TaskViewButton" | "SearchButton" | "WidgetsButton") || id.starts_with("Appid") {
-                    &mut apps
-                } else if String::from_utf16_lossy(&e.CachedClassName()?).starts_with("SystemTray.") {
-                    &mut tray
-                } else {
-                    continue;
+                let class = String::from_utf16_lossy(&e.CachedClassName()?);
+                let list = match part_of(e.CachedControlType()? == UIA_ButtonControlTypeId, &id, &class) {
+                    Some(Part::Program) => &mut apps,
+                    Some(Part::Tray) => &mut tray,
+                    None => continue,
                 };
                 if r.right > r.left {
                     list.push(Rect { x: r.left - at.left, y: r.top - at.top, w: r.right - r.left, h: r.bottom - r.top });
@@ -272,6 +323,7 @@ struct Worker {
     reader: Option<Reader>,
     supported: bool,
     out: Outbox,
+    ending: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -292,6 +344,9 @@ impl Worker {
         }
         let mut again = false;
         for i in 0..self.bars.len() {
+            if self.ending.load(Ordering::Relaxed) {
+                return false;
+            }
             again |= self.check_bar(i);
         }
         let supported = self.bars.first().is_none_or(|b| b.unknown_since.is_none_or(|t| t.elapsed() < PATIENCE));
@@ -318,7 +373,7 @@ impl Worker {
         if place(bar.h) != at {
             return true;
         }
-        set_opacity(bar.h, adjust.opacity);
+        change(|| set_opacity(bar.h, adjust.opacity));
         let new = cut(layout, &adjust, size, &apps, &tray, unsafe { GetDpiForWindow(bar.h) });
         if new == Cut::Unknown {
             let since = *bar.unknown_since.get_or_insert_with(Instant::now);
@@ -340,7 +395,7 @@ impl Worker {
         bar.seen = Some(new);
         // Setting a shape causes notices, so only when something is different.
         if shapes != bar.shown || visible_box(bar.h) != bar.shown_box {
-            show(bar.h, &shapes);
+            change(|| show(bar.h, &shapes));
             bar.shown_box = visible_box(bar.h);
             bar.shown = shapes;
         }
@@ -359,11 +414,11 @@ fn wait(wake: &OwnedHandle, ms: u32) {
     }
 }
 
-fn run(wanted: Wanted, asks: Receiver<Ask>, wake: OwnedHandle, out: Outbox) {
+fn run(wanted: Wanted, asks: Receiver<Ask>, wake: OwnedHandle, out: Outbox, ending: Arc<AtomicBool>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let mut w = Worker { wanted, bars: Vec::new(), reader: None, supported: true, out };
+    let mut w = Worker { wanted, bars: Vec::new(), reader: None, supported: true, out, ending };
     let mut done = None;
     'run: loop {
         CHANGED.set(false);
@@ -393,9 +448,9 @@ fn run(wanted: Wanted, asks: Receiver<Ask>, wake: OwnedHandle, out: Outbox) {
         }
     }
     drop(w);
-    restore(false);
+    let all = restore(false);
     if let Some(tx) = done {
-        let _ = tx.send(());
+        let _ = tx.send(all);
     }
     unsafe { CoUninitialize() };
 }
@@ -427,9 +482,29 @@ mod tests {
         let _one = ONE_AT_A_TIME.lock();
         aware();
         let before = now();
-        restore(true);
-        restore(true);
+        assert!(restore(true) && restore(true));
         assert_eq!(now(), before);
+    }
+
+    /// The end of the program is near, but the thread still runs and gets notices.
+    #[test]
+    #[ignore]
+    fn after_a_crash_the_taskbar_stays_normal() {
+        let _one = ONE_AT_A_TIME.lock();
+        aware();
+        let before = now();
+        let (tx, _rx) = channel();
+        let adjust = Adjust { opacity: 80, ..Default::default() };
+        let bars = Bars::start(Wanted { layout: Layout::Dock, adjust }, Outbox { tx, notify: Notify::new(HWND::default()) }).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        assert_ne!(now(), before);
+        crashed();
+        bars.look_again();
+        std::thread::sleep(Duration::from_millis(500));
+        let after = now();
+        assert!(bars.stop());
+        ENDED.store(false, Ordering::Relaxed);
+        assert_eq!(after, before);
     }
 
     #[test]
@@ -447,7 +522,7 @@ mod tests {
         bars.set(Wanted { layout: Layout::Classic, adjust: Adjust { opacity: 100, ..adjust } });
         std::thread::sleep(Duration::from_millis(500));
         let classic = now();
-        bars.stop();
+        assert!(bars.stop());
         assert_eq!(now(), before);
         assert_eq!(classic, before);
         assert!(shaped.iter().zip(&before).all(|(s, b)| s.0 != b.0 && s.1 != b.1), "{shaped:?}");

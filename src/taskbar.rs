@@ -35,6 +35,8 @@ const MARGIN: i32 = 2;
 const TILE: i32 = 4;
 /// The "Show desktop" strip at the end is narrower than any button.
 const BUTTON: i32 = 14;
+/// Buttons with a larger gap between them do not belong together.
+const GAP: i32 = 24;
 
 impl Default for Adjust {
     fn default() -> Self {
@@ -57,6 +59,8 @@ pub struct TaskbarSettings {
     pub classic: Adjust,
     pub clear: Adjust,
     pub dock: Adjust,
+    /// The shape or opacity may not be normal. Saved before they are changed, and cleared when all is undone.
+    pub changed: bool,
     /// Saved before the alignment is changed, so a crash can be undone.
     pub alignment_before: Option<Before>,
 }
@@ -64,7 +68,7 @@ pub struct TaskbarSettings {
 impl Default for TaskbarSettings {
     fn default() -> Self {
         let dock = Adjust::default();
-        TaskbarSettings { on: false, layout: Layout::Dock, classic: dock, clear: Adjust { corners: 8, ..dock }, dock, alignment_before: None }
+        TaskbarSettings { on: false, layout: Layout::Dock, classic: dock, clear: Adjust { corners: 8, ..dock }, dock, changed: false, alignment_before: None }
     }
 }
 
@@ -100,6 +104,22 @@ impl TaskbarSettings {
 pub struct Shape {
     pub rect: Rect,
     pub radius: i32,
+}
+
+/// What a button on the taskbar belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Program,
+    Tray,
+}
+
+/// From what UI Automation says. Every button counts, so that one nobody knew of is not cut away.
+pub fn part_of(button: bool, id: &str, class: &str) -> Option<Part> {
+    if class.starts_with("SystemTray.") {
+        Some(Part::Tray)
+    } else {
+        (button || id == "SearchButton").then_some(Part::Program)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,13 +159,9 @@ pub fn cut(layout: Layout, a: &Adjust, bar: (i32, i32), apps: &[Rect], tray: &[R
             (MARGIN, vec![(first.min(s(a.space)), last.max(length - s(a.space)))])
         }
         _ => {
-            let wide = |of: &[Span]| {
-                let (from, to) = around(of.iter().copied())?;
-                Some(((from - s(a.space)).max(s(MARGIN)), (to + s(a.space)).min(length - s(MARGIN))))
-            };
-            let parts: Vec<Span> = [wide(&apps), wide(&tray)].into_iter().flatten().collect();
-            let touch = matches!(parts[..], [a, b] if a.0 <= b.1 && b.0 <= a.1);
-            (MARGIN, if touch { around(parts.into_iter()).into_iter().collect() } else { parts })
+            let groups = join(apps, s(GAP)).into_iter().chain(around(tray.into_iter()));
+            let wide = |(from, to): Span| ((from - s(a.space)).max(s(MARGIN)), (to + s(a.space)).min(length - s(MARGIN)));
+            (MARGIN, join(groups.map(wide).collect(), 0))
         }
     };
     let shape = |(from, to): Span| {
@@ -154,6 +170,19 @@ pub fn cut(layout: Layout, a: &Adjust, bar: (i32, i32), apps: &[Rect], tray: &[R
         Shape { rect, radius: s(a.corners) }
     };
     Cut::Shapes(spans.into_iter().map(shape).collect())
+}
+
+/// Makes one of those with no larger gap than this between them.
+fn join(mut spans: Vec<Span>, gap: i32) -> Vec<Span> {
+    spans.sort();
+    let mut all: Vec<Span> = Vec::new();
+    for (from, to) in spans {
+        match all.last_mut() {
+            Some(last) if from - last.1 <= gap => last.1 = last.1.max(to),
+            _ => all.push((from, to)),
+        }
+    }
+    all
 }
 
 /// From the start of the first to the end of the last.
@@ -233,6 +262,33 @@ mod tests {
     fn dock_parts_that_touch_become_one() {
         assert_eq!(shapes(Dock, std(Dock), BAR, &[r(100, 1490)], &[r(1609, 311)], 96).len(), 2);
         assert_eq!(shapes(Dock, std(Dock), BAR, &[r(100, 1500)], &[r(1605, 315)], 96), [shape(94, 2, 1824, 44, 14)]);
+    }
+
+    #[test]
+    fn buttons_that_stand_apart_get_their_own_bar() {
+        // Widgets is at the far left when the buttons are centered.
+        let s = shapes(Dock, std(Dock), BAR, &[r(10, 150), r(674, 45), r(719, 44)], &[r(1609, 311)], 96);
+        assert_eq!(s, [shape(4, 2, 162, 44, 14), shape(668, 2, 101, 44, 14), shape(1603, 2, 315, 44, 14)]);
+        // The first and the last two touch, the others do not.
+        let s = shapes(Dock, std(Dock), BAR, &[r(10, 150), r(170, 44), r(1560, 44)], &[r(1609, 311)], 96);
+        assert_eq!(s, [shape(4, 2, 216, 44, 14), shape(1554, 2, 364, 44, 14)]);
+    }
+
+    #[test]
+    fn a_small_gap_does_not_split_a_dock() {
+        let none = Adjust { space: 0, ..std(Dock) };
+        assert_eq!(shapes(Dock, none, BAR, &[r(1450, 32), r(1487, 27), r(1514, 35)], &[], 96), [shape(1450, 2, 99, 44, 14)]);
+    }
+
+    #[test]
+    fn every_button_counts_also_unknown_ones() {
+        use Part::*;
+        assert_eq!(part_of(true, "OverflowButton", "ToggleButton"), Some(Program));
+        assert_eq!(part_of(true, "something new", ""), Some(Program));
+        assert_eq!(part_of(false, "SearchButton", ""), Some(Program));
+        assert_eq!(part_of(true, "SystemTrayIcon", "SystemTray.NormalButton"), Some(Tray));
+        assert_eq!(part_of(false, "TaskbarFrame", "Taskbar.TaskbarFrameAutomationPeer"), None);
+        assert_eq!(part_of(false, "", "Image"), None);
     }
 
     #[test]

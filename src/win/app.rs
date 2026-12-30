@@ -52,6 +52,7 @@ const T_LOADING: usize = 5;
 const T_RETRY: usize = 6;
 const T_PRESENCE: usize = 7;
 const T_ZOOM: usize = 8;
+const T_TASKBAR: usize = 9;
 
 const MAX_ICONS: usize = 128;
 
@@ -178,10 +179,17 @@ pub fn run(first: Option<Action>) -> Result<()> {
         // A run that was killed may have left them hidden: until they are back, that is ours to undo.
         desktop::note_icons_hidden(settings.icons_hidden_by_us);
         OleInitialize(None)?;
-        std::panic::set_hook(Box::new(|_| {
+        let main_thread = std::thread::current().id();
+        std::panic::set_hook(Box::new(move |_| {
             desktop::restore_icons();
             veil::reveal();
-            taskbar::restore(false);
+            let here = std::thread::current();
+            if here.id() == main_thread {
+                // The end of the program. After a panic in another thread it goes on.
+                taskbar::crashed();
+            } else if here.name() == Some(taskbar::THREAD) {
+                taskbar::restore(false);
+            }
         }));
         let main = create_main()?;
         MAIN.set(main);
@@ -225,10 +233,8 @@ pub fn run(first: Option<Action>) -> Result<()> {
         app.attach();
         app.check_missing(None);
         app.update_veil();
-        if app.settings.taskbar.on {
-            // The last run may have been killed.
-            taskbar::restore(true);
-        }
+        // The last run may have been killed.
+        app.restore_taskbar();
         app.update_taskbar();
         if app.settings.move_items && !std::mem::replace(&mut app.settings.asked_to_hide, true) {
             app.save_soon();
@@ -406,6 +412,9 @@ fn on_timer(id: usize) {
                 a.zooming = false;
                 a.redraw_all();
             });
+        }
+        T_TASKBAR => {
+            with(App::restore_taskbar);
         }
         T_PRESENCE => {
             with(App::update_presence);
@@ -1219,19 +1228,47 @@ impl App {
         }
         let w = Wanted { layout: t.layout, adjust: t.now() };
         self.align_taskbar(w.layout == Layout::Classic);
-        match &self.bars {
-            Some(b) => b.set(w),
-            None => self.bars = Bars::start(w, self.out.clone()),
+        if let Some(b) = &self.bars {
+            b.set(w);
+        } else if self.mark_taskbar() {
+            // Marked on disk first, so that the next start can undo it after a crash.
+            self.bars = Bars::start(w, self.out.clone());
         }
     }
 
     /// The normal taskbar. The setting stays.
     fn release_taskbar(&mut self) {
-        if let Some(b) = self.bars.take() {
-            b.stop();
+        if let Some(b) = self.bars.take()
+            && b.stop()
+        {
+            self.settings.taskbar.changed = false;
+            self.save_now();
         }
+        self.restore_taskbar();
         self.taskbar_supported = true;
         self.align_taskbar(false);
+    }
+
+    fn mark_taskbar(&mut self) -> bool {
+        if !self.settings.taskbar.changed {
+            self.settings.taskbar.changed = true;
+            self.settings.taskbar.changed = self.save_now();
+        }
+        self.settings.taskbar.changed
+    }
+
+    /// Undoes what could not be undone before. Tries again later if Explorer still hangs.
+    fn restore_taskbar(&mut self) {
+        stop_timer(T_TASKBAR);
+        if self.bars.is_some() || !self.settings.taskbar.changed {
+            return;
+        }
+        if taskbar::restore(true) {
+            self.settings.taskbar.changed = false;
+            self.save_now();
+        } else {
+            timer(T_TASKBAR, 2000);
+        }
     }
 
     /// Moves the buttons to the left, or gives the earlier alignment back. Only when that changes:
@@ -1260,6 +1297,7 @@ impl App {
             return;
         }
         self.aligned = left;
+        taskbar::note_alignment(self.settings.taskbar.alignment_before);
         if changed && !left {
             self.save_now();
         }

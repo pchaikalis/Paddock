@@ -3,6 +3,7 @@
 use crate::items::same_path;
 use crate::layout::{ICON, ICONS};
 use crate::style::Style;
+use crate::taskbar::TaskbarSettings;
 use crate::veil::Spot;
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +31,7 @@ pub struct Settings {
     pub move_items: bool,
     /// The user was asked once about items that were in fences before they could leave the desktop.
     pub asked_to_hide: bool,
+    pub taskbar: TaskbarSettings,
 }
 
 pub const HIDE_SECS: (u32, u32) = (1, 600);
@@ -51,6 +53,7 @@ impl Default for Settings {
             auto_collapse: false,
             move_items: true,
             asked_to_hide: false,
+            taskbar: TaskbarSettings::default(),
         }
     }
 }
@@ -124,6 +127,7 @@ impl Settings {
     pub fn clamp(&mut self) {
         self.auto_hide_secs = self.auto_hide_secs.clamp(HIDE_SECS.0, HIDE_SECS.1);
         self.auto_hide_percent = self.auto_hide_percent.clamp(HIDE_PERCENT.0, HIDE_PERCENT.1);
+        self.taskbar.clamp();
         for f in &mut self.fences {
             f.style.clamp();
             f.icon = f.icon.clamp(ICONS[0], ICONS[ICONS.len() - 1]);
@@ -181,6 +185,7 @@ impl FenceKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::taskbar::{Adjust, Layout};
 
     fn item(target: &str) -> ItemRef {
         ItemRef::link(target.into(), "x".into())
@@ -202,6 +207,9 @@ mod tests {
         assert!(s.replace_desktop_icons && s.double_click_hides && s.desktop_menu && s.move_items);
         assert!(!s.auto_hide && !s.auto_collapse);
         assert_eq!((s.auto_hide_secs, s.auto_hide_percent), (5, 30));
+        assert!(!s.taskbar.on && s.taskbar.layout == Layout::Dock && s.taskbar.alignment_before.is_none());
+        assert_eq!(s.taskbar.dock, Adjust { opacity: 100, corners: 14, space: 6, full: false });
+        assert_eq!((s.taskbar.classic.opacity, s.taskbar.clear.opacity, s.taskbar.clear.corners), (100, 100, 8));
     }
 
     #[test]
@@ -212,6 +220,10 @@ mod tests {
         let mut s = Settings { auto_hide_secs: 9999, auto_hide_percent: 0, ..Default::default() };
         s.clamp();
         assert_eq!((s.auto_hide_secs, s.auto_hide_percent), (600, 10));
+        s.taskbar.classic.opacity = 0;
+        s.taskbar.dock = Adjust { opacity: 500, corners: 99, space: -5, full: true };
+        s.clamp();
+        assert_eq!((s.taskbar.classic.opacity, s.taskbar.dock), (40, Adjust { opacity: 100, corners: 20, space: 0, full: true }));
     }
 
     #[test]

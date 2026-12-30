@@ -1,11 +1,12 @@
 //! What the installer needs from the program: closing the copy that runs, and undoing everything
 //! Paddock has changed before its files are deleted.
 
-use super::{app, desktop, registry, relocate, wide};
+use super::{app, desktop, registry, relocate, taskbar, wide};
 use crate::model::Settings;
 use crate::shelf::{self, Shelf};
 use crate::store::{self, Loaded};
 use crate::classic_menu;
+use crate::taskbar::{Alignment, leave_classic};
 use std::ffi::OsString;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
@@ -99,6 +100,14 @@ fn uninstall(forget: bool) -> bool {
     } else {
         message(app::ICONS_HIDDEN, MB_OK);
     }
+    let known = s.taskbar.alignment_before;
+    let what = give_back_alignment(&mut s, registry::taskbar_alignment());
+    if registry::align_taskbar(what).is_err() {
+        s.taskbar.alignment_before = known;
+    }
+    if s.taskbar.changed && taskbar::restore(true) {
+        s.taskbar.changed = false;
+    }
     // What cannot be removed only does nothing from now on.
     let _ = registry::forget_program();
     let _ = classic_menu::turn_off(&mut registry::HkcuClsids::default(), &mut s.classic_menu_keys_added);
@@ -108,6 +117,11 @@ fn uninstall(forget: bool) -> bool {
         save(&s);
     }
     true
+}
+
+/// What to do so that the taskbar buttons are where they were before Paddock moved them.
+fn give_back_alignment(s: &mut Settings, current: Option<u32>) -> Alignment {
+    leave_classic(current, &mut s.taskbar.alignment_before)
 }
 
 /// Brings everything back to the desktop. What to tell the user if something stays behind.
@@ -124,6 +138,7 @@ fn still_away(s: &mut Settings, shelf: Option<&Shelf>, save: &mut dyn FnMut(&Set
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::taskbar::Before;
     use std::fs;
     use std::io;
     use std::path::Path;
@@ -133,6 +148,18 @@ mod tests {
         assert_eq!(run(&[]), None);
         assert_eq!(run(&["--new-fence".into()]), None);
         assert_eq!(run(&["--forget".into()]), None);
+    }
+
+    #[test]
+    fn the_taskbar_buttons_go_back() {
+        let mut s = Settings::default();
+        assert_eq!(give_back_alignment(&mut s, Some(0)), Alignment::Leave);
+        s.taskbar.alignment_before = Some(Before::Missing);
+        assert_eq!(give_back_alignment(&mut s, Some(0)), Alignment::Remove);
+        assert_eq!(s.taskbar.alignment_before, None);
+        // Chosen in Windows since then.
+        s.taskbar.alignment_before = Some(Before::Missing);
+        assert_eq!(give_back_alignment(&mut s, Some(1)), Alignment::Leave);
     }
 
     fn rename(a: &Path, b: &Path) -> io::Result<()> {

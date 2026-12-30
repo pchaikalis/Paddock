@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::MK_CONTROL;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -33,6 +34,8 @@ pub struct FenceWin {
     pub pointer: bool,
     /// Something from another program is being dragged over it.
     pub drag_over: bool,
+    /// Part of a Ctrl + wheel step, from a touchpad.
+    pub turned: i32,
     /// Open menus and rename boxes that belong to it.
     pub busy: u32,
 }
@@ -200,7 +203,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
             WM_MOUSEWHEEL => {
                 let delta = (wp.0 >> 16) as i16 as i32;
-                app::with(|a| a.wheel(id, delta));
+                let ctrl = wp.0 as u32 & MK_CONTROL.0 != 0;
+                app::with(|a| if ctrl { a.zoom(id, delta) } else { a.wheel(id, delta) });
                 return LRESULT(0);
             }
             WM_DPICHANGED => {

@@ -29,6 +29,8 @@ pub enum Done {
     Spot { target: String, spot: Option<Spot> },
     /// `button`: what the colour is for, as the Customize window knows it.
     Colored { fence: u64, button: i32, color: Option<Rgb> },
+    /// Whether the buttons of the taskbar can be read, when that has changed.
+    Taskbar { supported: bool },
 }
 
 /// Results go into a queue, and the window gets a message to come and look.

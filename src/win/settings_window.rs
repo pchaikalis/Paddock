@@ -5,6 +5,7 @@ use super::ui::{self, Fonts, Kind, Look};
 use super::{app, tray};
 use crate::layout::{Rect, scale};
 use crate::model::{HIDE_PERCENT, HIDE_SECS};
+use crate::taskbar::{self, Adjust, Layout};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -28,6 +29,12 @@ pub enum Change {
     Percent(u32),
     AutoCollapse(bool),
     MoveItems(bool),
+    Taskbar(bool),
+    TaskbarLayout(Layout),
+    TaskbarOpacity(u32),
+    TaskbarCorners(u32),
+    TaskbarSpace(u32),
+    TaskbarFull(bool),
 }
 
 /// What the window shows: always the real state, not what was asked for.
@@ -43,19 +50,33 @@ pub struct Values {
     pub percent: u32,
     pub auto_collapse: bool,
     pub move_items: bool,
+    pub taskbar: bool,
+    pub layout: Layout,
+    /// Those of the layout.
+    pub adjust: Adjust,
+    pub taskbar_supported: bool,
 }
 
 const CLASS: PCWSTR = w!("PaddockSettings");
 /// Client size at 96 DPI.
-const SIZE: (i32, i32) = (640, 366);
+const SIZE: (i32, i32) = (640, 484);
 
 const SECONDS: i32 = 201;
 const PERCENT: i32 = 202;
+const OPACITY: i32 = 203;
+const CORNERS: i32 = 204;
+const SPACE: i32 = 205;
+const TASKBAR_ON: i32 = 109;
+const FULL: i32 = 110;
 /// The slider ends here. A longer time that was saved before stays until it is moved.
 const MOST_SECONDS: u32 = 60;
 
 /// Control id, name, picture from the Windows icon font.
-const PAGES: [(i32, &str, &str); 3] = [(401, "General", "\u{E713}"), (402, "Desktop", "\u{E7F4}"), (403, "Fences", "\u{F0E2}")];
+const PAGES: [(i32, &str, &str); 4] = [(401, "General", "\u{E713}"), (402, "Desktop", "\u{E7F4}"), (403, "Taskbar", "\u{E90E}"), (404, "Fences", "\u{F0E2}")];
+const TASKBAR: usize = 2;
+const FENCES: usize = 3;
+
+const LAYOUTS: [(i32, &str, Layout); 3] = [(501, "Classic", Layout::Classic), (502, "Clear", Layout::Clear), (503, "Dock", Layout::Dock)];
 
 struct Row {
     id: i32,
@@ -73,26 +94,103 @@ const fn row(id: i32, page: usize, slot: i32, name: &'static str, about: &'stati
     Row { id, page, slot, name, about, change, is_on }
 }
 
-const ROWS: [Row; 8] = [
+const ROWS: [Row; 10] = [
     row(105, 0, 0, "Start with Windows", "Start Paddock when you sign in", Change::Autostart, |v| v.autostart),
     row(101, 1, 0, "Hide with a double-click", "Double-click the empty desktop to hide icons and fences", Change::DoubleClick, |v| v.double_click),
     row(104, 1, 1, "Replace desktop icons", "Hide the normal icons and keep only the fences", Change::ReplaceIcons, |v| v.replace_icons),
     row(102, 1, 2, "Classic right-click menu", "The full menu from before Windows 11, everywhere", Change::ClassicMenu, |v| v.classic_menu),
     row(103, 1, 3, "Paddock in the desktop menu", "Adds \u{201C}New fence\u{201D} and \u{201C}New portal\u{201D}", Change::DesktopMenu, |v| v.desktop_menu),
-    row(108, 2, 0, "Move desktop items into fences", "They return to the desktop when you close Paddock", Change::MoveItems, |v| v.move_items),
-    row(107, 2, 1, "Auto collapse", "Show only the title until you point at a fence", Change::AutoCollapse, |v| v.auto_collapse),
-    row(106, 2, 2, "Auto hide", "Dim fences while the mouse is elsewhere", Change::AutoHide, |v| v.auto_hide),
+    row(TASKBAR_ON, TASKBAR, 0, "Customize the taskbar", "Returns to normal when you close Paddock", Change::Taskbar, |v| v.taskbar),
+    row(FULL, TASKBAR, 5, "Full width", "One bar from edge to edge", Change::TaskbarFull, |v| v.adjust.full),
+    row(108, FENCES, 0, "Move desktop items into fences", "They return to the desktop when you close Paddock", Change::MoveItems, |v| v.move_items),
+    row(107, FENCES, 1, "Auto collapse", "Show only the title until you point at a fence", Change::AutoCollapse, |v| v.auto_collapse),
+    row(106, FENCES, 2, "Auto hide", "Dim fences while the mouse is elsewhere", Change::AutoHide, |v| v.auto_hide),
 ];
-/// The page with the sliders, which come below its rows.
-const SLIDERS: usize = 2;
+
+/// They are on a card below the rows of their page.
+struct Slider {
+    id: i32,
+    page: usize,
+    name: &'static str,
+    /// For screen readers.
+    spoken: &'static str,
+    range: (u32, u32),
+    /// For Page up and Page down.
+    step: isize,
+    value: fn(&Values) -> u32,
+    text: fn(&Values) -> String,
+    change: fn(u32) -> Change,
+}
+
+const SLIDERS: [Slider; 5] = [
+    Slider {
+        id: SECONDS, page: FENCES, name: "Dim after", spoken: "Auto hide: dim after, in seconds", range: (HIDE_SECS.0, MOST_SECONDS), step: 5,
+        value: |v| v.seconds.min(MOST_SECONDS), text: |v| format!("{} s", v.seconds), change: Change::Seconds,
+    },
+    Slider {
+        id: PERCENT, page: FENCES, name: "Dim to", spoken: "Auto hide: dim to, in percent", range: HIDE_PERCENT, step: 10,
+        value: |v| v.percent, text: |v| format!("{} %", v.percent), change: Change::Percent,
+    },
+    Slider {
+        id: OPACITY, page: TASKBAR, name: "Opacity", spoken: "Taskbar: opacity, in percent", range: taskbar::OPACITY, step: 10,
+        value: |v| v.adjust.opacity, text: |v| format!("{} %", v.adjust.opacity), change: Change::TaskbarOpacity,
+    },
+    Slider {
+        id: CORNERS, page: TASKBAR, name: "Corners", spoken: "Taskbar: roundness of the corners", range: sizes(taskbar::CORNERS), step: 4,
+        value: |v| v.adjust.corners as u32, text: |v| v.adjust.corners.to_string(), change: Change::TaskbarCorners,
+    },
+    Slider {
+        id: SPACE, page: TASKBAR, name: "Space around the buttons", spoken: "Taskbar: space around the buttons", range: sizes(taskbar::SPACE), step: 2,
+        value: |v| v.adjust.space as u32, text: |v| v.adjust.space.to_string(), change: Change::TaskbarSpace,
+    },
+];
+
+const fn sizes((min, max): (i32, i32)) -> (u32, u32) {
+    (min as u32, max as u32)
+}
+
+/// Those a taskbar layout has a use for.
+fn sliders_of(l: Layout) -> &'static [i32] {
+    match l {
+        Layout::Classic => &[OPACITY],
+        Layout::Clear => &[OPACITY, CORNERS],
+        Layout::Dock => &[OPACITY, CORNERS, SPACE],
+    }
+}
+
+/// The sliders to show on a page.
+fn sliders_on(page: usize, l: Layout) -> impl Iterator<Item = &'static Slider> {
+    SLIDERS.iter().filter(move |s| s.page == page && (page != TASKBAR || sliders_of(l).contains(&s.id)))
+}
+
+const NOTE: [&str; 2] = ["Opacity also fades the icons. The color is set in Windows:", "Settings > Personalization > Colors."];
+const NOT_SUPPORTED: [&str; 2] = ["Paddock cannot read the taskbar of this version of Windows,", "so it was left as it is."];
 
 const fn row_place(slot: i32) -> Rect {
     Rect { x: 164, y: 54 + slot * 64, w: 460, h: 58 }
 }
 
-const fn slider_card() -> Rect {
-    let r = row_place(3);
-    Rect { h: 96, ..r }
+fn layout_place(i: i32) -> Rect {
+    let r = row_place(1);
+    Rect { x: r.x + i * 156, y: r.y, w: 148, h: 108 }
+}
+
+fn slider_card(page: usize, count: usize) -> Rect {
+    let r = if page == TASKBAR { Rect { y: 232, ..row_place(0) } } else { row_place(3) };
+    Rect { h: 58 + 39 * (count as i32 - 1), ..r }
+}
+
+/// Places of the name, the slider and the value.
+fn slider_place(page: usize, i: usize) -> [Rect; 3] {
+    let c = slider_card(page, 1);
+    let (y, room) = (c.y + 14 + 39 * i as i32, if page == TASKBAR { 170 } else { 90 });
+    let part = |x, w| Rect { x: c.x + x, y, w, h: 30 };
+    [part(16, room), part(20 + room, 350 - room), part(380, 64)]
+}
+
+fn note_place(l: Layout) -> Rect {
+    let above = if l == Layout::Dock { row_place(5) } else { slider_card(TASKBAR, sliders_of(l).len()) };
+    Rect { y: above.y + above.h + 6, h: 36, ..above }
 }
 
 thread_local! {
@@ -149,13 +247,19 @@ pub fn show(v: &Values) {
         for r in &ROWS {
             let _ = CheckDlgButton(h, r.id, if (r.is_on)(v) { BST_CHECKED } else { BST_UNCHECKED });
         }
-        for id in [SECONDS, PERCENT] {
+        let _ = CheckRadioButton(h, LAYOUTS[0].0, LAYOUTS[2].0, LAYOUTS.iter().find(|l| l.2 == v.layout).unwrap_or(&LAYOUTS[2]).0);
+        let enable = |id, on| {
             if let Ok(c) = GetDlgItem(Some(h), id) {
-                let _ = EnableWindow(c, v.auto_hide);
+                let _ = EnableWindow(c, on);
             }
+        };
+        LAYOUTS.iter().for_each(|l| enable(l.0, v.taskbar));
+        enable(FULL, v.taskbar);
+        for s in &SLIDERS {
+            enable(s.id, if s.page == TASKBAR { v.taskbar } else { v.auto_hide });
+            ui::set_position(h, s.id, (s.value)(v));
         }
-        ui::set_position(h, SECONDS, v.seconds.min(MOST_SECONDS));
-        ui::set_position(h, PERCENT, v.percent);
+        arrange(h);
         // The numbers next to the sliders are drawn by the window.
         let _ = InvalidateRect(Some(h), None, false);
     }
@@ -163,16 +267,27 @@ pub fn show(v: &Values) {
 
 fn go_to(h: HWND, page: usize) {
     PAGE.set(page);
+    arrange(h);
+    unsafe {
+        let _ = CheckRadioButton(h, PAGES[0].0, PAGES[PAGES.len() - 1].0, PAGES[page].0);
+        let _ = InvalidateRect(Some(h), None, false);
+    }
+}
+
+/// Shows what belongs to the page and the taskbar layout, and hides the rest.
+fn arrange(h: HWND) {
+    let (page, layout) = (PAGE.get(), SHOWN.get().map_or(Layout::Dock, |v| v.layout));
     let show = |id, on| unsafe {
         if let Ok(c) = GetDlgItem(Some(h), id) {
             let _ = ShowWindow(c, if on { SW_SHOWNA } else { SW_HIDE });
         }
     };
-    ROWS.iter().for_each(|r| show(r.id, r.page == page));
-    [SECONDS, PERCENT, SECONDS + ui::LABEL, PERCENT + ui::LABEL].into_iter().for_each(|id| show(id, page == SLIDERS));
-    unsafe {
-        let _ = CheckRadioButton(h, PAGES[0].0, PAGES[2].0, PAGES[page].0);
-        let _ = InvalidateRect(Some(h), None, false);
+    ROWS.iter().for_each(|r| show(r.id, r.page == page && (r.id != FULL || layout == Layout::Dock)));
+    LAYOUTS.iter().for_each(|l| show(l.0, page == TASKBAR));
+    for s in &SLIDERS {
+        let on = sliders_on(page, layout).any(|o| o.id == s.id);
+        show(s.id, on);
+        show(s.id + ui::LABEL, on);
     }
 }
 
@@ -206,11 +321,15 @@ fn create() -> Result<()> {
         let mut r = RECT { left: 0, top: 0, right: scale(SIZE.0, dpi), bottom: scale(SIZE.1, dpi) };
         let _ = AdjustWindowRectExForDpi(&mut r, style, false, WS_EX_CONTROLPARENT, dpi);
         let (cx, cy) = (r.right - r.left, r.bottom - r.top);
-        let work = m.rcWork;
-        let (x, y) = ((work.left + work.right - cx) / 2, (work.top + work.bottom - cy) / 2);
+        let (x, y) = centered(&m.rcWork, cx, cy);
         let _ = SetWindowPos(h, None, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
         fill(h)
     }
+}
+
+/// If there is not enough room, the title bar stays in reach.
+fn centered(work: &RECT, cx: i32, cy: i32) -> (i32, i32) {
+    (((work.left + work.right - cx) / 2).max(work.left), ((work.top + work.bottom - cy) / 2).max(work.top))
 }
 
 /// Makes all controls for the window's scaling, replacing earlier ones.
@@ -229,12 +348,23 @@ fn fill(h: HWND) -> Result<()> {
             let first = if i == 0 { WS_GROUP.0 | WS_TABSTOP.0 } else { 0 };
             ui::add(h, WC_BUTTONW, name, first | BS_AUTORADIOBUTTON as u32, at(Rect { x: 8, y: 16 + i as i32 * 42, w: 140, h: 38 }), *id)?;
         }
-        for r in &ROWS {
-            ui::add(h, WC_BUTTONW, r.name, WS_GROUP.0 | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32, at(row_place(r.slot)), r.id)?;
+        let switch = |r: &Row| ui::add(h, WC_BUTTONW, r.name, WS_GROUP.0 | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32, at(row_place(r.slot)), r.id);
+        for r in ROWS.iter().filter(|r| r.id != FULL) {
+            switch(r)?;
         }
-        let c = slider_card();
-        ui::slider(h, "Auto hide: dim after, in seconds", at(Rect { x: c.x + 110, y: c.y + 14, w: 260, h: 30 }), SECONDS, (HIDE_SECS.0, MOST_SECONDS), 5)?;
-        ui::slider(h, "Auto hide: dim to, in percent", at(Rect { x: c.x + 110, y: c.y + 52, w: 260, h: 30 }), PERCENT, HIDE_PERCENT, 10)?;
+        for (i, (id, name, _)) in LAYOUTS.iter().enumerate() {
+            let first = if i == 0 { WS_GROUP.0 | WS_TABSTOP.0 } else { 0 };
+            ui::add(h, WC_BUTTONW, name, first | BS_AUTORADIOBUTTON as u32, at(layout_place(i as i32)), *id)?;
+        }
+        for page in [TASKBAR, FENCES] {
+            for (i, s) in SLIDERS.iter().filter(|s| s.page == page).enumerate() {
+                ui::slider(h, s.spoken, at(slider_place(page, i)[1]), s.id, s.range, s.step)?;
+            }
+        }
+        // Below the sliders.
+        for r in ROWS.iter().filter(|r| r.id == FULL) {
+            switch(r)?;
+        }
         go_to(h, PAGE.get());
         ui::frame(h, &look);
     }
@@ -253,14 +383,21 @@ fn paint(h: HWND) {
         let Some(f) = f else { return };
         ui::paint_window(h, &look, |c| {
             c.text(f.head, PAGES[page].1, scaled(Rect { x: 164, y: 14, w: 460, h: 30 }, dpi), look.text, DT_LEFT);
-            if let (SLIDERS, Some(v)) = (page, SHOWN.get()) {
-                let card = slider_card();
-                c.framed(scaled(card, dpi), scale(6, dpi), scale(1, dpi), if look.card == look.back { look.line } else { look.card }, look.card);
-                let ink = if v.auto_hide { look.text } else { look.faint };
-                for (y, name, value) in [(14, "Dim after", format!("{} s", v.seconds)), (52, "Dim to", format!("{} %", v.percent))] {
-                    let y = card.y + y;
-                    c.text(f.body, name, scaled(Rect { x: card.x + 16, y, w: 90, h: 30 }, dpi), ink, DT_LEFT);
-                    c.text(f.body, &value, scaled(Rect { x: card.x + 380, y, w: 64, h: 30 }, dpi), ink, DT_RIGHT);
+            let Some(v) = SHOWN.get() else { return };
+            let count = sliders_on(page, v.layout).count();
+            if count > 0 {
+                c.framed(scaled(slider_card(page, count), dpi), scale(6, dpi), scale(1, dpi), if look.card == look.back { look.line } else { look.card }, look.card);
+            }
+            let ink = if if page == TASKBAR { v.taskbar } else { v.auto_hide } { look.text } else { look.faint };
+            for (i, s) in sliders_on(page, v.layout).enumerate() {
+                let [name, _, value] = slider_place(page, i);
+                c.text(f.body, s.name, scaled(name, dpi), ink, DT_LEFT);
+                c.text(f.body, &(s.text)(&v), scaled(value, dpi), ink, DT_RIGHT);
+            }
+            if page == TASKBAR {
+                let r = note_place(v.layout);
+                for (i, line) in (if v.taskbar_supported { NOTE } else { NOT_SUPPORTED }).iter().enumerate() {
+                    c.text(f.small, line, scaled(Rect { y: r.y + i as i32 * 18, h: 18, ..r }, dpi), look.faint, DT_LEFT);
                 }
             }
         });
@@ -270,10 +407,8 @@ fn paint(h: HWND) {
 /// A slider has moved, or was only touched.
 fn slid(h: HWND, id: i32) {
     let (Some(v), Some(n)) = (SHOWN.get(), ui::position(h, id)) else { return };
-    match id {
-        SECONDS if n != v.seconds.min(MOST_SECONDS) => app::apply(Change::Seconds(n)),
-        PERCENT if n != v.percent => app::apply(Change::Percent(n)),
-        _ => {}
+    if let Some(s) = SLIDERS.iter().find(|s| s.id == id && (s.value)(&v) != n) {
+        app::apply((s.change)(n));
     }
 }
 
@@ -284,6 +419,8 @@ fn draw(h: HWND, d: &NMCUSTOMDRAW) -> LRESULT {
         (look.back, Kind::Switch(r.about))
     } else if let Some(p) = PAGES.iter().find(|p| p.0 == id) {
         (look.back, Kind::Category(p.2))
+    } else if let Some(l) = LAYOUTS.iter().find(|l| l.0 == id) {
+        (look.back, Kind::Layout(l.2))
     } else {
         (look.card, Kind::Slider)
     };
@@ -305,6 +442,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                         go_to(h, page);
                     } else if let Some(r) = ROWS.iter().find(|r| r.id == id) {
                         app::apply((r.change)(IsDlgButtonChecked(h, id) == BST_CHECKED.0));
+                    } else if let Some(l) = LAYOUTS.iter().find(|l| l.0 == id)
+                        && SHOWN.get().is_some_and(|v| v.layout != l.2)
+                    {
+                        app::apply(Change::TaskbarLayout(l.2));
                     }
                 }
                 return LRESULT(0);
@@ -369,15 +510,69 @@ mod tests {
             let p = row_place(r.slot);
             assert!(p.x + p.w < SIZE.0 && p.y + p.h < SIZE.1);
         }
-        let below = ROWS.iter().filter(|r| r.page == SLIDERS).all(|r| row_place(r.slot).y + row_place(r.slot).h < slider_card().y);
-        assert!(below && slider_card().y + slider_card().h < SIZE.1);
+        let card = slider_card(FENCES, 2);
+        assert!(ROWS.iter().filter(|r| r.page == FENCES).all(|r| bottom(row_place(r.slot)) < card.y) && bottom(card) < SIZE.1);
+    }
+
+    #[test]
+    fn the_title_bar_stays_on_the_screen() {
+        let work = RECT { left: 0, top: 48, right: 1920, bottom: 1080 };
+        assert_eq!(centered(&work, 1000, 800), (460, 164));
+        assert_eq!(centered(&work, 1296, 1040), (312, 48));
+    }
+
+    fn bottom(r: Rect) -> i32 {
+        r.y + r.h
+    }
+
+    #[test]
+    fn everything_on_the_taskbar_page_fits() {
+        let place = |id| row_place(ROWS.iter().find(|r| r.id == id).unwrap().slot);
+        assert!(bottom(place(TASKBAR_ON)) < layout_place(0).y && bottom(layout_place(0)) < slider_card(TASKBAR, 1).y);
+        assert!(layout_place(0).x == place(TASKBAR_ON).x && layout_place(2).x + layout_place(2).w == place(TASKBAR_ON).x + place(TASKBAR_ON).w);
+        assert!(bottom(slider_card(TASKBAR, 3)) < place(FULL).y);
+        for l in [Layout::Classic, Layout::Clear, Layout::Dock] {
+            let above = if l == Layout::Dock { place(FULL) } else { slider_card(TASKBAR, sliders_of(l).len()) };
+            assert!(bottom(above) < note_place(l).y && bottom(note_place(l)) < SIZE.1);
+        }
+    }
+
+    #[test]
+    fn only_the_adjustments_of_the_layout_show() {
+        assert_eq!(sliders_of(Layout::Classic), [OPACITY]);
+        assert_eq!(sliders_of(Layout::Clear), [OPACITY, CORNERS]);
+        assert_eq!(sliders_of(Layout::Dock), [OPACITY, CORNERS, SPACE]);
+    }
+
+    #[test]
+    fn a_slider_shows_and_changes_the_same_setting() {
+        for s in &SLIDERS {
+            let mut v = off();
+            let n = s.range.0 + 1;
+            match (s.change)(n) {
+                Change::Seconds(n) => v.seconds = n,
+                Change::Percent(n) => v.percent = n,
+                Change::TaskbarOpacity(n) => v.adjust.opacity = n,
+                Change::TaskbarCorners(n) => v.adjust.corners = n as i32,
+                Change::TaskbarSpace(n) => v.adjust.space = n as i32,
+                _ => unreachable!(),
+            }
+            assert_eq!((s.value)(&v), n, "{}", s.name);
+            assert!((s.text)(&v).starts_with(&n.to_string()));
+        }
+    }
+
+    fn off() -> Values {
+        Values {
+            double_click: false, classic_menu: false, desktop_menu: false, replace_icons: false, autostart: false, auto_hide: false, seconds: 5, percent: 30,
+            auto_collapse: false, move_items: false, taskbar: false, layout: Layout::Dock, adjust: Adjust::default(), taskbar_supported: true,
+        }
     }
 
     #[test]
     fn a_switch_shows_and_changes_the_same_setting() {
-        let off = Values { double_click: false, classic_menu: false, desktop_menu: false, replace_icons: false, autostart: false, auto_hide: false, seconds: 5, percent: 30, auto_collapse: false, move_items: false };
         for r in &ROWS {
-            let mut v = off;
+            let mut v = off();
             match (r.change)(true) {
                 Change::DoubleClick(on) => v.double_click = on,
                 Change::ClassicMenu(on) => v.classic_menu = on,
@@ -387,7 +582,9 @@ mod tests {
                 Change::AutoHide(on) => v.auto_hide = on,
                 Change::AutoCollapse(on) => v.auto_collapse = on,
                 Change::MoveItems(on) => v.move_items = on,
-                Change::Seconds(_) | Change::Percent(_) => unreachable!(),
+                Change::Taskbar(on) => v.taskbar = on,
+                Change::TaskbarFull(on) => v.adjust.full = on,
+                _ => unreachable!(),
             }
             let on: Vec<i32> = ROWS.iter().filter(|o| (o.is_on)(&v)).map(|o| o.id).collect();
             assert_eq!(on, [r.id]);

@@ -12,5 +12,6 @@ pub mod presence;
 pub mod shelf;
 pub mod store;
 pub mod style;
+pub mod taskbar;
 pub mod veil;
 pub mod win;

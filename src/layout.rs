@@ -75,6 +75,65 @@ pub fn capture(r: Rect, monitors: &[Monitor]) -> Placement {
     }
 }
 
+/// Which edges of a fence are being dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Edges {
+    pub left: bool,
+    pub top: bool,
+    pub right: bool,
+    pub bottom: bool,
+}
+
+/// The part of a fence under the mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Zone {
+    Edge(Edges),
+    Back,
+    Arrow,
+    Title,
+    Body,
+}
+
+/// `w` and `h` are the window size in pixels. A rolled-up fence resizes only sideways.
+pub fn zone(x: i32, y: i32, w: i32, h: i32, dpi: u32, back: bool, rolled_up: bool) -> Zone {
+    let grip = scale(5, dpi);
+    let edges = Edges {
+        left: x < grip,
+        top: y < grip && !rolled_up,
+        right: x >= w - grip,
+        bottom: y >= h - grip && !rolled_up,
+    };
+    let side = scale(TITLE_H, dpi);
+    if edges != Edges::default() {
+        Zone::Edge(edges)
+    } else if y >= side {
+        Zone::Body
+    } else if back && x < side {
+        Zone::Back
+    } else if x >= w - side {
+        Zone::Arrow
+    } else {
+        Zone::Title
+    }
+}
+
+/// The rectangle after dragging `edges` by (dx, dy), never below the minimum size.
+pub fn resize(r: Rect, edges: Edges, dx: i32, dy: i32, dpi: u32) -> Rect {
+    let axis = |pos: i32, len: i32, d: i32, near: bool, far: bool, min: i32| {
+        if near {
+            let new = (len - d).max(min);
+            (pos + len - new, new)
+        } else if far {
+            (pos, (len + d).max(min))
+        } else {
+            (pos, len)
+        }
+    };
+    let (x, w) = axis(r.x, r.w, dx, edges.left, edges.right, scale(MIN_W, dpi));
+    let (y, h) = axis(r.y, r.h, dy, edges.top, edges.bottom, scale(MIN_H, dpi));
+    Rect { x, y, w, h }
+}
+
 /// Item layout in a fence body (the part below the title), in pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Grid {
@@ -212,5 +271,34 @@ mod tests {
         assert_eq!(g.insert_index(160, 10), 2); // right half of item 1
         assert_eq!(g.insert_index(200, 150), 4); // empty space after the last item
         assert_eq!(g.insert_index(-20, -20), 0);
+    }
+
+    #[test]
+    fn zones_of_a_fence() {
+        let z = |x, y| zone(x, y, 320, 220, 96, true, false);
+        assert_eq!(z(1, 100), Zone::Edge(Edges { left: true, ..Default::default() }));
+        assert_eq!(z(318, 218), Zone::Edge(Edges { right: true, bottom: true, ..Default::default() }));
+        assert_eq!(z(15, 14), Zone::Back);
+        assert_eq!(z(305, 14), Zone::Arrow);
+        assert_eq!(z(150, 14), Zone::Title);
+        assert_eq!(z(150, 100), Zone::Body);
+        assert_eq!(zone(15, 14, 320, 220, 96, false, false), Zone::Title);
+    }
+
+    #[test]
+    fn rolled_up_fence_resizes_only_sideways() {
+        assert_eq!(zone(150, 27, 320, 28, 96, false, true), Zone::Title);
+        assert_eq!(zone(150, 0, 320, 28, 96, false, true), Zone::Title);
+        assert_eq!(zone(0, 27, 320, 28, 96, false, true), Zone::Edge(Edges { left: true, ..Default::default() }));
+    }
+
+    #[test]
+    fn resizing_stops_at_the_minimum_and_keeps_the_other_edge() {
+        let r = Rect { x: 100, y: 100, w: 320, h: 220 };
+        let left_top = Edges { left: true, top: true, ..Default::default() };
+        assert_eq!(resize(r, left_top, 900, 900, 96), Rect { x: 300, y: 200, w: 120, h: 120 });
+        let right = Edges { right: true, ..Default::default() };
+        assert_eq!(resize(r, right, 10, 50, 96), Rect { x: 100, y: 100, w: 330, h: 220 });
+        assert_eq!(resize(r, right, -900, 0, 144).w, 180);
     }
 }

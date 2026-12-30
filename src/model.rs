@@ -66,6 +66,26 @@ impl Settings {
 }
 
 impl FenceKind {
+    /// Removes the link only. False if it was not there.
+    pub fn remove_item(&mut self, target: &str) -> bool {
+        let FenceKind::Shortcuts { items } = self else { return false };
+        let before = items.len();
+        items.retain(|i| i.target != target);
+        items.len() != before
+    }
+
+    /// Moves an item to an insert position counted before the move, as `Grid::insert_index` gives.
+    pub fn move_item(&mut self, from: usize, to: usize) -> bool {
+        let FenceKind::Shortcuts { items } = self else { return false };
+        // Just before or just after itself is where it already is.
+        if from >= items.len() || to > items.len() || to == from || to == from + 1 {
+            return false;
+        }
+        let item = items.remove(from);
+        items.insert(if to > from { to - 1 } else { to }, item);
+        true
+    }
+
     /// Adds a link. False when it is already there (ignoring case) or this is a portal.
     pub fn add_item(&mut self, item: ItemRef) -> bool {
         let FenceKind::Shortcuts { items } = self else { return false };
@@ -117,5 +137,28 @@ mod tests {
         assert_eq!(s.next_id(), 1);
         s.fences = vec![fence(7), fence(1)];
         assert_eq!(s.next_id(), 8);
+    }
+
+    #[test]
+    fn removes_only_the_named_link() {
+        let mut k = FenceKind::Shortcuts { items: vec![item("a"), item("b")] };
+        assert!(k.remove_item("a"));
+        assert!(!k.remove_item("a"));
+        assert_eq!(k, FenceKind::Shortcuts { items: vec![item("b")] });
+    }
+
+    #[test]
+    fn moves_items_both_ways() {
+        let order = |from, to| {
+            let mut k = FenceKind::Shortcuts { items: vec![item("a"), item("b"), item("c")] };
+            let moved = k.move_item(from, to);
+            let FenceKind::Shortcuts { items } = k else { unreachable!() };
+            (moved, items.into_iter().map(|i| i.target).collect::<String>())
+        };
+        assert_eq!(order(0, 3), (true, "bca".into()));
+        assert_eq!(order(2, 0), (true, "cab".into()));
+        assert_eq!(order(1, 1), (false, "abc".into()));
+        assert_eq!(order(1, 2), (false, "abc".into()));
+        assert_eq!(order(9, 0), (false, "abc".into()));
     }
 }

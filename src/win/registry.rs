@@ -1,0 +1,198 @@
+//! The real registry, and restarting Explorer.
+
+use super::{desktop, wide};
+use crate::classic_menu::ClsidStore;
+use std::io;
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::RestartManager::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
+
+const CLSIDS: &str = r"Software\Classes\CLSID";
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_NAME: &str = "Paddock";
+
+/// Class entries below a key of the current user.
+pub struct HkcuClsids {
+    root: String,
+}
+
+impl Default for HkcuClsids {
+    fn default() -> Self {
+        HkcuClsids { root: CLSIDS.into() }
+    }
+}
+
+struct Key(HKEY);
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
+fn check(e: WIN32_ERROR) -> io::Result<()> {
+    if e == ERROR_SUCCESS { Ok(()) } else { Err(io::Error::from_raw_os_error(e.0 as i32)) }
+}
+
+fn open(path: &str, access: REG_SAM_FLAGS) -> io::Result<Key> {
+    let mut h = HKEY::default();
+    check(unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), None, access, &mut h) })?;
+    Ok(Key(h))
+}
+
+fn create(path: &str) -> io::Result<Key> {
+    let mut h = HKEY::default();
+    check(unsafe {
+        RegCreateKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), None, None, REG_OPTION_NON_VOLATILE, KEY_WRITE, None, &mut h, None)
+    })?;
+    Ok(Key(h))
+}
+
+fn set_text(key: &Key, name: Option<&str>, value: &str) -> io::Result<()> {
+    let bytes: Vec<u8> = wide(value).iter().flat_map(|c| c.to_le_bytes()).collect();
+    let name = name.map(HSTRING::from);
+    let name = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
+    check(unsafe { RegSetValueExW(key.0, name, None, REG_SZ, Some(&bytes)) })
+}
+
+/// Deletes a key that has no subkeys. Not there is fine.
+fn delete(path: &str) -> io::Result<()> {
+    match unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(path)) } {
+        ERROR_FILE_NOT_FOUND => Ok(()),
+        e => check(e),
+    }
+}
+
+/// No subkeys and no values.
+fn is_empty(path: &str) -> bool {
+    let Ok(key) = open(path, KEY_READ) else { return false };
+    let (mut subkeys, mut values) = (1, 1);
+    let ok = unsafe {
+        RegQueryInfoKeyW(key.0, None, None, None, Some(&mut subkeys), None, None, Some(&mut values), None, None, None, None)
+    };
+    ok == ERROR_SUCCESS && subkeys == 0 && values == 0
+}
+
+impl ClsidStore for HkcuClsids {
+    fn exists(&self, clsid: &str) -> bool {
+        open(&format!(r"{}\{clsid}\InprocServer32", self.root), KEY_READ).is_ok()
+    }
+
+    fn add(&mut self, clsid: &str) -> io::Result<()> {
+        set_text(&create(&format!(r"{}\{clsid}\InprocServer32", self.root))?, None, "")
+    }
+
+    fn remove(&mut self, clsid: &str) -> io::Result<()> {
+        let class = format!(r"{}\{clsid}", self.root);
+        delete(&format!(r"{class}\InprocServer32"))?;
+        if is_empty(&class) { delete(&class) } else { Ok(()) }
+    }
+}
+
+pub fn autostart() -> bool {
+    let Ok(key) = open(RUN, KEY_READ) else { return false };
+    unsafe { RegQueryValueExW(key.0, &HSTRING::from(RUN_NAME), None, None, None, None) == ERROR_SUCCESS }
+}
+
+pub fn set_autostart(on: bool) -> io::Result<()> {
+    if on {
+        let exe = std::env::current_exe()?;
+        return set_text(&create(RUN)?, Some(RUN_NAME), &format!("\"{}\"", exe.display()));
+    }
+    match unsafe { RegDeleteValueW(open(RUN, KEY_WRITE)?.0, &HSTRING::from(RUN_NAME)) } {
+        ERROR_FILE_NOT_FOUND => Ok(()),
+        e => check(e),
+    }
+}
+
+/// Asks Explorer to close properly and starts it again. Takes seconds: not for the UI thread.
+pub fn restart_explorer() -> io::Result<()> {
+    let d = desktop::find_desktop().ok_or(io::ErrorKind::NotFound)?;
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(d.host, Some(&mut pid));
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
+        let (mut start, mut a, mut b, mut c) = Default::default();
+        let times = GetProcessTimes(process, &mut start, &mut a, &mut b, &mut c);
+        let _ = CloseHandle(process);
+        times?;
+        let mut session = 0;
+        let mut name = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+        check(RmStartSession(&mut session, None, PWSTR(name.as_mut_ptr())))?;
+        let app = RM_UNIQUE_PROCESS { dwProcessId: pid, ProcessStartTime: start };
+        let mut result = check(RmRegisterResources(session, None, Some(&[app]), None));
+        if result.is_ok() {
+            result = check(RmShutdown(session, 0, None));
+            let restarted = check(RmRestart(session, None, None));
+            result = result.and(restarted);
+        }
+        let _ = RmEndSession(session);
+        // Whatever happened, never leave the user without a taskbar.
+        for _ in 0..20 {
+            if !GetShellWindow().is_invalid() {
+                return result;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        std::process::Command::new("explorer.exe").spawn()?;
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "{00000000-0000-0000-0000-00000000F3CE}";
+
+    /// Its own key, away from the real class entries, and gone afterwards.
+    struct Scratch(HkcuClsids);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            Scratch(HkcuClsids { root: format!(r"Software\PaddockTest-{}-{name}", std::process::id()) })
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(&self.0.root));
+            }
+        }
+    }
+
+    #[test]
+    fn add_then_remove_leaves_nothing() {
+        let mut s = Scratch::new("a");
+        assert!(!s.0.exists(ID));
+        s.0.add(ID).unwrap();
+        assert!(s.0.exists(ID));
+        // The empty default value has to be there: that is what turns the new menu off.
+        let key = open(&format!(r"{}\{ID}\InprocServer32", s.0.root), KEY_READ).unwrap();
+        assert_eq!(unsafe { RegQueryValueExW(key.0, None, None, None, None, None) }, ERROR_SUCCESS);
+        drop(key);
+        s.0.remove(ID).unwrap();
+        assert!(is_empty(&s.0.root));
+    }
+
+    #[test]
+    fn remove_keeps_a_class_with_other_content() {
+        let mut s = Scratch::new("b");
+        s.0.add(ID).unwrap();
+        set_text(&create(&format!(r"{}\{ID}", s.0.root)).unwrap(), Some("mine"), "x").unwrap();
+        s.0.remove(ID).unwrap();
+        assert!(!s.0.exists(ID));
+        assert!(open(&format!(r"{}\{ID}", s.0.root), KEY_READ).is_ok());
+    }
+
+    #[test]
+    fn removing_what_is_not_there_is_fine() {
+        assert!(Scratch::new("c").0.remove(ID).is_ok());
+    }
+}

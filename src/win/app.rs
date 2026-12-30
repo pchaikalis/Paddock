@@ -1,0 +1,1211 @@
+//! Owns all state and routes events. Anything that runs its own message loop (menus, message
+//! boxes) must happen while the state is not borrowed: those are the free functions.
+
+use super::fence_window::{self as fw, Drag, FenceWin, PortalView, Rename, cursor, message_cursor, rect_of};
+use super::paint::{self, FenceView, ItemView};
+use super::tray::{self, Command, Tray};
+use super::watcher::Watcher;
+use super::worker::{self, Done, IconJob, Outbox};
+use super::{Bitmap, Notify, WM_DONE, WM_DOUBLE_CLICK, WM_TRAY, WM_WATCH, desktop, drop_target, helper, mouse, registry, wide};
+use crate::classic_menu;
+use crate::desktop_state::DesktopState;
+use crate::items::{MenuMode, MenuResult};
+use crate::layout::{self, Grid, Monitor, Rect, TITLE_H, Zone, scale};
+use crate::model::{Fence, FenceKind, ItemRef, Placement, Settings};
+use crate::portal::display_name;
+use crate::store::{self, Loaded};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{HDC, InvalidateRect};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{OleInitialize, RevokeDragDrop};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, Result, w};
+
+/// Monitors, work area or scaling changed.
+const WM_REFRESH: u32 = WM_APP + 4;
+/// Explorer has started again.
+const WM_EXPLORER: u32 = WM_APP + 5;
+
+const T_SAVE: usize = 1;
+const T_RECHECK: usize = 2;
+const T_DESKTOP: usize = 3;
+const T_REFRESH: usize = 4;
+const T_LOADING: usize = 5;
+const T_RETRY: usize = 6;
+
+const MAX_ICONS: usize = 128;
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static MAIN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    static RECHECK_MS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Runs `f` with the app state. None if it is in use, or the app is starting or ending.
+pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+pub fn refresh_later() {
+    unsafe {
+        let _ = PostMessageW(Some(MAIN.get()), WM_REFRESH, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn timer(id: usize, ms: u32) {
+    unsafe {
+        SetTimer(Some(MAIN.get()), id, ms, None);
+    }
+}
+
+fn stop_timer(id: usize) {
+    unsafe {
+        let _ = KillTimer(Some(MAIN.get()), id);
+    }
+}
+
+fn message(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    let text = wide(text);
+    unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Paddock"), style | MB_SETFOREGROUND) }
+}
+
+struct Icon {
+    bitmap: Option<Bitmap>,
+    used: u64,
+}
+
+pub struct App {
+    main: HWND,
+    dir: PathBuf,
+    settings: Settings,
+    tray: Tray,
+    fences: Vec<FenceWin>,
+    monitors: Vec<Monitor>,
+    state: DesktopState,
+    /// The desktop has been found at least once, so `state` is real.
+    attached: bool,
+    done: Receiver<Done>,
+    out: Outbox,
+    icon_jobs: Sender<IconJob>,
+    icons: HashMap<(String, i32), Icon>,
+    /// Icons asked for and not yet here.
+    asked: HashSet<(String, i32)>,
+    clock: u64,
+    missing: HashSet<String>,
+    save_failed: bool,
+}
+
+pub fn run() -> Result<()> {
+    unsafe {
+        let _mutex = CreateMutexW(None, false, w!(r"Local\Paddock"))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return Ok(());
+        }
+        let dir = store::settings_dir();
+        let (settings, backup) = match store::load(&dir) {
+            Ok(Loaded::Ok(s)) => (s, None),
+            Ok(Loaded::Fresh) => (Settings::default(), None),
+            Ok(Loaded::Recovered { backup }) => (Settings::default(), Some(backup)),
+            Err(e) => {
+                // Starting empty would overwrite the user's fences at the next save.
+                message(&format!("Paddock could not read its settings and will not start.\n\n{e}"), MB_ICONERROR);
+                return Ok(());
+            }
+        };
+        OleInitialize(None)?;
+        std::panic::set_hook(Box::new(|_| {
+            desktop::restore_icons();
+        }));
+        let main = create_main()?;
+        MAIN.set(main);
+        fw::register_class()?;
+        let (tx, done) = channel();
+        let out = Outbox { tx, notify: Notify::new(main) };
+        let mut app = App {
+            main,
+            dir,
+            tray: Tray::new(main),
+            fences: Vec::new(),
+            monitors: desktop::monitors(),
+            state: DesktopState::startup(true, settings.icons_hidden_by_us, settings.replace_desktop_icons),
+            attached: false,
+            done,
+            icon_jobs: worker::start_icons(out.clone()),
+            out,
+            icons: HashMap::new(),
+            asked: HashSet::new(),
+            clock: 0,
+            missing: HashSet::new(),
+            save_failed: false,
+            settings,
+        };
+        if let Some(b) = backup {
+            let name = b.file_name().unwrap_or_default().to_string_lossy();
+            app.tray.notify(&format!("The settings file was damaged, so Paddock started empty. The old file was kept as {name}."));
+        }
+        for id in app.settings.fences.iter().map(|f| f.id).collect::<Vec<_>>() {
+            app.open_window(id);
+        }
+        app.attach();
+        app.check_missing(None);
+        APP.set(Some(app));
+
+        mouse::start(Notify::new(main));
+        SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
+}
+
+/// Hidden, but a normal top-level window: message-only windows get no broadcasts.
+fn create_main() -> Result<HWND> {
+    unsafe {
+        TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+        let inst = GetModuleHandleW(None)?;
+        let class = WNDCLASSW { lpfnWndProc: Some(main_proc), hInstance: inst.into(), lpszClassName: w!("PaddockMain"), ..Default::default() };
+        RegisterClassW(&class);
+        CreateWindowExW(WS_EX_TOOLWINDOW, w!("PaddockMain"), w!("Paddock"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None)
+    }
+}
+
+unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    recheck_order();
+}
+
+/// Now, and at 150, 300, 600 and 1200 ms: Windows can reorder well after the event.
+fn recheck_order() {
+    restack();
+    RECHECK_MS.set(150);
+    timer(T_RECHECK, 150);
+}
+
+fn restack() {
+    let shown = with(|a| if a.state.hidden { Vec::new() } else { a.fences.iter().map(|f| f.hwnd).collect() });
+    if let Some(shown) = shown.filter(|s| !s.is_empty()) {
+        desktop::restack(&shown);
+    }
+}
+
+unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_DOUBLE_CLICK => {
+                with(App::toggle_hidden);
+                return LRESULT(0);
+            }
+            WM_TIMER => {
+                on_timer(wp.0);
+                return LRESULT(0);
+            }
+            WM_DONE => {
+                // One at a time, so nothing is held while a result is handled.
+                while let Some(Some(d)) = with(|a| a.done.try_recv().ok()) {
+                    on_done(d);
+                }
+                return LRESULT(0);
+            }
+            WM_WATCH => {
+                with(|a| a.folder_changed(wp.0 as u64, lp.0 != 0));
+                return LRESULT(0);
+            }
+            WM_TRAY => {
+                if matches!(lp.0 as u32, WM_RBUTTONUP | WM_LBUTTONUP) {
+                    tray_menu();
+                }
+                return LRESULT(0);
+            }
+            // These can arrive while the state is in use, so they queue behind it.
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => refresh_later(),
+            WM_REFRESH => {
+                with(App::refresh);
+                // Windows may still be moving things around.
+                timer(T_REFRESH, 1000);
+                return LRESULT(0);
+            }
+            WM_EXPLORER => {
+                with(|a| {
+                    a.tray.add();
+                    a.attach();
+                });
+                recheck_order();
+                return LRESULT(0);
+            }
+            WM_CLOSE => {
+                quit();
+                return LRESULT(0);
+            }
+            WM_ENDSESSION if wp.0 != 0 => {
+                with(App::wind_down);
+            }
+            WM_DESTROY => PostQuitMessage(0),
+            m if m != 0 && m == TASKBAR_CREATED.get() => {
+                let _ = PostMessageW(Some(h), WM_EXPLORER, WPARAM(0), LPARAM(0));
+            }
+            _ => {}
+        }
+        DefWindowProcW(h, msg, wp, lp)
+    }
+}
+
+fn on_timer(id: usize) {
+    if id != T_RETRY && id != T_RECHECK && id != T_DESKTOP {
+        stop_timer(id);
+    }
+    match id {
+        T_SAVE => {
+            with(App::save_now);
+        }
+        T_RECHECK => {
+            restack();
+            let next = RECHECK_MS.get() * 2;
+            RECHECK_MS.set(next);
+            if next <= 1200 { timer(T_RECHECK, next) } else { stop_timer(T_RECHECK) }
+        }
+        T_DESKTOP => {
+            with(App::attach);
+            recheck_order();
+        }
+        T_REFRESH => {
+            with(App::refresh);
+        }
+        T_LOADING => {
+            with(App::show_loading);
+        }
+        T_RETRY => {
+            with(App::retry_portals);
+        }
+        _ => {}
+    }
+}
+
+fn on_done(d: Done) {
+    match d {
+        Done::Picked(Some(path)) => {
+            with(|a| a.new_portal(path));
+        }
+        Done::ItemMenu { fence, target, result } => match result {
+            MenuResult::RemoveFromFence => {
+                with(|a| a.remove_item(fence, &target));
+            }
+            MenuResult::Rename => rename_file(fence, &target),
+            MenuResult::Failed => {
+                with(|a| a.check_missing(Some(target)));
+            }
+            MenuResult::Done => {}
+        },
+        d => {
+            with(|a| a.on_done(d));
+        }
+    }
+}
+
+fn quit() {
+    with(App::wind_down);
+    // Out of the state first: dropping it closes windows, which send messages.
+    let app = APP.with(|a| a.borrow_mut().take());
+    if let Some(app) = app {
+        for f in &app.fences {
+            unsafe {
+                let _ = RevokeDragDrop(f.hwnd);
+                let _ = DestroyWindow(f.hwnd);
+            }
+        }
+        let main = app.main;
+        drop(app);
+        unsafe {
+            let _ = DestroyWindow(main);
+        }
+    }
+}
+
+// ---- Menus ----
+
+fn tray_menu() {
+    let checks = |a: &mut App| tray::Checks {
+        hidden: a.state.hidden,
+        classic_menu: classic_menu::is_on(&registry::HkcuClsids::default()),
+        replace_icons: a.state.replace,
+        start_with_windows: registry::autostart(),
+    };
+    let Some(c) = with(checks) else { return };
+    match tray::menu(MAIN.get(), &c) {
+        Some(Command::NewFence) => {
+            with(App::new_fence);
+        }
+        Some(Command::NewPortal) => {
+            with(|a| a.out.run(|| Done::Picked(helper::pick_folder())));
+        }
+        Some(Command::HideShow) => {
+            with(App::toggle_hidden);
+        }
+        Some(Command::ReplaceIcons) => {
+            with(App::toggle_replace);
+        }
+        Some(Command::StartWithWindows) => {
+            if let Err(e) = registry::set_autostart(!c.start_with_windows) {
+                message(&format!("This setting could not be changed.\n\n{e}"), MB_ICONWARNING);
+            }
+        }
+        Some(Command::ClassicMenu) => switch_classic_menu(!c.classic_menu),
+        Some(Command::Exit) => quit(),
+        None => {}
+    }
+}
+
+fn switch_classic_menu(on: bool) {
+    let result = with(|a| {
+        let mut keys = registry::HkcuClsids::default();
+        let added = &mut a.settings.classic_menu_keys_added;
+        let had = added.len();
+        let r = if on { classic_menu::turn_on(&mut keys, added) } else { classic_menu::turn_off(&mut keys, added) };
+        let changed = had != added.len();
+        a.save_now();
+        (r, changed, classic_menu::is_on(&keys))
+    });
+    let Some((result, changed, now_on)) = result else { return };
+    if let Err(e) = result {
+        message(&format!("The right-click menu could not be changed.\n\n{e}"), MB_ICONWARNING);
+        return;
+    }
+    if !on && now_on {
+        message("The classic menu stays on, because its registry keys were not made by Paddock. They were left alone.", MB_ICONINFORMATION);
+    }
+    if !on && !changed {
+        return;
+    }
+    let ask = "Windows Explorer must restart to apply this. Open folder windows will close. Restart now?\n\nChoose No to apply it the next time you sign in.";
+    if message(ask, MB_YESNO | MB_ICONQUESTION) == IDYES {
+        std::thread::spawn(|| {
+            if let Err(e) = registry::restart_explorer() {
+                message(&format!("Explorer could not be restarted. The change applies the next time you sign in.\n\n{e}"), MB_ICONWARNING);
+            }
+        });
+    }
+}
+
+pub fn right_click(id: u64, at: (i32, i32)) {
+    let Some((zone, item)) = with(|a| (a.zone_at(id, at.0, at.1), a.item_at(id, at.0, at.1))) else { return };
+    match (zone, item) {
+        (Some(Zone::Body), Some(target)) => item_menu(id, target),
+        _ => fence_menu(id),
+    }
+}
+
+fn item_menu(id: u64, target: String) {
+    let Some((portal, missing)) = with(|a| (a.is_portal(id), a.missing.contains(&target))) else { return };
+    if missing && !portal {
+        if tray::popup(MAIN.get(), &[Some((1, "Remove from fence", false))]) == 1 {
+            with(|a| a.remove_item(id, &target));
+        }
+        return;
+    }
+    let mode = if portal { MenuMode::Portal } else { MenuMode::Shortcut };
+    let (x, y) = cursor();
+    with(|a| {
+        a.out.run(move || {
+            let result = helper::show_menu(mode, x, y, &target);
+            Done::ItemMenu { fence: id, target, result }
+        })
+    });
+}
+
+fn fence_menu(id: u64) {
+    const RENAME: usize = 1;
+    const ROLL: usize = 2;
+    const DELETE: usize = 3;
+    let Some(rolled) = with(|a| a.fence(id).is_some_and(|f| f.rolled_up)) else { return };
+    let roll = if rolled { "Unroll" } else { "Roll up" };
+    match tray::popup(MAIN.get(), &[Some((RENAME, "Rename", false)), Some((ROLL, roll, false)), None, Some((DELETE, "Delete fence", false))]) {
+        RENAME => {
+            let Some(Some((r, dpi, title))) = with(|a| a.title_box(id)) else { return };
+            let all = title.encode_utf16().count();
+            ask_name(r, dpi, title, all, Rename::Fence(id));
+        }
+        ROLL => {
+            with(|a| a.toggle_roll(id));
+        }
+        DELETE if message("Delete this fence? Your files are not affected.", MB_YESNO | MB_ICONQUESTION) == IDYES => {
+            with(|a| a.delete_fence(id));
+        }
+        _ => {}
+    }
+}
+
+fn rename_file(id: u64, target: &str) {
+    let Some(Some((r, dpi))) = with(|a| a.label_box(id, target)) else { return };
+    let path = PathBuf::from(target);
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    // Like Explorer: select the name without its ending.
+    let stem = if path.is_dir() { None } else { path.file_stem().map(|s| s.to_string_lossy().encode_utf16().count()) };
+    let select = stem.unwrap_or(name.encode_utf16().count());
+    ask_name(r, dpi, name, select, Rename::File(path));
+}
+
+fn ask_name(r: Rect, dpi: u32, name: String, select: usize, what: Rename) {
+    with(|a| {
+        a.out.run(move || {
+            let text = helper::ask_name(r, dpi, &name, select);
+            Done::Typed { what, text }
+        })
+    });
+}
+
+// ---- State ----
+
+impl App {
+    fn fence(&self, id: u64) -> Option<&Fence> {
+        self.settings.fences.iter().find(|f| f.id == id)
+    }
+
+    pub fn fence_mut(&mut self, id: u64) -> Option<&mut Fence> {
+        self.settings.fences.iter_mut().find(|f| f.id == id)
+    }
+
+    fn win(&self, id: u64) -> Option<&FenceWin> {
+        self.fences.iter().find(|f| f.id == id)
+    }
+
+    fn win_mut(&mut self, id: u64) -> Option<&mut FenceWin> {
+        self.fences.iter_mut().find(|f| f.id == id)
+    }
+
+    fn is_portal(&self, id: u64) -> bool {
+        self.win(id).is_some_and(|f| f.portal.is_some())
+    }
+
+    pub fn save_soon(&mut self) {
+        timer(T_SAVE, 500);
+    }
+
+    fn save_now(&mut self) -> bool {
+        stop_timer(T_SAVE);
+        match store::save(&self.dir, &self.settings) {
+            Ok(()) => {
+                self.save_failed = false;
+                true
+            }
+            Err(e) => {
+                if !std::mem::replace(&mut self.save_failed, true) {
+                    self.tray.notify(&format!("Your changes could not be saved: {e}"));
+                }
+                false
+            }
+        }
+    }
+
+    fn redraw(&self, id: u64) {
+        if let Some(f) = self.win(id) {
+            unsafe {
+                let _ = InvalidateRect(Some(f.hwnd), None, false);
+            }
+        }
+    }
+
+    // ---- The desktop ----
+
+    fn attach(&mut self) {
+        let Some(d) = desktop::find_desktop() else {
+            // Explorer is still starting.
+            timer(T_DESKTOP, 1000);
+            return;
+        };
+        stop_timer(T_DESKTOP);
+        if !self.attached {
+            self.attached = true;
+            let s = &self.settings;
+            self.state = DesktopState::startup(desktop::icons_visible(&d), s.icons_hidden_by_us, s.replace_desktop_icons);
+        }
+        for f in &self.fences {
+            desktop::attach(f.hwnd, &d);
+        }
+        self.apply_visibility();
+    }
+
+    /// Makes the desktop look as `state` says.
+    fn apply_visibility(&mut self) {
+        if !self.attached {
+            return;
+        }
+        if self.state.icons_were_visible
+            && let Some(d) = desktop::find_desktop()
+        {
+            if self.state.icons_visible() {
+                self.show_icons(&d);
+            } else if self.settings.icons_hidden_by_us || self.mark_hidden() {
+                desktop::note_icons_hidden(true);
+                desktop::set_icons_visible(&d, false);
+            } else {
+                // Without the mark a crash could leave the icons hidden, so do not hide them.
+                self.state.hidden = false;
+                self.state.replace = false;
+                self.settings.replace_desktop_icons = false;
+            }
+        }
+        let show = self.state.fences_visible();
+        for f in &self.fences {
+            unsafe {
+                let _ = ShowWindow(f.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
+        if show {
+            desktop::restack(&self.fences.iter().map(|f| f.hwnd).collect::<Vec<_>>());
+        }
+    }
+
+    fn mark_hidden(&mut self) -> bool {
+        self.settings.icons_hidden_by_us = true;
+        if !self.save_now() {
+            self.settings.icons_hidden_by_us = false;
+        }
+        self.settings.icons_hidden_by_us
+    }
+
+    fn show_icons(&mut self, d: &desktop::Desktop) {
+        if desktop::set_icons_visible(d, true) {
+            desktop::note_icons_hidden(false);
+            if self.settings.icons_hidden_by_us {
+                self.settings.icons_hidden_by_us = false;
+                self.save_now();
+            }
+        }
+    }
+
+    /// The user may have switched the icons off or on in Explorer's own menu since the start.
+    fn look_at_icons(&mut self) {
+        if !self.state.hidden
+            && !self.state.replace
+            && let Some(d) = desktop::find_desktop()
+        {
+            self.state.icons_were_visible = desktop::icons_visible(&d);
+        }
+    }
+
+    fn toggle_hidden(&mut self) {
+        self.look_at_icons();
+        self.state.hidden = !self.state.hidden;
+        self.apply_visibility();
+    }
+
+    fn toggle_replace(&mut self) {
+        self.look_at_icons();
+        self.state.replace = !self.state.replace;
+        self.settings.replace_desktop_icons = self.state.replace;
+        self.apply_visibility();
+        self.save_now();
+    }
+
+    /// Before exit or sign-out: put the icons back and save.
+    fn wind_down(&mut self) {
+        if desktop::restore_icons() {
+            self.settings.icons_hidden_by_us = false;
+        }
+        self.save_now();
+    }
+
+    // ---- Fences ----
+
+    fn placed(&self, f: &Fence) -> Rect {
+        let mut p = f.placement.clone();
+        if f.rolled_up {
+            p.h = TITLE_H;
+        }
+        layout::resolve(&p, &self.monitors)
+    }
+
+    fn open_window(&mut self, id: u64) {
+        let Some(f) = self.fence(id) else { return };
+        let portal = match &f.kind {
+            FenceKind::Portal { root } => Some(PortalView::new(root.into())),
+            FenceKind::Shortcuts { .. } => None,
+        };
+        let Ok(hwnd) = fw::create(id, self.placed(f)) else { return };
+        let dropped = |id, items| {
+            with(|a| a.add_items(id, items));
+        };
+        let _ = drop_target::register(hwnd, portal.is_none(), id, dropped);
+        let is_portal = portal.is_some();
+        self.fences.push(FenceWin { id, hwnd, scroll: 0, hover: None, marker: None, drag: None, portal });
+        if is_portal {
+            self.open_folder(id);
+        }
+    }
+
+    fn add_fence(&mut self, title: String, kind: FenceKind) {
+        let id = self.settings.next_id();
+        let (x, y) = cursor();
+        let Some(m) = self.monitors.iter().find(|m| m.work.contains(x, y)).or(self.monitors.first()) else { return };
+        // Each new one a little lower, so they do not hide each other.
+        let step = 24 * (self.settings.fences.len() as i32 % 8);
+        let placement = Placement { monitor: m.id.clone(), x: 80 + step, y: 80 + step, w: 320, h: 220 };
+        self.settings.fences.push(Fence { id, title, placement, rolled_up: false, kind });
+        self.state.hidden = false;
+        self.open_window(id);
+        self.attach();
+        self.save_soon();
+    }
+
+    fn new_fence(&mut self) {
+        self.add_fence("New fence".into(), FenceKind::Shortcuts { items: Vec::new() });
+    }
+
+    fn new_portal(&mut self, root: PathBuf) {
+        // A whole drive has no name of its own.
+        let title = root.file_name().unwrap_or(root.as_os_str()).to_string_lossy().into_owned();
+        self.add_fence(title, FenceKind::Portal { root: root.to_string_lossy().into_owned() });
+    }
+
+    fn delete_fence(&mut self, id: u64) {
+        self.settings.fences.retain(|f| f.id != id);
+        if let Some(i) = self.fences.iter().position(|f| f.id == id) {
+            let f = self.fences.remove(i);
+            unsafe {
+                let _ = RevokeDragDrop(f.hwnd);
+                let _ = DestroyWindow(f.hwnd);
+            }
+        }
+        self.save_soon();
+    }
+
+    fn toggle_roll(&mut self, id: u64) {
+        let Some(f) = self.fence_mut(id) else { return };
+        f.rolled_up = !f.rolled_up;
+        self.place(id);
+        self.save_soon();
+    }
+
+    /// Moves the window to where the settings say it belongs.
+    fn place(&mut self, id: u64) {
+        let (Some(f), Some(win)) = (self.fence(id), self.win(id)) else { return };
+        if win.drag.is_some() {
+            return;
+        }
+        let (r, h) = (self.placed(f), win.hwnd);
+        unsafe {
+            let _ = SetWindowPos(h, None, r.x, r.y, r.w, r.h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+        self.clamp_scroll(id);
+        self.redraw(id);
+    }
+
+    /// Stored placements stay as they are: a fence returns when its monitor does.
+    fn refresh(&mut self) {
+        let monitors = desktop::monitors();
+        if monitors.is_empty() {
+            return;
+        }
+        self.monitors = monitors;
+        for id in self.fences.iter().map(|f| f.id).collect::<Vec<_>>() {
+            self.place(id);
+        }
+    }
+
+    fn renamed(&mut self, what: Rename, text: &str) {
+        match what {
+            Rename::Fence(id) => {
+                if let Some(f) = self.fence_mut(id) {
+                    f.title = text.into();
+                    self.redraw(id);
+                    self.save_soon();
+                }
+            }
+            Rename::File(path) => {
+                if path.file_name().is_some_and(|n| n != text) {
+                    let (path, text) = (path.to_string_lossy().into_owned(), text.to_string());
+                    self.out.run(move || Done::Renamed { ok: helper::rename(&path, &text) });
+                }
+            }
+        }
+    }
+
+    fn title_box(&self, id: u64) -> Option<(Rect, u32, String)> {
+        let (f, win) = (self.fence(id)?, self.win(id)?);
+        let (r, dpi) = (rect_of(win.hwnd), self.dpi(win));
+        Some((Rect { h: scale(TITLE_H, dpi), ..r }, dpi, f.title.clone()))
+    }
+
+    fn label_box(&self, id: u64, target: &str) -> Option<(Rect, u32)> {
+        let win = self.win(id)?;
+        let (r, dpi) = (rect_of(win.hwnd), self.dpi(win));
+        let grid = self.grid(id)?;
+        let index = (0..grid.count).find(|i| self.target(id, *i).is_some_and(|t| t == target))?;
+        let c = grid.cell(index);
+        let w = scale(200, dpi).max(c.w);
+        let y = r.y + scale(TITLE_H + 56, dpi) + c.y;
+        Some((Rect { x: r.x + c.x + (c.w - w) / 2, y, w, h: scale(24, dpi) }, dpi))
+    }
+
+    // ---- Items ----
+
+    fn dpi(&self, win: &FenceWin) -> u32 {
+        unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(win.hwnd) }.max(96)
+    }
+
+    fn grid(&self, id: u64) -> Option<Grid> {
+        let (f, win) = (self.fence(id)?, self.win(id)?);
+        let (r, dpi) = (rect_of(win.hwnd), self.dpi(win));
+        let count = match (&win.portal, &f.kind) {
+            (Some(p), _) => p.entries.len(),
+            (None, FenceKind::Shortcuts { items }) => items.len(),
+            _ => 0,
+        };
+        Some(Grid { width: r.w, height: (r.h - scale(TITLE_H, dpi)).max(0), count, scroll: win.scroll, dpi })
+    }
+
+    fn target(&self, id: u64, index: usize) -> Option<String> {
+        let (f, win) = (self.fence(id)?, self.win(id)?);
+        match (&win.portal, &f.kind) {
+            (Some(p), _) => Some(p.dir.join(&p.entries.get(index)?.name).to_string_lossy().into_owned()),
+            (None, FenceKind::Shortcuts { items }) => items.get(index).map(|i| i.target.clone()),
+            _ => None,
+        }
+    }
+
+    fn index_at(&self, id: u64, x: i32, y: i32) -> Option<usize> {
+        if self.zone_at(id, x, y)? != Zone::Body {
+            return None;
+        }
+        let grid = self.grid(id)?;
+        grid.hit(x, y - scale(TITLE_H, grid.dpi))
+    }
+
+    fn item_at(&self, id: u64, x: i32, y: i32) -> Option<String> {
+        self.target(id, self.index_at(id, x, y)?)
+    }
+
+    fn add_items(&mut self, id: u64, items: Vec<ItemRef>) {
+        let Some(f) = self.fence_mut(id) else { return };
+        for i in items {
+            f.kind.add_item(i);
+        }
+        self.redraw(id);
+        self.save_soon();
+    }
+
+    fn remove_item(&mut self, id: u64, target: &str) {
+        let Some(f) = self.fence_mut(id) else { return };
+        if f.kind.remove_item(target) {
+            self.clamp_scroll(id);
+            self.redraw(id);
+            self.save_soon();
+        }
+    }
+
+    /// All shortcut items, or just one.
+    fn check_missing(&self, only: Option<String>) {
+        let targets: Vec<String> = match only {
+            Some(t) => vec![t],
+            None => self.settings.fences.iter().flat_map(|f| match &f.kind {
+                FenceKind::Shortcuts { items } => items.iter().map(|i| i.target.clone()).collect(),
+                FenceKind::Portal { .. } => Vec::new(),
+            }).collect(),
+        };
+        if !targets.is_empty() {
+            self.out.run(|| Done::Missing { targets: targets.into_iter().map(|t| { let m = worker::is_missing(&t); (t, m) }).collect() });
+        }
+    }
+
+    pub fn paint(&mut self, id: u64, dc: HDC) {
+        let Some(grid) = self.grid(id) else { return };
+        let px = scale(layout::ICON, grid.dpi);
+        self.clock += 1;
+        let clock = self.clock;
+        let rolled_up = self.fence(id).is_some_and(|f| f.rolled_up);
+        let visible = if rolled_up { 0..0 } else { grid.visible() };
+        let keys: Vec<(String, i32)> = visible.clone().filter_map(|i| Some((self.target(id, i)?, px))).collect();
+        let mut wanted = Vec::new();
+        for k in &keys {
+            match self.icons.get_mut(k) {
+                Some(icon) => icon.used = clock,
+                None if self.asked.insert(k.clone()) => wanted.push(k.0.clone()),
+                None => {}
+            }
+        }
+        if !wanted.is_empty() {
+            let _ = self.icon_jobs.send(IconJob { targets: wanted, px });
+        }
+        let (Some(f), Some(win)) = (self.fence(id), self.win(id)) else { return };
+        let label = |i: usize| match (&win.portal, &f.kind) {
+            (Some(p), _) => display_name(&p.entries[i].name),
+            (None, FenceKind::Shortcuts { items }) => items[i].label.as_str(),
+            _ => "",
+        };
+        let items = visible.clone().zip(&keys).map(|(i, k)| ItemView {
+            label: label(i),
+            icon: self.icons.get(k).and_then(|i| i.bitmap.as_ref()),
+            missing: win.portal.is_none() && self.missing.contains(&k.0),
+        });
+        let mut title = f.title.clone();
+        let (mut back, mut text) = (false, None);
+        if let Some(p) = &win.portal {
+            back = !p.nav.at_root();
+            if back {
+                title = p.nav.current().file_name().unwrap_or_default().to_string_lossy().into_owned();
+            }
+            if p.slow {
+                title += " \u{2013} Loading...";
+            }
+            if p.unavailable {
+                text = Some("Folder unavailable");
+            } else if p.entries.is_empty() && !p.waiting {
+                text = Some("This folder is empty");
+            }
+        } else if grid.count == 0 {
+            text = Some("Drop programs, files or folders here");
+        }
+        let view = FenceView {
+            title: &title,
+            back,
+            rolled_up,
+            items: items.collect(),
+            first: visible.start,
+            grid,
+            hover: win.hover,
+            marker: win.marker,
+            message: text,
+        };
+        let r = rect_of(win.hwnd);
+        paint::paint_fence(dc, r.w, r.h, &view);
+    }
+
+    /// Lets go of the icons unused for longest, but never of one that is on screen.
+    fn trim_icons(&mut self) {
+        if self.icons.len() <= MAX_ICONS {
+            return;
+        }
+        let shown: HashSet<String> = self.fences.iter().filter_map(|f| {
+            let grid = self.grid(f.id)?;
+            Some(grid.visible().filter_map(|i| self.target(f.id, i)).collect::<Vec<_>>())
+        }).flatten().collect();
+        let mut old: Vec<_> = self.icons.iter().filter(|(k, _)| !shown.contains(&k.0)).map(|(k, i)| (i.used, k.clone())).collect();
+        old.sort();
+        for (_, k) in old.into_iter().take(self.icons.len() - MAX_ICONS) {
+            self.icons.remove(&k);
+        }
+    }
+
+    fn on_done(&mut self, d: Done) {
+        match d {
+            Done::Icon { target, px, bitmap } => {
+                let key = (target, px);
+                self.asked.remove(&key);
+                self.icons.insert(key, Icon { bitmap, used: self.clock });
+                self.trim_icons();
+                self.redraw_all();
+            }
+            Done::Missing { targets } => {
+                for (t, missing) in targets {
+                    // A file that is back needs its real icon again.
+                    if missing { self.missing.insert(t) } else { self.missing.remove(&t) && { self.icons.retain(|k, _| k.0 != t); true } };
+                }
+                self.redraw_all();
+            }
+            Done::Listed { fence, generation, result } => self.listed(fence, generation, result),
+            Done::Opened { target, ok } => {
+                if !ok || self.missing.contains(&target) {
+                    self.check_missing(Some(target));
+                }
+            }
+            Done::Renamed { ok } => {
+                if !ok {
+                    self.tray.notify("The file could not be renamed.");
+                }
+            }
+            Done::Typed { what, text } => {
+                if let Some(text) = text {
+                    self.renamed(what, &text);
+                }
+            }
+            Done::Picked(_) | Done::ItemMenu { .. } => {}
+        }
+    }
+
+    fn redraw_all(&self) {
+        self.fences.iter().for_each(|f| self.redraw(f.id));
+    }
+
+    // ---- Mouse ----
+
+    pub fn zone_at(&self, id: u64, x: i32, y: i32) -> Option<Zone> {
+        let (f, win) = (self.fence(id)?, self.win(id)?);
+        let r = rect_of(win.hwnd);
+        let back = win.portal.as_ref().is_some_and(|p| !p.nav.at_root());
+        Some(layout::zone(x, y, r.w, r.h, self.dpi(win), back, f.rolled_up))
+    }
+
+    pub fn mouse_down(&mut self, id: u64, (x, y): (i32, i32)) {
+        let Some(zone) = self.zone_at(id, x, y) else { return };
+        let index = self.index_at(id, x, y);
+        let is_portal = self.is_portal(id);
+        let start = message_cursor();
+        let Some(win) = self.win_mut(id) else { return };
+        let from = rect_of(win.hwnd);
+        win.drag = match zone {
+            Zone::Edge(edges) => Some(Drag::Size { start, from, edges }),
+            Zone::Title => Some(Drag::Move { start, from }),
+            Zone::Body if !is_portal => index.map(|index| Drag::Item { start, index, moving: false }),
+            _ => None,
+        };
+        match zone {
+            Zone::Arrow => self.toggle_roll(id),
+            Zone::Back => self.go_back(id),
+            _ => {}
+        }
+    }
+
+    pub fn mouse_move(&mut self, id: u64, (x, y): (i32, i32)) {
+        let hover = self.index_at(id, x, y);
+        let Some(grid) = self.grid(id) else { return };
+        let now = message_cursor();
+        let Some(win) = self.win_mut(id) else { return };
+        let delta = |start: (i32, i32)| (now.0 - start.0, now.1 - start.1);
+        let (hwnd, drag) = (win.hwnd, win.drag);
+        let to = match drag {
+            Some(Drag::Move { start, from }) => {
+                let (dx, dy) = delta(start);
+                Rect { x: from.x + dx, y: from.y + dy, ..from }
+            }
+            Some(Drag::Size { start, from, edges }) => {
+                let (dx, dy) = delta(start);
+                let r = layout::resize(from, edges, dx, dy, grid.dpi);
+                // Rolled up, the height is not the user's choice.
+                if edges.top || edges.bottom { r } else { Rect { h: from.h, ..r } }
+            }
+            Some(Drag::Item { start, index, moving }) => {
+                if moving || fw::is_drag(start, now, grid.dpi) {
+                    let inside = x >= 0 && x < grid.width && y >= 0 && y < grid.height + scale(TITLE_H, grid.dpi);
+                    let marker = inside.then(|| grid.insert_index(x, y - scale(TITLE_H, grid.dpi)));
+                    win.drag = Some(Drag::Item { start, index, moving: true });
+                    if win.marker != marker {
+                        win.marker = marker;
+                        self.redraw(id);
+                    }
+                }
+                return;
+            }
+            None => {
+                self.set_hover(id, hover);
+                return;
+            }
+        };
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, to.x, to.y, to.w, to.h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+        self.clamp_scroll(id);
+    }
+
+    pub fn mouse_up(&mut self, id: u64, at: (i32, i32)) {
+        self.mouse_move(id, at);
+        self.finish_drag(id);
+    }
+
+    fn finish_drag(&mut self, id: u64) {
+        let Some(win) = self.win_mut(id) else { return };
+        let to = win.marker.take();
+        match win.drag.take() {
+            Some(Drag::Item { index, moving: true, .. }) => {
+                if let (Some(to), Some(f)) = (to, self.fence_mut(id))
+                    && f.kind.move_item(index, to)
+                {
+                    self.save_soon();
+                }
+                self.redraw(id);
+            }
+            Some(Drag::Move { from, .. }) => self.moved(id, from, false),
+            Some(Drag::Size { from, .. }) => self.moved(id, from, true),
+            _ => {}
+        }
+    }
+
+    /// Another window took the mouse: keep what was done so far.
+    pub fn drag_lost(&mut self, id: u64) {
+        if let Some(win) = self.win_mut(id) {
+            if matches!(win.drag, Some(Drag::Item { .. })) {
+                win.drag = None;
+            }
+            self.finish_drag(id);
+            self.redraw(id);
+        }
+    }
+
+    fn moved(&mut self, id: u64, from: Rect, sized: bool) {
+        let Some(win) = self.win(id) else { return };
+        let r = rect_of(win.hwnd);
+        if r == from {
+            return;
+        }
+        let new = layout::capture(r, &self.monitors);
+        let Some(f) = self.fence_mut(id) else { return };
+        let old = &f.placement;
+        // A move keeps the size, also between monitors with different scaling.
+        let (w, h) = match (sized, f.rolled_up) {
+            (false, _) => (old.w, old.h),
+            (true, true) => (new.w, old.h),
+            (true, false) => (new.w, new.h),
+        };
+        f.placement = Placement { w, h, ..new };
+        self.place(id);
+        self.save_soon();
+    }
+
+    pub fn double_click(&mut self, id: u64, (x, y): (i32, i32)) {
+        match self.zone_at(id, x, y) {
+            Some(Zone::Title) => self.toggle_roll(id),
+            // Quick clicks on these are just more clicks.
+            Some(Zone::Arrow) => self.toggle_roll(id),
+            Some(Zone::Back) => self.go_back(id),
+            Some(Zone::Body) => {
+                let Some(index) = self.index_at(id, x, y) else { return };
+                let Some(target) = self.target(id, index) else { return };
+                if let Some(p) = self.win_mut(id).and_then(|w| w.portal.as_mut())
+                    && p.entries[index].is_dir
+                {
+                    // A click on the old contents while the next folder loads would mix them up.
+                    if p.dir == p.nav.current() {
+                        let name = p.entries[index].name.clone();
+                        p.nav.enter(&name);
+                        self.open_folder(id);
+                    }
+                    return;
+                }
+                self.out.run(move || {
+                    let ok = helper::open_item(&target);
+                    Done::Opened { target, ok }
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub fn set_hover(&mut self, id: u64, hover: Option<usize>) {
+        let Some(win) = self.win_mut(id) else { return };
+        if win.hover != hover {
+            if win.hover.is_none() {
+                fw::track_leave(win.hwnd);
+            }
+            win.hover = hover;
+            self.redraw(id);
+        }
+    }
+
+    pub fn wheel(&mut self, id: u64, delta: i32) {
+        if self.fence(id).is_none_or(|f| f.rolled_up) {
+            return;
+        }
+        let Some(grid) = self.grid(id) else { return };
+        let Some(win) = self.win_mut(id) else { return };
+        win.scroll -= delta * scale(layout::CELL_H, grid.dpi) / 120;
+        win.hover = None;
+        self.clamp_scroll(id);
+        self.redraw(id);
+    }
+
+    fn clamp_scroll(&mut self, id: u64) {
+        if self.fence(id).is_some_and(|f| f.rolled_up) {
+            return;
+        }
+        let Some(max) = self.grid(id).map(|g| g.max_scroll()) else { return };
+        if let Some(win) = self.win_mut(id) {
+            win.scroll = win.scroll.clamp(0, max);
+        }
+    }
+
+    // ---- Portals ----
+
+    /// Starts on the portal's current folder. The watcher reports when it is ready, and that
+    /// report asks for the listing, so no change can slip in between.
+    fn open_folder(&mut self, id: u64) {
+        let notify = self.out.notify;
+        let Some(p) = self.win_mut(id).and_then(|w| w.portal.as_mut()) else { return };
+        p.nav.refresh();
+        p.listing = false;
+        p.dirty = false;
+        p.waiting = true;
+        p.watcher = Watcher::start(p.nav.current(), id, notify);
+        if p.watcher.is_none() {
+            self.folder_changed(id, true);
+        }
+        timer(T_LOADING, 300);
+        self.redraw(id);
+    }
+
+    fn go_back(&mut self, id: u64) {
+        if self.win_mut(id).and_then(|w| w.portal.as_mut()).and_then(|p| p.nav.back()).is_some() {
+            self.open_folder(id);
+        }
+    }
+
+    fn folder_changed(&mut self, id: u64, watch_ended: bool) {
+        let out = self.out.clone();
+        let Some(p) = self.win_mut(id).and_then(|w| w.portal.as_mut()) else { return };
+        if watch_ended {
+            p.watcher = None;
+            timer(T_RETRY, 30_000);
+        }
+        if p.listing {
+            p.dirty = true;
+            return;
+        }
+        p.listing = true;
+        let (generation, dir) = (p.nav.refresh(), p.nav.current().to_path_buf());
+        out.run(move || Done::Listed { fence: id, generation, result: worker::list_dir(&dir) });
+    }
+
+    fn listed(&mut self, id: u64, generation: u64, result: std::io::Result<Vec<crate::portal::Entry>>) {
+        let Some(win) = self.win_mut(id) else { return };
+        let Some(p) = win.portal.as_mut() else { return };
+        if !p.nav.accepts(generation) {
+            return;
+        }
+        if p.dir != p.nav.current() {
+            p.dir = p.nav.current().to_path_buf();
+            win.scroll = 0;
+        }
+        p.listing = false;
+        p.waiting = false;
+        p.slow = false;
+        p.unavailable = result.is_err();
+        p.entries = result.unwrap_or_default();
+        win.hover = None;
+        if p.unavailable {
+            timer(T_RETRY, 30_000);
+        }
+        if std::mem::take(&mut p.dirty) {
+            self.folder_changed(id, false);
+        }
+        self.clamp_scroll(id);
+        self.redraw(id);
+    }
+
+    fn show_loading(&mut self) {
+        for p in self.fences.iter_mut().filter_map(|f| f.portal.as_mut()) {
+            p.slow = p.waiting;
+        }
+        self.redraw_all();
+    }
+
+    fn retry_portals(&mut self) {
+        let lost = |f: &FenceWin| f.portal.as_ref().is_some_and(|p| p.watcher.is_none() || p.unavailable);
+        let ids: Vec<u64> = self.fences.iter().filter(|f| lost(f)).map(|f| f.id).collect();
+        if ids.is_empty() {
+            stop_timer(T_RETRY);
+        }
+        for id in ids {
+            // One still waiting for an answer is not asked again.
+            if self.win(id).and_then(|w| w.portal.as_ref()).is_some_and(|p| !p.listing) {
+                self.open_folder(id);
+            }
+        }
+    }
+}

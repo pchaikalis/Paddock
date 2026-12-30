@@ -25,6 +25,14 @@ pub fn sort_entries(v: &mut Vec<Entry>) {
     v.extend(keyed.into_iter().map(|(_, e)| e));
 }
 
+/// The name to show: like Explorer, without the ending of a shortcut.
+pub fn display_name(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, end)) if !stem.is_empty() && ["lnk", "url"].iter().any(|e| e.eq_ignore_ascii_case(end)) => stem,
+        _ => name,
+    }
+}
+
 /// The folder a portal shows. Each change gets a new generation, so a slow listing that
 /// arrives late can be recognised and dropped.
 #[derive(Debug)]
@@ -115,5 +123,14 @@ mod tests {
         ];
         sort_entries(&mut v);
         assert_eq!(v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["b", "file2.txt", "file10.txt"]);
+    }
+
+    #[test]
+    fn hides_only_shortcut_endings() {
+        assert_eq!(display_name("Έγγραφο.LNK"), "Έγγραφο");
+        assert_eq!(display_name("site.url"), "site");
+        assert_eq!(display_name("a.pdf"), "a.pdf");
+        assert_eq!(display_name(".lnk"), ".lnk");
+        assert_eq!(display_name("αβ"), "αβ");
     }
 }

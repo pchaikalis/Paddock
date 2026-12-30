@@ -1,0 +1,301 @@
+//! Work done in a short-lived second copy of this program. Icons, menus and dialogs load other
+//! companies' code into the process; there it cannot crash or bloat the app.
+
+use super::{drop_target, editor, item_menu, new_dib};
+use crate::items::{self, IconSource, MenuMode, icon_source, is_file_path};
+use crate::layout::Rect;
+use std::ffi::{OsStr, OsString};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Ole::OleInitialize;
+use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, PCWSTR, Result};
+
+const ICONS: &str = "--icons";
+const OPEN: &str = "--open";
+const RENAME: &str = "--rename";
+const PICK: &str = "--pick-folder";
+const MENU: &str = "--item-menu";
+const EDIT: &str = "--edit";
+
+type Icon = Option<(u32, Vec<u8>)>;
+
+// ---- In the app ----
+
+fn command<S: AsRef<OsStr>>(args: &[S]) -> io::Result<Command> {
+    let mut c = Command::new(std::env::current_exe()?);
+    c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    Ok(c)
+}
+
+/// Starts a helper that may show windows, and lets it come to the front.
+fn start(mut c: Command) -> io::Result<Child> {
+    let child = c.spawn()?;
+    unsafe {
+        let _ = AllowSetForegroundWindow(child.id());
+    }
+    Ok(child)
+}
+
+fn exit_code<S: AsRef<OsStr>>(args: &[S]) -> io::Result<u32> {
+    Ok(start(command(args)?)?.wait()?.code().unwrap_or(-1) as u32)
+}
+
+/// These wait for the helper, so they are for worker threads.
+pub fn open_item(target: &str) -> bool {
+    exit_code(&[OPEN, target]).is_ok_and(|c| c == 0)
+}
+
+pub fn rename(target: &str, new_name: &str) -> bool {
+    exit_code(&[RENAME, target, new_name]).is_ok_and(|c| c == 0)
+}
+
+/// What the helper prints. None if it prints nothing.
+fn answer(mut c: Command) -> Option<String> {
+    c.stdout(Stdio::piped());
+    let out = start(c).ok()?.wait_with_output().ok()?;
+    String::from_utf8(out.stdout).ok().filter(|s| !s.is_empty())
+}
+
+pub fn pick_folder() -> Option<PathBuf> {
+    answer(command(&[PICK]).ok()?).map(PathBuf::from)
+}
+
+/// Shows a text box at `r` and returns what was typed, or None if it was cancelled.
+pub fn ask_name(r: Rect, dpi: u32, text: &str, select: usize) -> Option<String> {
+    let n = |v: i32| v.to_string();
+    answer(command(&[EDIT, &n(r.x), &n(r.y), &n(r.w), &n(r.h), &dpi.to_string(), &select.to_string(), text]).ok()?)
+}
+
+pub fn show_menu(mode: MenuMode, x: i32, y: i32, target: &str) -> items::MenuResult {
+    let mode = if mode == MenuMode::Portal { "portal" } else { "shortcut" };
+    match exit_code(&[MENU, mode, &x.to_string(), &y.to_string(), target]) {
+        Ok(c) => items::MenuResult::from_code(c),
+        Err(_) => items::MenuResult::Failed,
+    }
+}
+
+/// A helper that answers one icon request after another.
+pub struct IconHelper {
+    child: Child,
+    ask: ChildStdin,
+    answer: BufReader<ChildStdout>,
+}
+
+impl IconHelper {
+    pub fn start() -> io::Result<IconHelper> {
+        let mut child = command(&[ICONS])?.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        let (Some(ask), Some(answer)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        };
+        Ok(IconHelper { child, ask, answer: BufReader::new(answer) })
+    }
+
+    pub fn load(&mut self, target: &str, px: i32) -> io::Result<Icon> {
+        writeln!(self.ask, "{px}\t{target}")?;
+        items::read_icon(&mut self.answer)
+    }
+}
+
+impl Drop for IconHelper {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// ---- In the helper ----
+
+/// Does the job named by the arguments. None: these are not helper arguments.
+pub fn run(args: &[OsString]) -> Option<u32> {
+    let text = |i: usize| args.get(i).map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+    let kind = text(0);
+    if ![ICONS, OPEN, RENAME, PICK, MENU, EDIT].contains(&kind.as_str()) {
+        return None;
+    }
+    unsafe {
+        let _ = OleInitialize(None);
+    }
+    let code = |r: Result<()>| if r.is_ok() { 0 } else { 1 };
+    Some(match kind.as_str() {
+        ICONS => serve_icons(),
+        OPEN => code(shell_open(&text(1))),
+        RENAME => code(shell_rename(&text(1), &text(2))),
+        PICK => code(shell_pick()),
+        EDIT => {
+            let n = |i: usize| text(i).parse::<i32>().unwrap_or(0);
+            let r = Rect { x: n(1), y: n(2), w: n(3), h: n(4) };
+            code(editor::edit(r, n(5).max(96) as u32, &text(7), n(6).max(0) as usize).map(|t| print(&t.unwrap_or_default())))
+        }
+        _ => {
+            let mode = if text(1) == "portal" { MenuMode::Portal } else { MenuMode::Shortcut };
+            let (x, y) = (text(2).parse().unwrap_or(0), text(3).parse().unwrap_or(0));
+            item_menu::helper_main(mode, x, y, &text(4)).code()
+        }
+    })
+}
+
+fn serve_icons() -> u32 {
+    let mut out = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let Some((px, target)) = line.split_once('\t') else { break };
+        let icon = load_icon(target, px.parse().unwrap_or(48));
+        if items::write_icon(&mut out, icon.as_ref().map(|(px, b)| (*px, b.as_slice()))).is_err() {
+            break;
+        }
+    }
+    0
+}
+
+fn load_icon(target: &str, px: i32) -> Icon {
+    let mut attributes = 0;
+    if is_file_path(target) {
+        match std::fs::symlink_metadata(target) {
+            Ok(m) => attributes = m.file_attributes(),
+            Err(_) => return extension_icon(target, 0, px),
+        }
+    }
+    match icon_source(attributes) {
+        IconSource::Item => item_icon(target, px).or_else(|| extension_icon(target, attributes, px)),
+        IconSource::ExtensionOnly => extension_icon(target, attributes, px),
+    }
+}
+
+fn item_icon(target: &str, px: i32) -> Icon {
+    unsafe {
+        let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(target), None).ok()?;
+        let bmp = item.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY).ok()?;
+        let icon = pixels(bmp, px);
+        let _ = DeleteObject(bmp.into());
+        icon
+    }
+}
+
+/// Uses only the name, so nothing is read from the file itself.
+fn extension_icon(target: &str, attributes: u32, px: i32) -> Icon {
+    let name = Path::new(target).file_name().unwrap_or(OsStr::new(target));
+    let kind = if attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
+    unsafe {
+        let mut info = SHFILEINFOW::default();
+        let flags = SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES;
+        if SHGetFileInfoW(&HSTRING::from(name), kind, Some(&mut info), size_of::<SHFILEINFOW>() as u32, flags) == 0 {
+            return None;
+        }
+        let list: IImageList = SHGetImageList(SHIL_EXTRALARGE as i32).ok()?;
+        let icon = list.GetIcon(info.iIcon, ILD_TRANSPARENT.0).ok()?;
+        let result = new_dib(px, px).and_then(|(bmp, _)| {
+            let dc = CreateCompatibleDC(None);
+            let old = SelectObject(dc, bmp.into());
+            let drawn = DrawIconEx(dc, 0, 0, icon, px, px, 0, None, DI_NORMAL);
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            let result = drawn.ok().and_then(|_| pixels(bmp, px));
+            let _ = DeleteObject(bmp.into());
+            result
+        });
+        let _ = DestroyIcon(icon);
+        result
+    }
+}
+
+/// The bitmap's pixels, centred on a px * px square when it is smaller.
+fn pixels(bmp: HBITMAP, px: i32) -> Icon {
+    unsafe {
+        let mut info = BITMAP::default();
+        if GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut info as *mut _ as *mut _)) == 0 {
+            return None;
+        }
+        let (w, h) = (info.bmWidth, info.bmHeight.abs());
+        if !(1..=1024).contains(&w) || !(1..=1024).contains(&h) {
+            return None;
+        }
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        let mut head = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dc = CreateCompatibleDC(None);
+        let lines = GetDIBits(dc, bmp, 0, h as u32, Some(src.as_mut_ptr() as *mut _), &mut head, DIB_RGB_COLORS);
+        let _ = DeleteDC(dc);
+        if lines == 0 {
+            return None;
+        }
+        items::premultiply(&mut src);
+        let mut out = vec![0u8; (px * px * 4) as usize];
+        let (dx, dy) = ((px - w) / 2, (px - h) / 2);
+        for y in 0..h {
+            for x in 0..w {
+                let (tx, ty) = (x + dx, y + dy);
+                if (0..px).contains(&tx) && (0..px).contains(&ty) {
+                    let (from, to) = (((y * w + x) * 4) as usize, ((ty * px + tx) * 4) as usize);
+                    out[to..to + 4].copy_from_slice(&src[from..from + 4]);
+                }
+            }
+        }
+        Some((px as u32, out))
+    }
+}
+
+fn shell_open(target: &str) -> Result<()> {
+    unsafe {
+        let mut pidl = std::ptr::null_mut();
+        SHParseDisplayName(&HSTRING::from(target), None, &mut pidl, 0, None)?;
+        // Programs expect to start in their own folder. A shortcut brings its own.
+        let is_link = target.to_lowercase().ends_with(".lnk");
+        let dir = Path::new(target).parent().filter(|_| is_file_path(target) && !is_link).map(HSTRING::from);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_IDLIST | SEE_MASK_NOASYNC,
+            lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+            nShow: SW_SHOWNORMAL.0,
+            lpIDList: pidl as *mut _,
+            ..Default::default()
+        };
+        let result = ShellExecuteExW(&mut info);
+        CoTaskMemFree(Some(pidl as *const _));
+        result
+    }
+}
+
+/// Through the shell, so Undo and name conflicts work as in Explorer.
+fn shell_rename(target: &str, new_name: &str) -> Result<()> {
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(target), None)?;
+        let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        op.SetOperationFlags(FOF_ALLOWUNDO | FOFX_ADDUNDORECORD)?;
+        op.RenameItem(&item, &HSTRING::from(new_name), None)?;
+        op.PerformOperations()
+    }
+}
+
+fn print(text: &str) {
+    let _ = io::stdout().write_all(text.as_bytes());
+    let _ = io::stdout().flush();
+}
+
+fn shell_pick() -> Result<()> {
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
+        dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+        dialog.Show(None)?;
+        let path = drop_target::name(&dialog.GetResult()?, SIGDN_FILESYSPATH)?;
+        print(&path);
+        Ok(())
+    }
+}

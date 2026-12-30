@@ -1,5 +1,7 @@
 //! Small rules about items: which icon is safe to load, and what an item's menu may offer.
 
+use std::io::{self, Read, Write};
+
 /// Where to get an icon from.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum IconSource {
@@ -24,6 +26,45 @@ pub fn icon_source(attributes: u32) -> IconSource {
 pub fn is_file_path(target: &str) -> bool {
     let b = target.as_bytes();
     target.starts_with(r"\\") || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\')
+}
+
+/// One icon on its way from the helper process: its size, then px * px BGRA pixels. 0 is "none".
+pub fn write_icon(out: &mut impl Write, icon: Option<(u32, &[u8])>) -> io::Result<()> {
+    let (px, bgra) = icon.unwrap_or((0, &[]));
+    out.write_all(&px.to_le_bytes())?;
+    out.write_all(bgra)?;
+    out.flush()
+}
+
+/// Refuses sizes no icon has, so a confused helper cannot make this app reserve huge memory.
+pub fn read_icon(from: &mut impl Read) -> io::Result<Option<(u32, Vec<u8>)>> {
+    const LARGEST: u32 = 512;
+    let mut px = [0; 4];
+    from.read_exact(&mut px)?;
+    let px = u32::from_le_bytes(px);
+    if px == 0 {
+        return Ok(None);
+    }
+    if px > LARGEST {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bgra = vec![0; (px * px * 4) as usize];
+    from.read_exact(&mut bgra)?;
+    Ok(Some((px, bgra)))
+}
+
+/// Prepares BGRA pixels for drawing. The shell gives icons with plain alpha, but not always;
+/// a colour brighter than its alpha gives it away. Very old icons have no alpha: they are solid.
+pub fn premultiply(bgra: &mut [u8]) {
+    let pixels = || bgra.chunks_exact(4);
+    if pixels().all(|p| p[3] == 0) {
+        bgra.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+    } else if pixels().any(|p| p[..3].iter().any(|c| *c > p[3])) {
+        for p in bgra.chunks_exact_mut(4) {
+            let alpha = p[3] as u32;
+            p[..3].iter_mut().for_each(|c| *c = ((*c as u32 * alpha + 127) / 255) as u8);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -113,5 +154,37 @@ mod tests {
         }
         assert_eq!(MenuResult::from_code(3), MenuResult::Failed);
         assert_eq!(MenuResult::from_code(0xC000_0005), MenuResult::Failed);
+    }
+
+    #[test]
+    fn icons_survive_the_trip() {
+        let mut pipe = Vec::new();
+        write_icon(&mut pipe, Some((2, &[7; 16]))).unwrap();
+        write_icon(&mut pipe, None).unwrap();
+        let mut r = pipe.as_slice();
+        assert_eq!(read_icon(&mut r).unwrap(), Some((2, vec![7; 16])));
+        assert_eq!(read_icon(&mut r).unwrap(), None);
+        assert!(read_icon(&mut r).is_err()); // the helper is gone
+    }
+
+    #[test]
+    fn absurd_icon_size_is_refused() {
+        assert!(read_icon(&mut [0xFF; 64].as_slice()).is_err());
+    }
+
+    #[test]
+    fn plain_alpha_is_premultiplied_once() {
+        let mut p = [200, 100, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0];
+        premultiply(&mut p);
+        assert_eq!(p, [100, 50, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0]);
+        premultiply(&mut p);
+        assert_eq!(p[..4], [100, 50, 0, 128]);
+    }
+
+    #[test]
+    fn icon_without_alpha_is_solid() {
+        let mut p = [1, 2, 3, 0, 4, 5, 6, 0];
+        premultiply(&mut p);
+        assert_eq!(p, [1, 2, 3, 255, 4, 5, 6, 255]);
     }
 }

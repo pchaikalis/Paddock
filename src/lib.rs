@@ -7,5 +7,6 @@ pub mod items;
 pub mod layout;
 pub mod model;
 pub mod portal;
+pub mod presence;
 pub mod store;
 pub mod win;

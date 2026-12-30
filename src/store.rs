@@ -31,7 +31,8 @@ pub fn load(dir: &Path) -> io::Result<Loaded> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Loaded::Fresh),
         Err(e) => return Err(e),
     };
-    if let Ok(s) = serde_json::from_slice(&bytes) {
+    if let Ok(mut s) = serde_json::from_slice::<Settings>(&bytes) {
+        s.clamp();
         return Ok(Loaded::Ok(s));
     }
     let backup = (1..)
@@ -93,6 +94,13 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         fs::write(d.path().join(FILE), r#"{"version":1,"fences":[]}"#).unwrap();
         assert!(matches!(load(d.path()).unwrap(), Loaded::Ok(got) if got == Settings::default()));
+    }
+
+    #[test]
+    fn loaded_settings_are_within_limits() {
+        let d = tempfile::tempdir().unwrap();
+        save(d.path(), &Settings { auto_hide_secs: 0, ..Default::default() }).unwrap();
+        assert!(matches!(load(d.path()).unwrap(), Loaded::Ok(got) if got.auto_hide_secs == 1));
     }
 
     #[test]

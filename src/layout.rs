@@ -10,6 +10,8 @@ pub const CELL_H: i32 = 92;
 pub const ICON: i32 = 48;
 pub const MIN_W: i32 = 120;
 pub const MIN_H: i32 = 120;
+/// How close to the bottom of the screen a fence attaches to it.
+pub const SNAP: i32 = 16;
 
 /// Pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -55,14 +57,45 @@ pub fn resolve(p: &Placement, monitors: &[Monitor]) -> Rect {
     }
 }
 
-/// The placement for a pixel rectangle, on the monitor it overlaps most.
-pub fn capture(r: Rect, monitors: &[Monitor]) -> Placement {
-    let overlap = |m: &Monitor| {
+/// Where a fence is shown: rolled up only its title bar, and at the bottom of the screen if it is
+/// attached there.
+pub fn stand(p: &Placement, rolled_up: bool, at_bottom: bool, monitors: &[Monitor]) -> Rect {
+    let h = if rolled_up { TITLE_H } else { p.h };
+    let r = resolve(&Placement { h, ..p.clone() }, monitors);
+    match nearest(r, monitors).filter(|_| at_bottom) {
+        Some(m) => Rect { y: m.work.y + m.work.h - r.h, ..r },
+        None => r,
+    }
+}
+
+/// Whether a fence let go here belongs to the bottom of the screen.
+pub fn reaches_bottom(r: Rect, monitors: &[Monitor]) -> bool {
+    nearest(r, monitors).is_some_and(|m| r.y + r.h >= m.work.y + m.work.h - scale(SNAP, m.dpi))
+}
+
+/// How far from the top of a window of height `h` the title bar is, and the items.
+pub fn title_top(h: i32, dpi: u32, at_bottom: bool) -> i32 {
+    if at_bottom { (h - scale(TITLE_H, dpi)).max(0) } else { 0 }
+}
+
+pub fn body_top(dpi: u32, at_bottom: bool) -> i32 {
+    if at_bottom { 0 } else { scale(TITLE_H, dpi) }
+}
+
+/// The monitor a rectangle overlaps most. One that is only over a taskbar overlaps none.
+fn nearest(r: Rect, monitors: &[Monitor]) -> Option<&Monitor> {
+    let key = |m: &&Monitor| {
         let w = (r.x + r.w).min(m.work.x + m.work.w) - r.x.max(m.work.x);
         let h = (r.y + r.h).min(m.work.y + m.work.h) - r.y.max(m.work.y);
-        w.max(0) as i64 * h.max(0) as i64
+        let away = w.min(0) as i64 + h.min(0) as i64;
+        (w.max(0) as i64 * h.max(0) as i64, away, m.primary)
     };
-    let Some(m) = monitors.iter().max_by_key(|m| (overlap(m), m.primary)) else {
+    monitors.iter().max_by_key(key)
+}
+
+/// The placement for a pixel rectangle, on the monitor it overlaps most.
+pub fn capture(r: Rect, monitors: &[Monitor]) -> Placement {
+    let Some(m) = nearest(r, monitors) else {
         return Placement { monitor: String::new(), x: r.x, y: r.y, w: r.w, h: r.h };
     };
     let unscale = |v: i32| (v as f64 * 96.0 / m.dpi as f64).round() as i32;
@@ -94,20 +127,21 @@ pub enum Zone {
     Body,
 }
 
-/// `w` and `h` are the window size in pixels. A rolled-up fence resizes only sideways.
+/// `w` and `h` are the window size in pixels. A rolled-up fence resizes only sideways,
+/// and one attached to the bottom keeps its lower edge.
 #[allow(clippy::too_many_arguments)]
-pub fn zone(x: i32, y: i32, w: i32, h: i32, dpi: u32, back: bool, rolled_up: bool, arrow: bool) -> Zone {
+pub fn zone(x: i32, y: i32, w: i32, h: i32, dpi: u32, back: bool, rolled_up: bool, arrow: bool, at_bottom: bool) -> Zone {
     let grip = scale(5, dpi);
     let edges = Edges {
         left: x < grip,
         top: y < grip && !rolled_up,
         right: x >= w - grip,
-        bottom: y >= h - grip && !rolled_up,
+        bottom: y >= h - grip && !rolled_up && !at_bottom,
     };
     let side = scale(TITLE_H, dpi);
     if edges != Edges::default() {
         Zone::Edge(edges)
-    } else if y >= side {
+    } else if !(0..side).contains(&(y - title_top(h, dpi, at_bottom))) {
         Zone::Body
     } else if back && x < side {
         Zone::Back
@@ -286,20 +320,20 @@ mod tests {
 
     #[test]
     fn zones_of_a_fence() {
-        let z = |x, y| zone(x, y, 320, 220, 96, true, false, true);
+        let z = |x, y| zone(x, y, 320, 220, 96, true, false, true, false);
         assert_eq!(z(1, 100), Zone::Edge(Edges { left: true, ..Default::default() }));
         assert_eq!(z(318, 218), Zone::Edge(Edges { right: true, bottom: true, ..Default::default() }));
         assert_eq!(z(15, 14), Zone::Back);
         assert_eq!(z(305, 14), Zone::Arrow);
         assert_eq!(z(150, 14), Zone::Title);
         assert_eq!(z(150, 100), Zone::Body);
-        assert_eq!(zone(15, 14, 320, 220, 96, false, false, true), Zone::Title);
+        assert_eq!(zone(15, 14, 320, 220, 96, false, false, true, false), Zone::Title);
     }
 
     #[test]
     fn without_an_arrow_its_place_is_title() {
-        assert_eq!(zone(305, 14, 320, 220, 96, false, false, false), Zone::Title);
-        assert_eq!(zone(305, 14, 320, 220, 96, false, false, true), Zone::Arrow);
+        assert_eq!(zone(305, 14, 320, 220, 96, false, false, false, false), Zone::Title);
+        assert_eq!(zone(305, 14, 320, 220, 96, false, false, true, false), Zone::Arrow);
     }
 
     #[test]
@@ -313,9 +347,52 @@ mod tests {
 
     #[test]
     fn rolled_up_fence_resizes_only_sideways() {
-        assert_eq!(zone(150, 27, 320, 28, 96, false, true, true), Zone::Title);
-        assert_eq!(zone(150, 0, 320, 28, 96, false, true, true), Zone::Title);
-        assert_eq!(zone(0, 27, 320, 28, 96, false, true, true), Zone::Edge(Edges { left: true, ..Default::default() }));
+        assert_eq!(zone(150, 27, 320, 28, 96, false, true, true, false), Zone::Title);
+        assert_eq!(zone(150, 0, 320, 28, 96, false, true, true, false), Zone::Title);
+        assert_eq!(zone(0, 27, 320, 28, 96, false, true, true, false), Zone::Edge(Edges { left: true, ..Default::default() }));
+    }
+
+    #[test]
+    fn at_the_bottom_only_the_top_edge_moves() {
+        let p = at("B", 40, 80, 320, 220);
+        let open = stand(&p, false, true, &two());
+        let shut = stand(&p, true, true, &two());
+        assert_eq!(open, Rect { x: -1486, y: 724 - 275, w: 400, h: 275 });
+        assert_eq!(shut, Rect { x: -1486, y: 724 - 35, w: 400, h: 35 });
+        // The title is in the same place on the screen.
+        assert_eq!(open.y + title_top(open.h, 120, true), shut.y + title_top(shut.h, 120, true));
+        assert_eq!(stand(&p, false, false, &two()), resolve(&p, &two()));
+        assert_eq!(stand(&p, true, false, &two()).h, 35);
+    }
+
+    #[test]
+    fn attaches_near_or_below_the_bottom() {
+        let r = |y, h| Rect { x: 100, y, w: 320, h };
+        assert!(reaches_bottom(r(804, 220), &two()));
+        assert!(!reaches_bottom(r(803, 220), &two()));
+        assert!(reaches_bottom(r(1000, 220), &two()));
+        assert!(reaches_bottom(r(1050, 28), &two()));
+        assert!(!reaches_bottom(r(500, 28), &two()));
+        assert!(!reaches_bottom(r(0, 28), &[]));
+    }
+
+    #[test]
+    fn over_a_taskbar_it_stays_on_that_monitor() {
+        let strip = Rect { x: -1000, y: 730, w: 400, h: 35 };
+        assert_eq!(capture(strip, &two()).monitor, "B");
+        assert!(reaches_bottom(strip, &two()));
+    }
+
+    #[test]
+    fn zones_with_the_title_at_the_bottom() {
+        let z = |x, y| zone(x, y, 320, 220, 96, true, false, true, true);
+        assert_eq!(z(150, 14), Zone::Body);
+        assert_eq!(z(150, 191), Zone::Body);
+        assert_eq!((z(150, 192), z(150, 219)), (Zone::Title, Zone::Title));
+        assert_eq!((z(15, 205), z(305, 205)), (Zone::Back, Zone::Arrow));
+        assert_eq!(z(150, 1), Zone::Edge(Edges { top: true, ..Default::default() }));
+        assert_eq!(zone(150, 1, 320, 28, 96, false, true, true, true), Zone::Title);
+        assert_eq!((body_top(96, true), body_top(96, false)), (0, 28));
     }
 
     #[test]

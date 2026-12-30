@@ -21,6 +21,8 @@ showing a folder.*
 - **Double-click the empty desktop** to hide the icons and fences, and again to bring them back.
 - **Auto hide** dims fences while the mouse is elsewhere, after a time you choose.
 - **Auto collapse** shows only a fence's title until you point at it.
+- **Customize** each fence: colors, background opacity and corner radius.
+- **Fences at the bottom of the screen** keep their title at the bottom edge and open upwards.
 - **New fence and New portal** in the desktop's own right-click menu.
 - **Classic right-click menu** switches back to the menu from before Windows 11.
 - **Replace desktop icons** hides the normal icons, so only the fences are left.
@@ -29,7 +31,7 @@ showing a folder.*
 |---|---|
 | Memory | about 3 MB (private) |
 | Processor, idle | close to zero |
-| Program size | about 640 KB, one file |
+| Program size | about 740 KB, one file |
 
 ## Use
 
@@ -61,11 +63,22 @@ Changes apply at once.
 | Auto collapse | Every fence opens when you point at it and closes when you leave. It stays open while its menu, a rename box or a drag is in use. Rolling up by double-click is off meanwhile |
 
 - Move a fence by its title, resize it by its edges, double-click the title to roll it up.
-- Right-click the title to rename or delete the fence. Its desktop items go back to
-  the desktop; nothing else is touched.
+- Drop a fence at the bottom edge of a screen to attach it there: the title stays at the bottom, the
+  items are above it, and it rolls up downwards. Drag it away and it is a normal fence again.
+- Right-click the title to rename, customize or delete the fence. When you delete it, its desktop items
+  go back to the desktop; nothing else is touched.
 - In a shortcut fence, drag items to reorder them. The item menu leaves out Delete, Rename and
   Cut, because they would act on the original. Entries added by other programs are not filtered.
 - In a portal the files are real: Delete and Rename in the item menu act on them.
+
+### Customize a fence
+
+Right-click the title of a fence or portal and choose Customize...
+
+![A portal and its Customize window](docs/images/customize.png)
+
+Changes show at once and are saved. The opacity is only for the background: icons and text stay solid.
+"Use for all fences" copies this look to the others, and "Reset" goes back to the standard look.
 
 ## Build
 

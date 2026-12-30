@@ -1,16 +1,13 @@
 //! Draws a fence with plain GDI.
 
 use super::{Bitmap, new_dib};
-use crate::layout::{self, Grid, ICON, TITLE_H, scale};
+use crate::layout::{Grid, ICON, Rect, TITLE_H, scale};
+use crate::style::{Rgb, Style, blend, coverage, even_out};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::w;
 
-const BACK: COLORREF = COLORREF(0x202020);
-const TITLE: COLORREF = COLORREF(0x2D2D2D);
-const HOVER: COLORREF = COLORREF(0x3C3C3C);
-const DIM: COLORREF = COLORREF(0x909090);
-const TEXT: COLORREF = COLORREF(0xF0F0F0);
 const ACCENT: COLORREF = COLORREF(0xD0A060);
 
 pub struct ItemView<'a> {
@@ -33,10 +30,19 @@ pub struct FenceView<'a> {
     /// Where a dragged item would land.
     pub marker: Option<usize>,
     pub message: Option<&'a str>,
+    pub style: Style,
+    pub at_bottom: bool,
+    /// Where the title bar and the items start, from the top of the window.
+    pub title_top: i32,
+    pub body_top: i32,
 }
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
     RECT { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+pub fn color(c: Rgb) -> COLORREF {
+    COLORREF(u32::from_le_bytes([c[0], c[1], c[2], 0]))
 }
 
 fn fill(dc: HDC, r: RECT, c: COLORREF) {
@@ -67,29 +73,120 @@ pub fn font(dpi: u32) -> HFONT {
     }
 }
 
-pub fn paint_fence(target: HDC, width: i32, height: i32, v: &FenceView) {
-    unsafe {
-        let dc = CreateCompatibleDC(Some(target));
-        let bmp = CreateCompatibleBitmap(target, width, height);
-        let old_bmp = SelectObject(dc, bmp.into());
-        let f = font(v.grid.dpi);
-        let old_font = SelectObject(dc, f.into());
-        SetBkMode(dc, TRANSPARENT);
-        draw(dc, width, height, v);
-        let _ = BitBlt(target, 0, 0, width, height, Some(dc), 0, 0, SRCCOPY);
-        SelectObject(dc, old_font);
-        SelectObject(dc, old_bmp);
-        let _ = DeleteObject(f.into());
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(dc);
+/// A bitmap with its own drawing context.
+struct Layer {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    len: usize,
+}
+
+impl Layer {
+    fn new(w: i32, h: i32) -> Option<Layer> {
+        let (bmp, bits) = new_dib(w, h)?;
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let old = SelectObject(dc, bmp.into());
+            Some(Layer { dc, bmp, old, bits, len: (w * h * 4) as usize })
+        }
+    }
+
+    fn pixels(&mut self) -> &mut [u8] {
+        unsafe {
+            // GDI may still have drawing to finish.
+            let _ = GdiFlush();
+            std::slice::from_raw_parts_mut(self.bits, self.len)
+        }
     }
 }
 
+impl Drop for Layer {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// Draws the fence and puts it on the screen at `r`, position, size and contents in one step.
+/// `strength` is the opacity of the whole, of 255.
+pub fn show(hwnd: HWND, r: Rect, v: &FenceView, strength: u8) {
+    if r.w <= 0 || r.h <= 0 {
+        return;
+    }
+    let (Some(mut black), Some(mut white)) = (Layer::new(r.w, r.h), Layer::new(r.w, r.h)) else { return };
+    unsafe {
+        let f = font(v.grid.dpi);
+        for (l, back) in [(&black, COLORREF(0)), (&white, COLORREF(0xFFFFFF))] {
+            let old = SelectObject(l.dc, f.into());
+            SetBkMode(l.dc, TRANSPARENT);
+            fill(l.dc, rect(0, 0, r.w, r.h), back);
+            draw(l.dc, r.w, r.h, v);
+            SelectObject(l.dc, old);
+        }
+        let _ = DeleteObject(f.into());
+    }
+    finish(black.pixels(), white.pixels(), r.w, r.h, v);
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: strength, AlphaFormat: AC_SRC_ALPHA as u8 };
+    let (at, size, from) = (POINT { x: r.x, y: r.y }, SIZE { cx: r.w, cy: r.h }, POINT::default());
+    unsafe {
+        let _ = UpdateLayeredWindow(hwnd, None, Some(&at), Some(&size), Some(black.dc), Some(&from), COLORREF(0), Some(&blend), ULW_ALPHA);
+    }
+}
+
+/// Turns the two drawings into one with real transparency, in `black`.
+fn finish(black: &mut [u8], white: &[u8], w: i32, h: i32, v: &FenceView) {
+    let (dpi, look) = (v.grid.dpi, v.style);
+    let radius = look.corner(w, h, dpi);
+    let title = v.title_top..v.title_top + scale(TITLE_H, dpi);
+    let hover = v.hover.map(|i| hover_rect(v, i));
+    // Most of a fence is empty, so that pixel is worked out only once for each background.
+    let empty = |c: Rgb| (c, blend(c, look.opacity, [0; 4], [255; 4], 255));
+    let (title_back, hover_back, plain_back) = (empty(look.title), empty(look.hover()), empty(look.back));
+    for y in 0..h {
+        let round = y < radius || y >= h - radius;
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let (back, done) = if title.contains(&y) {
+                title_back
+            } else if hover.is_some_and(|r| r.contains(x, y)) {
+                hover_back
+            } else {
+                plain_back
+            };
+            let inside = if round { coverage(x, y, w, h, radius) } else { 255 };
+            if inside == 255 && black[i..i + 3] == [0; 3] && white[i..i + 3] == [255; 3] {
+                black[i..i + 4].copy_from_slice(&done);
+                continue;
+            }
+            let at = |p: &[u8]| [p[i], p[i + 1], p[i + 2], 0];
+            let (b, w) = even_out(at(black), at(white), look.text);
+            let pixel = blend(back, look.opacity, b, w, inside);
+            black[i..i + 4].copy_from_slice(&pixel);
+        }
+    }
+}
+
+fn hover_rect(v: &FenceView, index: usize) -> Rect {
+    let s = |n| scale(n, v.grid.dpi);
+    let c = v.grid.cell(index);
+    Rect { x: c.x + s(2), y: v.body_top + c.y + s(2), w: c.w - s(4), h: c.h - s(4) }
+}
+
+/// Everything but the backgrounds, which `finish` adds.
 fn draw(dc: HDC, width: i32, height: i32, v: &FenceView) {
     let s = |n| scale(n, v.grid.dpi);
-    let top = s(TITLE_H);
-    fill(dc, rect(0, 0, width, height), BACK);
+    let (top, bar_h) = (v.body_top, s(TITLE_H));
+    let (faint, ink) = (color(v.style.faint()), color(v.style.text));
     if !v.rolled_up {
+        // Scrolled items end where the title begins.
+        unsafe {
+            SaveDC(dc);
+            IntersectClipRect(dc, 0, top, width, top + v.grid.height);
+        }
         for (n, item) in v.items.iter().enumerate() {
             draw_item(dc, v, v.first + n, item, top);
         }
@@ -101,27 +198,31 @@ fn draw(dc: HDC, width: i32, height: i32, v: &FenceView) {
             fill(dc, rect(x, top + y + s(6), s(3), c.h - s(12)), ACCENT);
         }
         if let Some(m) = v.message {
-            let r = rect(s(12), top + s(12), width - s(24), height - top - s(24));
-            text(dc, m, r, DIM, DT_CENTER | DT_WORDBREAK);
+            let r = rect(s(12), top + s(12), width - s(24), height - bar_h - s(24));
+            text(dc, m, r, faint, DT_CENTER | DT_WORDBREAK);
         }
         let max = v.grid.max_scroll();
         if max > 0 {
             let track = v.grid.height;
             let bar = (track * track / (track + max)).max(s(20)).min(track);
-            fill(dc, rect(width - s(4), top + (track - bar) * v.grid.scroll / max, s(3), bar), DIM);
+            fill(dc, rect(width - s(4), top + (track - bar) * v.grid.scroll / max, s(3), bar), faint);
+        }
+        unsafe {
+            let _ = RestoreDC(dc, -1);
         }
     }
-    // The title goes last, so scrolled items disappear under it.
-    fill(dc, rect(0, 0, width, top), TITLE);
-    let side = s(layout::TITLE_H);
+    let side = bar_h;
     let one_line = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
     let left = if v.back { side } else { s(10) };
-    text(dc, v.title, rect(left, 0, width - left - if v.arrow { side } else { s(10) }, top), TEXT, one_line | DT_LEFT);
+    let y = v.title_top;
+    text(dc, v.title, rect(left, y, width - left - if v.arrow { side } else { s(10) }, bar_h), ink, one_line | DT_LEFT);
     if v.arrow {
-        text(dc, if v.rolled_up { "\u{25BE}" } else { "\u{25B4}" }, rect(width - side, 0, side, top), DIM, one_line | DT_CENTER);
+        // Points to where the items appear or go.
+        let up = v.rolled_up == v.at_bottom;
+        text(dc, if up { "\u{25B4}" } else { "\u{25BE}" }, rect(width - side, y, side, bar_h), faint, one_line | DT_CENTER);
     }
     if v.back {
-        text(dc, "\u{2190}", rect(0, 0, side, top), TEXT, one_line | DT_CENTER);
+        text(dc, "\u{2190}", rect(0, y, side, bar_h), ink, one_line | DT_CENTER);
     }
 }
 
@@ -129,9 +230,6 @@ fn draw_item(dc: HDC, v: &FenceView, index: usize, item: &ItemView, top: i32) {
     let s = |n| scale(n, v.grid.dpi);
     let c = v.grid.cell(index);
     let y = top + c.y;
-    if v.hover == Some(index) {
-        fill(dc, rect(c.x + s(2), y + s(2), c.w - s(4), c.h - s(4)), HOVER);
-    }
     let px = s(ICON);
     let (ix, iy) = (c.x + (c.w - px) / 2, y + s(6));
     if let Some(icon) = item.icon {
@@ -150,7 +248,7 @@ fn draw_item(dc: HDC, v: &FenceView, index: usize, item: &ItemView, top: i32) {
         }
     }
     let label = rect(c.x + s(4), iy + px + s(2), c.w - s(8), s(32));
-    text(dc, item.label, label, if item.missing { DIM } else { TEXT }, DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+    text(dc, item.label, label, color(if item.missing { v.style.faint() } else { v.style.text }), DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
 }
 
 /// The tray icon: four small tiles. Drawn here, so there is no image file to ship.

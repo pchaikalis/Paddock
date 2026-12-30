@@ -5,6 +5,7 @@ use super::helper::IconHelper;
 use super::{Bitmap, Notify, WM_DONE};
 use crate::items::{MenuResult, is_file_path};
 use crate::portal::{Entry, sort_entries};
+use crate::style::Rgb;
 use std::io;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,8 @@ pub enum Done {
     ItemMenu { fence: u64, target: String, result: MenuResult, closed: bool },
     Typed { fence: u64, what: Rename, text: Option<String> },
     Renamed { ok: bool },
+    /// `button`: what the colour is for, as the Customize window knows it.
+    Colored { fence: u64, button: i32, color: Option<Rgb> },
 }
 
 /// Results go into a queue, and the window gets a message to come and look.

@@ -32,6 +32,11 @@ there may land in a private copy.
 16. Drag a file, a folder and a shortcut from the desktop to a fence: each leaves the desktop. Remove
     one, delete the fence, turn the setting off, exit: each time they return. Repeat with a file open
     in a program, with a new file of the same name on the desktop, and after ending Paddock by force.
+17. Customize a fence and a portal: colors, opacity, radius, Use for all fences, Reset, Esc. Restart: same
+    look. Delete the fence while its window is open. Repeat on a monitor with different scaling.
+18. Drop a fence and a portal at the bottom of every monitor: the title stays at the bottom edge, rolled up
+    and open, by hand and with auto collapse. Resize it from the top, reorder items, rename it, drag it away.
+    Repeat with a taskbar that hides itself.
 
 ## Results, 30 December 2026
 
@@ -81,3 +86,14 @@ objects did not build up in either.
 Repeated after the review for lost files, with the same limits, and with a shortcut. Also passed: a copy
 saved next to an item returns at exit, and items return when the settings lost their record. A desktop
 on another drive, two PCs sharing a desktop and similar Greek names were only tested by unit tests.
+
+### Customize, and fences at the bottom
+
+| Check | Result |
+|---|---|
+| 17 | Pass, except: a monitor with different scaling was not checked |
+| 18 | Pass on two monitors, one at 125%. The third was in use. A taskbar that hides itself was not checked |
+
+Paddock now makes the transparency itself. Measured: 2.8 to 3.6 MB private memory, no CPU in 10 idle
+seconds, about 9 ms to redraw a fence of 1300 x 800. Such a redraw briefly needs two pictures of the fence:
+the highest memory use was 10.8 MB. GDI and USER objects did not build up over 13 openings of the window.

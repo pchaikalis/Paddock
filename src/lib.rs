@@ -11,4 +11,5 @@ pub mod portal;
 pub mod presence;
 pub mod shelf;
 pub mod store;
+pub mod style;
 pub mod win;

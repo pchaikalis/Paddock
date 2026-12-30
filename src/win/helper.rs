@@ -1,9 +1,10 @@
 //! Work done in a short-lived second copy of this program. Icons, menus and dialogs load other
 //! companies' code into the process; there it cannot crash or bloat the app.
 
-use super::{drop_target, editor, item_menu, new_dib};
+use super::{drop_target, editor, item_menu, new_dib, paint};
 use crate::items::{self, IconSource, MenuMode, icon_source, is_file_path};
 use crate::layout::Rect;
+use crate::style::{Rgb, from_hex, to_hex};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::fs::MetadataExt;
@@ -14,6 +15,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Ole::OleInitialize;
+use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -25,6 +27,7 @@ const RENAME: &str = "--rename";
 const PICK: &str = "--pick-folder";
 const MENU: &str = "--item-menu";
 const EDIT: &str = "--edit";
+const COLOR: &str = "--pick-color";
 
 type Icon = Option<(u32, Vec<u8>)>;
 
@@ -67,6 +70,12 @@ fn answer(mut c: Command) -> Option<String> {
 
 pub fn pick_folder() -> Option<PathBuf> {
     answer(command(&[PICK]).ok()?).map(PathBuf::from)
+}
+
+/// Windows' colour picker over the window `owner`. `others` are offered as custom colours.
+pub fn pick_color(owner: isize, now: Rgb, others: [Rgb; 3]) -> Option<Rgb> {
+    let args: Vec<String> = [COLOR.into(), owner.to_string()].into_iter().chain([now].into_iter().chain(others).map(to_hex)).collect();
+    from_hex(&answer(command(&args).ok()?)?)
 }
 
 /// Shows a text box at `r` and returns what was typed, or None if it was cancelled.
@@ -126,7 +135,7 @@ impl Drop for IconHelper {
 pub fn run(args: &[OsString]) -> Option<u32> {
     let text = |i: usize| args.get(i).map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
     let kind = text(0);
-    if ![ICONS, OPEN, RENAME, PICK, MENU, EDIT].contains(&kind.as_str()) {
+    if ![ICONS, OPEN, RENAME, PICK, MENU, EDIT, COLOR].contains(&kind.as_str()) {
         return None;
     }
     unsafe {
@@ -138,6 +147,16 @@ pub fn run(args: &[OsString]) -> Option<u32> {
         OPEN => code(shell_open(&text(1))),
         RENAME => code(shell_rename(&text(1), &text(2))),
         PICK => code(shell_pick()),
+        COLOR => {
+            let c = |i: usize| from_hex(&text(i)).unwrap_or_default();
+            match choose_color(HWND(text(1).parse::<isize>().unwrap_or(0) as *mut _), c(2), [c(3), c(4), c(5)]) {
+                Some(c) => {
+                    print(&to_hex(c));
+                    0
+                }
+                None => 1,
+            }
+        }
         EDIT => {
             let n = |i: usize| text(i).parse::<i32>().unwrap_or(0);
             let r = Rect { x: n(1), y: n(2), w: n(3), h: n(4) };
@@ -295,6 +314,25 @@ fn shell_rename(target: &str, new_name: &str) -> Result<()> {
 pub fn print(text: &str) {
     let _ = io::stdout().write_all(text.as_bytes());
     let _ = io::stdout().flush();
+}
+
+fn choose_color(owner: HWND, now: Rgb, others: [Rgb; 3]) -> Option<Rgb> {
+    let mut custom = [COLORREF(0xFFFFFF); 16];
+    for (c, o) in custom.iter_mut().zip(others) {
+        *c = paint::color(o);
+    }
+    let mut c = CHOOSECOLORW {
+        lStructSize: size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner,
+        rgbResult: paint::color(now),
+        lpCustColors: custom.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR,
+        ..Default::default()
+    };
+    unsafe { ChooseColorW(&mut c) }.as_bool().then(|| {
+        let b = c.rgbResult.0.to_le_bytes();
+        [b[0], b[1], b[2]]
+    })
 }
 
 fn shell_pick() -> Result<()> {

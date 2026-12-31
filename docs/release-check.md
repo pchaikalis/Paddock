@@ -222,13 +222,16 @@ ten folder windows: 625 ms with Glass, 31 ms without. Handles and drawing object
 | Check | Result |
 |---|---|
 | 24, themes | Pass for Outline, Floating and Frosted with Classic, Clear (Frosted: Plain) and Dock, at 100 % and 125 % |
-| 24, full screen | Failed at first for a program that was in front already (F11, a video in a browser): the line stayed over it. Pass after a fix with a stand-in for the taskbar and the program. A program opened in full screen: pass on the main monitor |
-| 24, quick settings | Were not known as a part of the taskbar on 26300, so it faded below them. Added, unit test only |
+| 24, full screen | Failed at first for a program that was in front already (F11, a video in a browser): the line stayed over it. Pass after a fix on all three monitors, Outline and Frosted: nothing of them left after 60 ms, and back afterwards. Tested with a window made to do so, not with a browser |
+| 24, quick settings, attention | Quick settings was not known as a part of the taskbar on 26300. Pass after a fix. A program that asks for attention: all taskbars are back, and fade again |
+| 24, hides itself | Pass with Outline, and with Frosted and fading: nothing stays while it is hidden, and no processor time in 4 s |
+| 24, Explorer restarted | Pass: shape, line and fading are back on all monitors within 6 s |
+| 24, ended by force while faded | Pass: it stays faded until the next start, and is normal after exit |
 | 24, light mode, transparency | Pass, both switched while Paddock was running and undone |
 | 24, fade | Pass after a fix: the last movement of the mouse was not noticed. Full after about 0.2 s, only on the monitor in use |
 | 24, undoing | Pass: shape, style and opacity of all three taskbars were as before after exit |
 | 24, Start, tray, clock | Pass with test windows before the build; Start also with the finished app |
-| Not checked | With the finished app: a taskbar that hides itself, restarting Explorer, another edge, high contrast, ending by force while faded, a program that asks for attention |
+| Not checked | Another edge, high contrast, a real game |
 
 Private memory without fences in Dock: 3.3 MB with Plain, 3.6 to 3.75 MB with a theme. At rest no processor time in 5 s. While
 the mouse moves for 4 s: 47 ms with Plain, 78 ms with Frosted and fading.

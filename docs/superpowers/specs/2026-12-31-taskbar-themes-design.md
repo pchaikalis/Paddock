@@ -1,6 +1,6 @@
 # Taskbar themes
 
-Waiting for approval. Outline, Floating, Frosted and Quiet were chosen on 2026-12-31 from six drawings, and then tried on a real taskbar.
+Approved on 2026-12-31. Outline, Floating, Frosted and Quiet were chosen on 2026-12-31 from six drawings, and then tried on a real taskbar.
 
 ## Why
 

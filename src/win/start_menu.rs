@@ -10,12 +10,12 @@ use super::paint::{self, Layer};
 use super::steps::next_frame;
 use super::taskbar::{place, rect};
 use crate::layout::Rect;
-use crate::start_menu::{Notice, Seen, Which, drawing_of, panel_of};
+use crate::start_menu::{Notice, Seen, Which, drawing_of, in_front, panel_of};
 use crate::taskbar::Theme;
 use crate::taskbar_theme::{Drawing, paint as draw};
 use std::cell::RefCell;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
@@ -30,6 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BSTR, Interface, PCWSTR, Result, w};
 
 pub const THREAD: &str = "start menu";
+
+/// Held by the thread that changes Start's windows. A new one waits until the last one has undone all.
+static TURN: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Style {
@@ -180,6 +183,17 @@ fn restore_one(h: HWND) {
         }
         SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) & !(WS_EX_LAYERED.0 as isize));
         let _ = RemovePropW(h, MARK);
+    }
+}
+
+/// Only that, and without waiting for Start's programs.
+pub fn make_solid() {
+    for h in core_windows() {
+        unsafe {
+            if !GetPropW(h, MARK).is_invalid() {
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+            }
+        }
     }
 }
 
@@ -352,8 +366,11 @@ impl Stage {
 
     fn on_event(&mut self, event: u32, h: HWND) {
         if event == EVENT_SYSTEM_FOREGROUND {
-            if self.seen.is_open() && which_of(h).is_none() {
-                self.note(Notice::Left);
+            // Not the window of the notice, which can be late.
+            let front = Some(unsafe { GetForegroundWindow() }).filter(|h| !h.is_invalid()).map(which_of);
+            let shown = self.host(Which::Search).is_some_and(|h| !cloaked(h));
+            if let Some(n) = in_front(front, self.seen.is_open(), shown) {
+                self.note(n);
             }
             return;
         }
@@ -368,9 +385,10 @@ impl Stage {
     /// Its program has ended, and its windows with it. It is told apart when it starts again.
     fn forget(&mut self, i: usize) {
         if i < self.hosts.len() {
-            let which = self.hosts.remove(i).which;
+            self.hosts.remove(i);
             self.others.clear();
-            self.note(Notice::Hidden(which));
+            // Whichever it was, there is no panel now.
+            self.note(Notice::Left);
         }
     }
 
@@ -462,7 +480,8 @@ impl Stage {
                 return None;
             }
         }
-        if percent != self.now {
+        // Not when the panel was not found.
+        if self.drawn.is_some() && percent != self.now {
             self.set_strength(percent);
         }
         next
@@ -470,6 +489,7 @@ impl Stage {
 }
 
 fn run(style: Style, says: Receiver<Say>, wake: &OwnedHandle) {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -529,6 +549,64 @@ mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
     const STYLE: Style = Style { theme: Theme::Outline, accent: [255, 90, 0], dark: true, opacity: 80, smooth: true };
+
+    /// Five seconds old, and without Start's windows: the panel is never found.
+    fn stage(theme: Theme) -> Stage {
+        let start = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        Stage { style: Style { theme, ..STYLE }, hosts: Vec::new(), others: Vec::new(), seen: Seen::new(), finder: Finder::default(), look: None, line: None, blur: None, drawn: None, now: 0, start }
+    }
+
+    #[test]
+    fn start_stays_solid_when_the_panel_is_not_found() {
+        let mut s = stage(Theme::Frosted);
+        s.seen.note(Notice::Shown(Which::Search), 0);
+        s.look = Some(0);
+        // It gives up. Whatever wakes it later must not fade Start with nothing blurred below.
+        assert_eq!((s.step(), s.look, s.now), (None, None, 0));
+        assert_eq!((s.step(), s.now), (None, 0));
+    }
+
+    #[test]
+    fn nothing_stays_when_the_program_of_start_ends() {
+        for which in [Which::Start, Which::Search] {
+            let mut s = stage(Theme::Outline);
+            let process = unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None).unwrap().0) };
+            s.hosts.push(Host { h: HWND::default(), which, process, _moves: Hook::new(on_event, EVENT_OBJECT_LOCATIONCHANGE, std::process::id(), 0) });
+            s.seen.note(Notice::Shown(Which::Search), 0);
+            s.forget(0);
+            assert!(!s.seen.is_open() && s.look.is_none(), "{which:?}");
+        }
+    }
+
+    /// One that hangs would undo what the next one has done. Needs no key.
+    #[test]
+    #[ignore]
+    fn the_next_one_waits_until_the_last_one_is_gone() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let last = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let t = StartMenu::start(STYLE).unwrap();
+        assert!(!t.stop());
+        drop(last);
+        let since = Instant::now();
+        while t.set(STYLE) {
+            assert!(since.elapsed() < Duration::from_secs(3));
+            sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// For a thread that does not answer. The rest is undone by it, or by the next start.
+    #[test]
+    #[ignore]
+    fn it_can_be_made_solid_without_the_thread() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let h = host(Which::Search);
+        assert!(can_fade(h));
+        unsafe { SetLayeredWindowAttributes(h, COLORREF(0), 128, LWA_ALPHA) }.unwrap();
+        make_solid();
+        assert_eq!(alpha_of(h), Some(255));
+        restore();
+        assert_eq!(alpha_of(h), None);
+    }
 
     /// Those that open the real Start menu.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());

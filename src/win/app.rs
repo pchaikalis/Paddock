@@ -1785,8 +1785,11 @@ impl App {
     }
 
     fn release_start_menu(&mut self) {
-        if let Some(m) = self.start_menu.take() {
-            m.stop();
+        if let Some(m) = self.start_menu.take()
+            && !m.stop()
+        {
+            // It undoes the rest when it can, or the next start does.
+            start_menu::make_solid();
         }
     }
 

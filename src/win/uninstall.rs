@@ -1,7 +1,7 @@
 //! What the installer needs from the program: closing the copy that runs, and undoing everything
 //! Paddock has changed before its files are deleted.
 
-use super::{app, desktop, folders as windows_of_folders, registry, relocate, taskbar, wide};
+use super::{app, desktop, folders as windows_of_folders, registry, relocate, start_menu, taskbar, wide};
 use crate::folders::{self, ViewStore};
 use crate::model::Settings;
 use crate::shelf::{self, Shelf};
@@ -110,6 +110,7 @@ fn uninstall(forget: bool) -> bool {
     if s.taskbar.changed && taskbar::restore(true) {
         s.taskbar.changed = false;
     }
+    start_menu::restore();
     if let Some(before) = s.folders.before.take() {
         windows_of_folders::undress(before);
     }

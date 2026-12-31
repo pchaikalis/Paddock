@@ -88,6 +88,15 @@ pub enum Notice {
     Left,
 }
 
+/// What a change of the program in front tells. `front`: None if there is no window there,
+/// Some(None) if it is not one of Start's. `shown`: Windows shows the one for the search.
+pub fn in_front(front: Option<Option<Which>>, open: bool, shown: bool) -> Option<Notice> {
+    match front? {
+        None => open.then_some(Notice::Left),
+        Some(_) => (!open && shown).then_some(Notice::Shown(Which::Search)),
+    }
+}
+
 /// The panel slides in. When Windows does not tell that it stands, it does after this time.
 pub const SETTLE_MS: u64 = 300;
 pub const APPEAR_MS: u64 = 120;
@@ -254,6 +263,22 @@ mod tests {
         s.note(Moved(Start), 50);
         s.note(Hidden(Start), 50);
         assert_eq!((s.strength(420, true), s.next(420, true)), (100, None));
+    }
+
+    /// Notices come late: another program may have been in front for a moment only.
+    #[test]
+    fn what_is_in_front_now_counts() {
+        let not_starts = Some(None);
+        assert_eq!(in_front(not_starts, true, true), Some(Left));
+        assert_eq!(in_front(not_starts, false, true), None);
+        for which in [Start, Search] {
+            assert_eq!(in_front(Some(Some(which)), true, true), None);
+            // It was taken for closed.
+            assert_eq!(in_front(Some(Some(which)), false, true), Some(Shown(Search)));
+            assert_eq!(in_front(Some(Some(which)), false, false), None);
+        }
+        // Nothing is, between two programs.
+        assert_eq!(in_front(None, true, true), None);
     }
 
     /// Win, or the arrow, in the search results: Start slides in again.

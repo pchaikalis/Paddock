@@ -416,7 +416,7 @@ impl Over {
             }
             // The taskbar's thread makes it a layered window. That one can wait for Explorer, this one must not.
             let done = try_change(|| ended.load(Ordering::Relaxed) || SetLayeredWindowAttributes(self.bar, COLORREF(0), (255 * style.opacity * percent / 10_000) as u8, LWA_ALPHA).is_ok());
-            self.late = done.map_or(true, |ok| !ok && style.fade);
+            self.late = done.is_none_or(|ok| !ok && style.fade);
         }
     }
 }

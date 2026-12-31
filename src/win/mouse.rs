@@ -1,4 +1,4 @@
-//! Notices double-clicks on the empty desktop.
+//! Notices double-clicks on the empty desktop, and the mouse on a taskbar that fades.
 //!
 //! On its own thread, because asking Explorer what is under the mouse can take a moment.
 
@@ -45,6 +45,10 @@ fn listen(notify: Notify) -> Result<()> {
 }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_INPUT {
+        let (x, y) = message_cursor();
+        super::taskbar_theme::mouse_at(x, y);
+    }
     if msg == WM_INPUT && left_button_down(lp) {
         let (x, y) = message_cursor();
         let empty = desktop::is_empty_desktop(x, y);

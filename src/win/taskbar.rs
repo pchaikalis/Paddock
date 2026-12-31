@@ -4,6 +4,7 @@
 
 use super::registry;
 use super::steps::next_frame;
+use super::taskbar_theme::{self, Style, Themes};
 use super::worker::{Done, Outbox};
 use crate::layout::Rect;
 use crate::motion::{SHAPE_MS, ease};
@@ -31,6 +32,14 @@ pub struct Wanted {
     pub adjust: Adjust,
     /// The shapes move to a new place instead of jumping there.
     pub smooth: bool,
+    /// None: nothing is drawn, and it does not fade.
+    pub theme: Option<Style>,
+}
+
+/// Nothing but the look of the same shapes is new, so what moves can go on.
+fn only_style(old: &Wanted, new: &Wanted) -> bool {
+    let shape = |w: &Wanted| (w.layout, Adjust { opacity: 0, ..w.adjust }, w.smooth);
+    old != new && shape(old) == shape(new)
 }
 
 enum Ask {
@@ -254,6 +263,19 @@ fn set_opacity(h: HWND, percent: u32) {
     }
 }
 
+/// Lets another thread change the opacity. That one must not do this: it waits for Explorer.
+fn let_fade(h: HWND, percent: u32) {
+    let layered = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } & WS_EX_LAYERED.0 as isize != 0;
+    if !layered {
+        LAYERED.store(true, Ordering::Relaxed);
+        unsafe {
+            let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            SetWindowLongPtrW(h, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), (255 * percent / 100) as u8, LWA_ALPHA);
+        }
+    }
+}
+
 fn set_solid(h: HWND) {
     unsafe {
         let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
@@ -347,6 +369,8 @@ struct Goal {
     since: Instant,
     upright: bool,
     at_once: bool,
+    /// These are parts of the taskbar that can have a theme.
+    themed: bool,
 }
 
 /// Sets the shapes, step by step, in a thread of its own: reading the buttons takes too long for
@@ -417,6 +441,7 @@ impl Moving {
         let at = if there { self.goal.shapes.clone() } else { between(&self.pairs, ease(passed, SHAPE_MS)) };
         if there || at != self.at {
             change(|| show(h, &at));
+            taskbar_theme::follow(h, self.goal.themed.then_some(&at));
             self.at = at;
         }
         self.arrived = there;
@@ -466,6 +491,8 @@ struct Bar {
     /// and not all that is on the screen.
     sent: u64,
     parts: bool,
+    /// The parts that have the theme.
+    themed: Option<Vec<Shape>>,
     /// It was last seen hidden or on its way.
     strip: bool,
     /// The last answer, and all places the buttons had since they last rested.
@@ -479,6 +506,7 @@ struct Bar {
 
 struct Worker {
     wanted: Wanted,
+    themes: Option<Themes>,
     mover: Option<Mover>,
     /// Counts the goals.
     sent: u64,
@@ -517,7 +545,33 @@ fn due(lost: bool, different: bool) -> bool {
     lost || different
 }
 
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(t) = self.themes.take() {
+            t.stop();
+        }
+    }
+}
+
 impl Worker {
+    /// Begins, changes or ends the theme.
+    fn dress(&mut self) {
+        match (self.wanted.theme, &self.themes) {
+            (Some(s), None) => {
+                self.themes = Themes::start(s);
+                for b in &self.bars {
+                    taskbar_theme::follow(b.h, b.themed.as_deref());
+                }
+            }
+            (Some(s), Some(t)) => t.set(s),
+            (None, Some(t)) => {
+                t.stop();
+                self.themes = None;
+            }
+            (None, None) => {}
+        }
+    }
+
     /// Brings all taskbars up to date. Returns how long that is good for.
     fn check(&mut self) -> u32 {
         let found = taskbars();
@@ -525,7 +579,7 @@ impl Worker {
             let mut old = std::mem::take(&mut self.bars);
             self.bars = found.iter().map(|h| match old.iter().position(|b| b.h == *h) {
                 Some(i) => old.swap_remove(i),
-                None => Bar { h: *h, seen: None, shown: Vec::new(), shown_box: visible_box(*h), sent: 0, parts: false, strip: false, buttons: Buttons::default(), reach: Buttons::default(), sliding: None, unknown_since: None, found: Instant::now() },
+                None => Bar { h: *h, seen: None, shown: Vec::new(), shown_box: visible_box(*h), sent: 0, parts: false, themed: None, strip: false, buttons: Buttons::default(), reach: Buttons::default(), sliding: None, unknown_since: None, found: Instant::now() },
             }).collect();
         }
         let smooth = self.wanted.smooth && self.wanted.layout != Layout::Classic;
@@ -577,14 +631,15 @@ impl Worker {
             bar.reach.0 = apps;
             bar.sliding = Some((since, Instant::now()));
             self.sent += 1;
-            (bar.sent, bar.shown) = (self.sent, shapes.clone());
+            (bar.sent, bar.shown, bar.themed) = (self.sent, shapes.clone(), Some(shapes.clone()));
             // If it has crashed, the next look finds out.
-            mover.go(Goal { bar: bar.h.0 as isize, number: self.sent, shapes, since, upright: size.1 > size.0, at_once: false });
+            mover.go(Goal { bar: bar.h.0 as isize, number: self.sent, shapes, since, upright: size.1 > size.0, at_once: false, themed: true });
         }
     }
 
     fn check_bar(&mut self, i: usize) -> bool {
-        let Wanted { layout, adjust, .. } = self.wanted;
+        let Wanted { layout, adjust, theme, .. } = self.wanted;
+        let fades = theme.is_some_and(|t| t.fade) && self.themes.is_some();
         let bar = &mut self.bars[i];
         if unsafe { IsHungAppWindow(bar.h) }.as_bool() {
             return true;
@@ -601,7 +656,7 @@ impl Worker {
         if place(bar.h) != at {
             return true;
         }
-        change(|| set_opacity(bar.h, adjust.opacity));
+        change(|| if fades { let_fade(bar.h, adjust.opacity) } else { set_opacity(bar.h, adjust.opacity) });
         let new = match hidden {
             Some(all) => Cut::Shapes(vec![all]),
             None => cut(layout, &adjust, size, &apps, &tray, dpi),
@@ -653,8 +708,9 @@ impl Worker {
             bar.parts = parts;
             if due(bar.sent == 0 || undone, shapes != bar.shown) {
                 self.sent += 1;
-                let goal = Goal { bar: bar.h.0 as isize, number: self.sent, shapes: shapes.clone(), since, upright: size.1 > size.0, at_once };
-                (bar.sent, bar.shown) = (self.sent, shapes);
+                let goal = Goal { bar: bar.h.0 as isize, number: self.sent, shapes: shapes.clone(), since, upright: size.1 > size.0, at_once, themed: parts };
+                (bar.sent, bar.themed) = (self.sent, parts.then(|| shapes.clone()));
+                bar.shown = shapes;
                 if !mover.go(goal) {
                     // It has crashed. From now on without it.
                     self.wanted.smooth = false;
@@ -673,6 +729,11 @@ impl Worker {
             change(|| show(bar.h, &shapes));
             bar.shown_box = visible_box(bar.h);
             bar.shown = shapes;
+        }
+        let themed = (layout == Layout::Classic || hidden.is_none() && !bar.shown.is_empty()).then(|| bar.shown.clone());
+        if themed != bar.themed {
+            taskbar_theme::follow(bar.h, themed.as_deref());
+            bar.themed = themed;
         }
         !still
     }
@@ -693,7 +754,8 @@ fn run(wanted: Wanted, asks: Receiver<Ask>, wake: OwnedHandle, out: Outbox, endi
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let mut w = Worker { wanted, mover: None, sent: 0, fresh: false, noticed: Instant::now(), bars: Vec::new(), reader: None, supported: true, out, ending };
+    let mut w = Worker { wanted, themes: None, mover: None, sent: 0, fresh: false, noticed: Instant::now(), bars: Vec::new(), reader: None, supported: true, out, ending };
+    w.dress();
     let mut done = None;
     'run: loop {
         CHANGED.set(false);
@@ -703,8 +765,12 @@ fn run(wanted: Wanted, asks: Receiver<Ask>, wake: OwnedHandle, out: Outbox, endi
         loop {
             match asks.try_recv() {
                 Ok(Ask::Set(wanted)) => {
+                    w.fresh |= !only_style(&w.wanted, &wanted);
+                    let new = w.wanted.theme != wanted.theme;
                     w.wanted = wanted;
-                    w.fresh = true;
+                    if new {
+                        w.dress();
+                    }
                     CHANGED.set(true);
                 }
                 Ok(Ask::Again) => {
@@ -764,6 +830,63 @@ mod tests {
         assert!(!stays(true, secs(0)));
     }
 
+    const OUTLINE: Style = Style { theme: crate::taskbar::Theme::Outline, accent: [200, 100, 50], dark: true, opacity: 100, fade: false, smooth: false };
+
+    #[test]
+    fn only_a_new_theme_leaves_the_shape_alone() {
+        let old = Wanted { layout: Layout::Dock, adjust: Adjust::default(), smooth: true, theme: None };
+        assert!(only_style(&old, &Wanted { theme: Some(OUTLINE), ..old }));
+        assert!(only_style(&old, &Wanted { adjust: Adjust { opacity: 60, ..old.adjust }, ..old }));
+        assert!(!only_style(&old, &Wanted { adjust: Adjust { corners: 3, ..old.adjust }, theme: Some(OUTLINE), ..old }));
+        // Monitors or scaling have changed.
+        assert!(!only_style(&old, &old));
+    }
+
+    fn drawing_of(bar: HWND) -> Option<HWND> {
+        let mut last = None;
+        while let Ok(h) = unsafe { FindWindowExW(None, last, w!("PaddockTheme"), None) } {
+            if unsafe { GetWindow(h, GW_OWNER) }.is_ok_and(|o| o == bar) {
+                return Some(h);
+            }
+            last = Some(h);
+        }
+        None
+    }
+
+    fn strength_of(bar: HWND) -> u8 {
+        let mut a = 255;
+        unsafe {
+            let _ = GetLayeredWindowAttributes(bar, None, Some(&mut a), None);
+        }
+        a
+    }
+
+    /// Each taskbar gets a line, also in Classic, fades, and is as before at the end.
+    #[test]
+    #[ignore]
+    fn a_theme_follows_the_real_taskbar_and_is_undone() {
+        let _one = ONE_AT_A_TIME.lock();
+        aware();
+        assert!(restore(true));
+        let before = now();
+        let (tx, _rx) = channel();
+        let w = Wanted { layout: Layout::Dock, adjust: Adjust::default(), smooth: true, theme: Some(OUTLINE) };
+        let bars = Bars::start(w, Outbox { tx, notify: Notify::new(HWND::default()) }).unwrap();
+        std::thread::sleep(Duration::from_millis(2500));
+        for h in taskbars() {
+            let line = drawing_of(h).expect("a line");
+            assert_eq!(place(line), place(h));
+            assert!(unsafe { IsWindowVisible(line) }.as_bool());
+        }
+        bars.set(Wanted { theme: Some(Style { fade: true, ..OUTLINE }), ..w });
+        std::thread::sleep(Duration::from_millis(1900));
+        let faded = taskbars().iter().filter(|h| strength_of(**h) == 89).count();
+        assert!(faded >= taskbars().len() - 1, "the mouse can be on one: {faded}");
+        assert!(bars.stop());
+        assert!(taskbars().iter().all(|h| drawing_of(*h).is_none()));
+        assert_eq!(now(), before);
+    }
+
     #[test]
     fn a_taskbar_that_stays_hidden_is_left_alone() {
         assert!(!due(false, false));
@@ -804,7 +927,7 @@ mod tests {
         let before = now();
         let (tx, _rx) = channel();
         let adjust = Adjust { opacity: 80, ..Default::default() };
-        let bars = Bars::start(Wanted { layout: Layout::Dock, adjust, smooth: false }, Outbox { tx, notify: Notify::new(HWND::default()) }).unwrap();
+        let bars = Bars::start(Wanted { layout: Layout::Dock, adjust, smooth: false, theme: None }, Outbox { tx, notify: Notify::new(HWND::default()) }).unwrap();
         std::thread::sleep(Duration::from_secs(1));
         assert_ne!(now(), before);
         crashed();
@@ -825,10 +948,10 @@ mod tests {
         assert!(!before.is_empty());
         let (tx, rx) = channel();
         let adjust = Adjust { opacity: 80, ..Default::default() };
-        let bars = Bars::start(Wanted { layout: Layout::Dock, adjust, smooth: false }, Outbox { tx, notify: Notify::new(HWND::default()) }).unwrap();
+        let bars = Bars::start(Wanted { layout: Layout::Dock, adjust, smooth: false, theme: None }, Outbox { tx, notify: Notify::new(HWND::default()) }).unwrap();
         std::thread::sleep(Duration::from_secs(2));
         let shaped = now();
-        bars.set(Wanted { layout: Layout::Classic, adjust: Adjust { opacity: 100, ..adjust }, smooth: false });
+        bars.set(Wanted { layout: Layout::Classic, adjust: Adjust { opacity: 100, ..adjust }, smooth: false, theme: None });
         std::thread::sleep(Duration::from_millis(500));
         let classic = now();
         assert!(bars.stop());
@@ -840,7 +963,7 @@ mod tests {
 
     fn start(smooth: bool) -> Bars {
         let (tx, _) = channel();
-        let w = Wanted { layout: Layout::Dock, adjust: Adjust::default(), smooth };
+        let w = Wanted { layout: Layout::Dock, adjust: Adjust::default(), smooth, theme: None };
         let bars = Bars::start(w, Outbox { tx, notify: Notify::new(HWND::default()) }).unwrap();
         std::thread::sleep(Duration::from_secs(2));
         bars
@@ -892,7 +1015,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        bars.set(Wanted { layout: Layout::Dock, adjust: Adjust::default(), smooth: false });
+        bars.set(Wanted { layout: Layout::Dock, adjust: Adjust::default(), smooth: false, theme: None });
         std::thread::sleep(Duration::from_millis(500));
         let at_once = left();
         drop(program);

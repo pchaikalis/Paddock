@@ -201,6 +201,11 @@ pub fn blur() -> Blur {
     }
 }
 
+/// Asks Windows only if the theme needs it.
+pub fn blur_for(theme: Theme) -> Blur {
+    if theme == Theme::Frosted { blur() } else { Blur::Yes }
+}
+
 // ---- Windows ----
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -528,10 +533,14 @@ impl Stage {
                 o.set_strength(100, &style, &self.ended);
             }
         }
+        let opacity = style.opacity != self.style.opacity;
         if style.dark != self.style.dark {
             self.bars.iter_mut().for_each(|o| o.drawn = None);
         }
         self.style = style;
+        if opacity && style.fade {
+            self.bars.iter_mut().for_each(|o| o.set_strength(o.now, &style, &self.ended));
+        }
         self.listen();
     }
 

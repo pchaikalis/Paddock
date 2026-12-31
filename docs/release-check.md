@@ -192,10 +192,17 @@ Tried with a separate copy of the program, folder windows opened for the test, a
 | 23, undoing | Pass after exit, and after ending by force and starting with it off: no point of the picture differs from before |
 | 23, the page | Pass at 100 % and 125 %, with the keyboard, in the colors of high contrast, and in names for screen readers |
 | 23, Tidy | Pass with 200 made-up folders: No, Yes, again, Put back, ended half-way, a damaged record. The entry of a file dialog stays |
-| 23, colors | Pass with a copy that was told high contrast is on: windows return to normal and the choice is disabled, both back afterwards |
+| 23, colors | Pass, switched in Windows while Paddock was running: in light mode and high contrast the windows are normal, and have the look again afterwards. The choice on the page follows |
+| 23, light mode | Tried by hand: names and dates cannot be read in Glass or Mica. So the looks stay limited to dark mode |
+| 23, "Transparency effects" off | Readable. Glass and Mica are a flat gray |
+| 23, a window that is not active | The same flat gray for Glass, readable |
+| Compact view (`UseCompactMode`) | Works in new windows: rows of 21 instead of 28 pixels. Not part of Paddock |
 | 23, a real folder | Pass with one: it opened in the new view, and in its own again after Put back |
 | 23, uninstall | Unit tests only |
-| Not checked | Light mode, "Transparency effects" off, high contrast switched on in Windows, compact rows, Tidy on all folders of a real account |
+| Not checked | Tidy on all folders of a real account |
+
+Switching high contrast on and off by program on a PC whose theme names missing files loses the wallpaper, the classic colors
+and the accent color. Note them first, or use a PC for testing.
 
 Private memory with no fences: 1.96 MB with Glass and 1.98 MB without. In 60 s of rest: no processor time in either. Opening and closing
 ten folder windows: 625 ms with Glass, 31 ms without. Handles and drawing objects did not grow.

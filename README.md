@@ -246,6 +246,7 @@ reg delete "HKCU\Software\Classes\DesktopBackground\Shell\Paddock.NewPortal" /f
 - If Paddock cannot read the taskbar of a Windows version, it leaves the taskbar as it is and says so in the settings.
 - In Glass and Mica the toolbar, the column headers, the strip by the scroll bar and Explorer's Home page stay dark: Explorer
   paints them itself.
+- Glass and Mica are a flat gray while "Transparency effects" is off in Windows, and Glass also in windows that are not active.
 - A folder window can be dark for a few hundredths of a second when you switch to it or away from it, because Explorer
   removes the look each time.
 - Tidy all folders does not reach folders you have never opened. Open them once and press it again.

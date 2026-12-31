@@ -31,7 +31,7 @@ Windows 11, build 26300, dark mode, on a folder window opened for the test. From
 
 The account it was tried on has 323 saved views: 188 of ordinary folders, 108 of file dialogs, the rest of search results, archives and the like. 103 of the 188 are OneDrive folders, which Windows lists under types of their own (`StorageProviderGeneric` and so on). That is why Tidy view must be able to put them back.
 
-**Not tried yet:** light mode, Windows' "Transparency effects" switched off, high contrast, a window that is not active, several monitors, compact rows (`UseCompactMode`), and memory and processor use.
+**Tried later:** light mode, "Transparency effects" off, high contrast, windows that are not active, several monitors, compact rows (`UseCompactMode`), memory and processor use. The results are in `docs/release-check.md`.
 
 ## Approaches
 
@@ -66,7 +66,7 @@ A fifth category, **Folders**, between Taskbar and Fences:
 - Mica is backdrop 4, not 2.
 - A new window gets the look before it can be seen. Explorer removes it whenever a window comes to the front or leaves it, is minimized, or comes to a monitor with other scaling. Paddock sets it again within some hundredths of a second.
 - When Windows' colors or theme change, the look is applied again.
-- In light mode the look is only offered if it reads well there. That is checked first; otherwise the page says it needs dark mode.
+- The look is only for dark mode, and the page says so. In light mode names and dates cannot be read with it.
 - In high contrast nothing is changed.
 - If Windows refuses, the window stays as it is and the page says that this version is not supported.
 
@@ -84,7 +84,7 @@ A fifth category, **Folders**, between Taskbar and Fences:
 - "Put back" returns only values that are still the ones Paddock set. A view the user has changed since stays theirs.
 - It stays after Paddock closes, since these are Windows' own settings. The uninstaller puts it back.
 - **Limit:** folders without a saved view keep opening as Windows decides (mostly Details, pictures as large icons) until the button is pressed again after they were opened once. Folders open at that moment may save their old view when they close; the page says to close them first.
-- **Tighter rows:** Windows' "Compact view" is said to have lost its effect. It is tried first, and added as a switch only if it makes a visible difference.
+- **Tighter rows:** Windows' "Compact view" works: rows of 21 instead of 28 pixels. A switch for it is proposed as an addition and not built.
 
 ## Lightness
 

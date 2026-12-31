@@ -53,6 +53,11 @@ pub fn save(dir: &Path, s: &Settings) -> io::Result<()> {
 
 /// The views folders had before Paddock changed them. A damaged file is an error: it is all that
 /// is left of them.
+/// Where `save_views` keeps them.
+pub fn views_file(dir: &Path) -> PathBuf {
+    dir.join(VIEWS)
+}
+
 pub fn load_views(dir: &Path) -> io::Result<Vec<Changed>> {
     match fs::read(dir.join(VIEWS)) {
         Ok(b) => Ok(serde_json::from_slice(&b)?),

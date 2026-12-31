@@ -12,7 +12,7 @@ use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_FOLDER, WM_S
 use crate::classic_menu;
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
-use crate::folders::{self as rules, Fit, FolderSettings, View};
+use crate::folders::{self as rules, Fit, FolderSettings, Support, View};
 use crate::items::{MenuMode, MenuResult};
 use crate::layout::{self, Edges, Grid, Monitor, Rect, TITLE_H, Zone, scale};
 use crate::model::{Fence, FenceKind, ItemRef, Placement, Settings};
@@ -123,7 +123,9 @@ pub struct App {
     /// The buttons of the taskbar were moved to the left, or were there already.
     aligned: bool,
     taskbar_supported: bool,
-    folders_supported: bool,
+    folders_support: Support,
+    /// Paddock is closing: nothing gets a look any more.
+    ending: bool,
     /// There are earlier views of folders to put back.
     tidied: bool,
     /// Until folders have been counted, asked about and changed.
@@ -242,7 +244,8 @@ pub fn run(first: Option<Action>) -> Result<()> {
             bars: None,
             aligned: false,
             taskbar_supported: true,
-            folders_supported: true,
+            folders_support: Support::default(),
+            ending: false,
             // Damaged: Put back then says so.
             tidied: store::load_views(&dir).map_or(true, |v| !v.is_empty()),
             tidying: false,
@@ -404,7 +407,7 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             }
             WM_FOLDER => {
                 let front = HWND(wp.0 as *mut _);
-                with(|a| a.dress_folder(front));
+                with_folders(|a| a.dress_folder(front));
                 if with(|a| a.folders_wanted()) == Some(true) {
                     folders::follow(front, Notify::new(h));
                     // Explorer sets its own frame late.
@@ -466,11 +469,7 @@ fn on_timer(id: usize) {
             with(App::restore_taskbar);
         }
         T_FOLDERS => {
-            let was = with(|a| a.folders_fit());
-            with(App::update_folders);
-            if with(|a| a.folders_fit()) != was {
-                show_values();
-            }
+            with_folders(App::update_folders);
             if let [next, rest @ ..] = FOLDERS_AGAIN.get() {
                 FOLDERS_AGAIN.set(rest);
                 timer(T_FOLDERS, *next);
@@ -551,8 +550,8 @@ fn on_done(d: Done) {
                     }
                 }
                 Err(e) => {
-                    let what = if put_back { "The record of your folders\u{2019} earlier views could not be read or updated." } else { "The views your folders have now could not be kept, so nothing was changed." };
-                    message(&format!("{what}\n\n{e}"), MB_ICONWARNING);
+                    let file = with(|a| store::views_file(&a.dir)).unwrap_or_default();
+                    message(&rules::trouble(put_back, &file, &e), MB_ICONWARNING);
                 }
             }
         }
@@ -706,6 +705,15 @@ pub fn apply(change: Change) {
     show_values();
 }
 
+/// Also tells the settings window if folder windows turn out to take the look or not.
+fn with_folders(f: impl FnOnce(&mut App)) {
+    let was = with(|a| a.folders_fit());
+    with(f);
+    if with(|a| a.folders_fit()) != was {
+        show_values();
+    }
+}
+
 /// In the settings window, if it is open.
 fn show_values() {
     if let Some(v) = with(|a| a.values()) {
@@ -733,7 +741,7 @@ fn change_folders(change: impl FnOnce(&mut FolderSettings)) {
         change(&mut a.settings.folders);
         a.save_now();
         // Worth another try: it may have been one odd window.
-        a.folders_supported = true;
+        a.folders_support = Support::default();
         a.start_folders();
     });
 }
@@ -1425,6 +1433,7 @@ impl App {
     /// Before exit or sign-out: save and put the icons back. False if they are still hidden; the
     /// mark then stays, so the next start tries again.
     fn wind_down(&mut self) -> bool {
+        self.ending = true;
         // First, because Windows allows only a few seconds at sign-out.
         self.save_now();
         self.settle_all();
@@ -1568,17 +1577,18 @@ impl App {
 
     fn folders_fit(&self) -> Fit {
         // Not in high contrast either, which counts as light.
-        if !self.folders_supported {
-            Fit::NotSupported
-        } else if !super::ui::Look::now().dark {
+        if !super::ui::Look::now().dark {
             Fit::NeedsDark
+        } else if self.folders_support.is_refused() {
+            Fit::NotSupported
         } else {
             Fit::Yes
         }
     }
 
+    /// Also when a window has refused it: the next one may not.
     fn folders_wanted(&self) -> bool {
-        self.settings.folders.on && self.folders_fit() == Fit::Yes
+        self.settings.folders.on && !self.ending && self.folders_fit() != Fit::NeedsDark
     }
 
     /// Now, and as after every switch of windows: Explorer may still have an earlier message to
@@ -1610,7 +1620,7 @@ impl App {
                 return;
             }
             // On disk first, so that the next start can undo it after a crash.
-            let Some(before) = folders::backdrop(h) else { return self.no_look(h) };
+            let Some(before) = folders::backdrop(h) else { return self.learn(h, false) };
             self.settings.folders.before = Some(before);
             if !self.save_now() {
                 self.settings.folders.before = None;
@@ -1618,14 +1628,14 @@ impl App {
             }
             folders::note(self.settings.folders.before);
         }
-        if !folders::dress(h, self.settings.folders.look) {
-            self.no_look(h);
-        }
+        self.learn(h, folders::dress(h, self.settings.folders.look));
     }
 
     /// A window that has just closed says nothing about Windows.
-    fn no_look(&mut self, h: HWND) {
-        self.folders_supported &= !folders::is_folder(h);
+    fn learn(&mut self, h: HWND, took_it: bool) {
+        if took_it || folders::is_folder(h) {
+            self.folders_support = self.folders_support.after(took_it);
+        }
     }
 
     /// Gives all folders a view, or puts the earlier ones back. Away from the interface.

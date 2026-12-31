@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::path::Path;
 
 /// How File Explorer's windows look.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -42,6 +43,29 @@ pub enum Fit {
     Yes,
     NeedsDark,
     NotSupported,
+}
+
+/// Whether this Windows takes the look, as far as is known.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Support {
+    #[default]
+    Unknown,
+    Works,
+    Refused,
+}
+
+impl Support {
+    /// After a window took the look or did not. Once it has worked, it is that window's fault.
+    pub fn after(self, took_it: bool) -> Support {
+        match (self, took_it) {
+            (_, true) | (Support::Works, _) => Support::Works,
+            _ => Support::Refused,
+        }
+    }
+
+    pub fn is_refused(self) -> bool {
+        self == Support::Refused
+    }
 }
 
 /// How a folder shows its files.
@@ -179,6 +203,19 @@ pub fn ask(count: usize, to: View) -> String {
 pub fn report(put_back: bool, failed: usize) -> Option<String> {
     let what = if put_back { "put back" } else { "changed" };
     (failed > 0).then(|| format!("{} could not be {what}. Try again later.", folders(failed)))
+}
+
+/// What to tell the user when the record of earlier views fails.
+pub fn trouble(put_back: bool, record: &Path, e: &io::Error) -> String {
+    let what = if put_back {
+        "The record of your folders\u{2019} earlier views could not be read or updated."
+    } else {
+        "The views your folders have now could not be kept, so nothing was changed."
+    };
+    // What serde says about text that makes no sense.
+    let damaged = matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof);
+    let way_out = if damaged { "\n\nThe file is damaged. If you delete it, your folders keep the views they have now, and Tidy all folders works again." } else { "" };
+    format!("{what}\n\n{}\n{e}{way_out}", record.display())
 }
 
 #[cfg(test)]
@@ -399,6 +436,34 @@ mod tests {
         s.unreadable = false;
         assert_eq!(put_back(&mut s, &mut known, &mut fine).unwrap(), 0);
         assert_eq!(s.saved["1"], PHOTOS);
+    }
+
+    #[test]
+    fn one_window_that_refuses_says_nothing_once_the_look_has_worked() {
+        let s = Support::default();
+        assert!(!s.is_refused());
+        assert!(s.after(false).is_refused());
+        // It may have been one odd window, so the next one decides.
+        assert!(!s.after(false).after(true).is_refused());
+        assert!(!s.after(true).after(false).is_refused());
+    }
+
+    #[test]
+    fn a_damaged_record_is_named_with_a_way_out() {
+        let file = std::path::Path::new(r"C:\x\views.json");
+        let damaged: io::Error = serde_json::from_str::<Vec<Changed>>("[{").unwrap_err().into();
+        let wrong: io::Error = serde_json::from_str::<Vec<Changed>>("{}").unwrap_err().into();
+        for put_back in [false, true] {
+            for e in [&damaged, &wrong] {
+                let text = trouble(put_back, file, e);
+                assert!(text.contains(r"C:\x\views.json") && text.contains("delete it") && text.contains("views they have now"), "{text}");
+            }
+            // Nothing is wrong with the file then, and deleting it would lose the earlier views.
+            let text = trouble(put_back, file, &io::ErrorKind::StorageFull.into());
+            assert!(text.contains(r"C:\x\views.json") && !text.contains("delete"), "{text}");
+        }
+        assert!(trouble(false, file, &damaged).contains("nothing was changed"));
+        assert!(!trouble(true, file, &damaged).contains("nothing was changed"));
     }
 
     #[test]

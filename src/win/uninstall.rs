@@ -113,6 +113,12 @@ fn uninstall(forget: bool) -> bool {
     if let Some(before) = s.folders.before.take() {
         windows_of_folders::undress(before);
     }
+    let known = s.folders.rows_before;
+    if let Some(v) = give_back_rows(&mut s, registry::compact_rows())
+        && registry::set_compact_rows(v).is_err()
+    {
+        s.folders.rows_before = known;
+    }
     if !give_back_views(&mut registry::HkcuViews::default(), &dir) {
         message("Some folders keep the view Paddock gave them. You can change it in File Explorer.", MB_OK);
     }
@@ -130,6 +136,12 @@ fn uninstall(forget: bool) -> bool {
 /// What to do so that the taskbar buttons are where they were before Paddock moved them.
 fn give_back_alignment(s: &mut Settings, current: Option<u32>) -> Alignment {
     leave_classic(current, &mut s.taskbar.alignment_before)
+}
+
+/// What to write so that rows are as they were before Paddock made them tighter.
+fn give_back_rows(s: &mut Settings, current: Option<u32>) -> Option<Option<u32>> {
+    let before = &mut s.folders.rows_before;
+    if before.is_some() { folders::switch_rows(current, false, before) } else { None }
 }
 
 /// False if some folders keep the view Paddock gave them.
@@ -173,6 +185,17 @@ mod tests {
         // Chosen in Windows since then.
         s.taskbar.alignment_before = Some(Before::Missing);
         assert_eq!(give_back_alignment(&mut s, Some(1)), Alignment::Leave);
+    }
+
+    #[test]
+    fn only_rows_paddock_made_tighter_go_back() {
+        let mut s = Settings::default();
+        assert_eq!(give_back_rows(&mut s, Some(1)), None);
+        s.folders.rows_before = Some(Before::Missing);
+        assert_eq!(give_back_rows(&mut s, Some(1)), Some(None));
+        assert_eq!(s.folders.rows_before, None);
+        s.folders.rows_before = Some(Before::Value(0));
+        assert_eq!(give_back_rows(&mut s, Some(0)), None);
     }
 
     struct One(Numbers, bool);

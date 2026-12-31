@@ -40,6 +40,7 @@ pub enum Change {
     Folders(bool),
     FolderLook(FolderLook),
     FolderView(View),
+    TighterRows(bool),
     Tidy,
     PutBack,
 }
@@ -67,6 +68,7 @@ pub struct Values {
     pub folder_look: FolderLook,
     /// For "Tidy all folders".
     pub folder_view: View,
+    pub tighter_rows: bool,
     pub folders_fit: Fit,
     /// There are earlier views to put back.
     pub tidied: bool,
@@ -116,7 +118,7 @@ const fn row(id: i32, page: usize, slot: i32, name: &'static str, about: &'stati
     Row { id, page, slot, name, about, change, is_on }
 }
 
-const ROWS: [Row; 12] = [
+const ROWS: [Row; 13] = [
     row(105, 0, 0, "Start with Windows", "Start Paddock when you sign in", Change::Autostart, |v| v.autostart),
     row(111, 0, 1, "Animations", "Move and fade fences and the taskbar smoothly", Change::Animations, |v| v.animations),
     row(101, 1, 0, "Hide with a double-click", "Double-click the empty desktop to hide icons and fences", Change::DoubleClick, |v| v.double_click),
@@ -126,6 +128,7 @@ const ROWS: [Row; 12] = [
     row(TASKBAR_ON, TASKBAR, 0, "Customize the taskbar", "Returns to normal when you close Paddock", Change::Taskbar, |v| v.taskbar),
     row(FULL, TASKBAR, 5, "Full width", "One bar from edge to edge", Change::TaskbarFull, |v| v.adjust.full),
     row(FOLDERS_ON, FOLDERS, 0, "Style folder windows", "Returns to normal when you close Paddock", Change::Folders, |v| v.folders),
+    row(113, FOLDERS, 5, "Tighter rows", "Fits more files in a window. This stays when you close Paddock", Change::TighterRows, |v| v.tighter_rows),
     row(108, FENCES, 0, "Move desktop items into fences", "They return to the desktop when you close Paddock", Change::MoveItems, |v| v.move_items),
     row(107, FENCES, 1, "Auto collapse", "Show only the title until you point at a fence", Change::AutoCollapse, |v| v.auto_collapse),
     row(106, FENCES, 2, "Auto hide", "Dim fences while the mouse is elsewhere", Change::AutoHide, |v| v.auto_hide),
@@ -205,8 +208,8 @@ const fn choice(id: i32, name: &'static str, (x, w): (i32, i32), y: i32, change:
 }
 
 const LOOKS_Y: i32 = 120;
-const VIEWS_Y: i32 = 250;
-const TIDY_Y: i32 = 294;
+const VIEWS_Y: i32 = 242;
+const TIDY_Y: i32 = 284;
 
 const FOLDER_BUTTONS: [FolderButton; 8] = [
     choice(511, "Glass", (0, 148), LOOKS_Y, Change::FolderLook(FolderLook::Glass), |v| v.folder_look == FolderLook::Glass),
@@ -240,9 +243,9 @@ const fn folder_text(y: i32, h: i32) -> Rect {
 }
 
 const FOLDER_NOTE: Rect = folder_text(162, 18);
-const TIDY_HEAD: Rect = folder_text(200, 24);
-const TIDY_ABOUT: Rect = folder_text(224, 18);
-const TIDY_NOTE: Rect = folder_text(338, 36);
+const TIDY_HEAD: Rect = folder_text(192, 24);
+const TIDY_ABOUT: Rect = folder_text(216, 18);
+const TIDY_NOTE: Rect = folder_text(328, 36);
 const TIDY_NOTES: [&str; 2] = ["Close your folder windows first. Folders you have never opened", "are not included. Put back returns the views you had before."];
 
 fn folder_note(f: Fit) -> &'static str {
@@ -656,11 +659,14 @@ mod tests {
     #[test]
     fn everything_on_the_folders_page_fits() {
         let on = row_place(ROWS.iter().find(|r| r.id == FOLDERS_ON).unwrap().slot);
+        let tighter = row_place(ROWS.iter().find(|r| r.name == "Tighter rows").unwrap().slot);
         let buttons = |from: usize, to: usize| FOLDER_BUTTONS[from..to].iter().map(|b| b.place);
         // From top to bottom, with nothing over something else.
-        let rows = [vec![on], buttons(0, 2).collect(), vec![FOLDER_NOTE], vec![TIDY_HEAD], vec![TIDY_ABOUT], buttons(2, 6).collect(), buttons(6, 8).collect(), vec![TIDY_NOTE]];
+        let rows = [vec![on], buttons(0, 2).collect(), vec![FOLDER_NOTE], vec![TIDY_HEAD], vec![TIDY_ABOUT], buttons(2, 6).collect(), buttons(6, 8).collect(), vec![TIDY_NOTE], vec![tighter]];
         for (above, below) in rows.iter().zip(&rows[1..]) {
             assert!(above.iter().all(|a| below.iter().all(|b| bottom(*a) <= b.y)));
+            // A card needs some air.
+            assert!(!below.contains(&tighter) || bottom(above[0]) + 6 <= tighter.y);
         }
         for row in &rows {
             assert!(row.windows(2).all(|p| p[0].x + p[0].w < p[1].x));
@@ -722,7 +728,7 @@ mod tests {
         Values {
             double_click: false, classic_menu: false, desktop_menu: false, replace_icons: false, autostart: false, animations: false, auto_hide: false, seconds: 5, percent: 30,
             auto_collapse: false, move_items: false, taskbar: false, layout: Layout::Dock, adjust: Adjust::default(), taskbar_supported: true,
-            folders: false, folder_look: FolderLook::Glass, folder_view: View::Details, folders_fit: Fit::Yes, tidied: false, tidying: false,
+            folders: false, folder_look: FolderLook::Glass, folder_view: View::Details, tighter_rows: false, folders_fit: Fit::Yes, tidied: false, tidying: false,
         }
     }
 
@@ -733,6 +739,7 @@ mod tests {
             match (r.change)(true) {
                 Change::DoubleClick(on) => v.double_click = on,
                 Change::ClassicMenu(on) => v.classic_menu = on,
+                Change::TighterRows(on) => v.tighter_rows = on,
                 Change::DesktopMenu(on) => v.desktop_menu = on,
                 Change::ReplaceIcons(on) => v.replace_icons = on,
                 Change::Autostart(on) => v.autostart = on,

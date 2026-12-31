@@ -691,6 +691,11 @@ pub fn apply(change: Change) {
         Change::Folders(on) => change_folders(|f| f.on = on),
         Change::FolderLook(l) => change_folders(|f| f.look = l),
         Change::FolderView(v) => change_folders(|f| f.view = v),
+        Change::TighterRows(on) => {
+            if let Some(r) = with(|a| a.switch_rows(on)) {
+                worked(r);
+            }
+        }
         Change::Tidy => {
             with(|a| {
                 let to = a.settings.folders.view;
@@ -1296,6 +1301,7 @@ impl App {
             folder_look: s.folders.look,
             folder_view: s.folders.view,
             folders_fit: self.folders_fit(),
+            tighter_rows: rules::is_tight(registry::compact_rows()),
             tidied: self.tidied,
             tidying: self.tidying,
         }
@@ -1636,6 +1642,22 @@ impl App {
         if took_it || folders::is_folder(h) {
             self.folders_support = self.folders_support.after(took_it);
         }
+    }
+
+    fn switch_rows(&mut self, on: bool) -> std::io::Result<()> {
+        let before = self.settings.folders.rows_before;
+        let what = rules::switch_rows(registry::compact_rows(), on, &mut self.settings.folders.rows_before);
+        // On disk first, so that removing Paddock can always undo it.
+        if on && what.is_some() && !self.save_now() {
+            self.settings.folders.rows_before = before;
+            return Ok(()); // the user was told
+        }
+        let done = what.map_or(Ok(()), registry::set_compact_rows);
+        if done.is_err() {
+            self.settings.folders.rows_before = before;
+        }
+        self.save_now();
+        done
     }
 
     /// Gives all folders a view, or puts the earlier ones back. Away from the interface.

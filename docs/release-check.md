@@ -57,7 +57,8 @@ there may land in a private copy.
     one to a monitor with other scaling: it stays. Turn it off, exit, end Paddock by force and start it again, uninstall:
     each time the windows are normal. In light mode and high contrast nothing is changed. Tidy: No changes nothing, Yes
     gives every folder the view, Put back returns each one, also after ending Paddock in the middle. A view changed by
-    hand in between stays. File dialogs and the desktop keep theirs.
+    hand in between stays. File dialogs and the desktop keep theirs. Tighter rows: open windows follow at once, both ways, and
+    the switch shows what is chosen in Explorer's View menu when the settings are opened again.
 
 ## Results, 30 December 2026
 
@@ -197,7 +198,9 @@ Tried with a separate copy of the program, folder windows opened for the test, a
 | 23, light mode | Tried by hand: names and dates cannot be read in Glass or Mica. So the looks stay limited to dark mode |
 | 23, "Transparency effects" off | Readable. Glass and Mica are a flat gray |
 | 23, a window that is not active | The same flat gray for Glass, readable |
-| Compact view (`UseCompactMode`) | Works in new windows: rows of 21 instead of 28 pixels. Not part of Paddock |
+| Compact view (`UseCompactMode`) | Works in new and open windows: rows of 21 instead of 28 pixels. Now "Tighter rows" |
+| 23, Tighter rows | The page and the value pass with a registry key of its own: on, exit, start, off, a value of 0 before, and one the user had set. Open windows followed the value when it was written by hand; when it was removed, a notice was sent as well |
+| 23, Tighter rows with real folder windows | Not tried from the page |
 | 23, a real folder | Pass with one: it opened in the new view, and in its own again after Put back |
 | 23, uninstall | Unit tests only |
 | Not checked | Tidy on all folders of a real account |

@@ -39,15 +39,31 @@ fn rename(from: &Path, to: &Path) -> io::Result<()> {
     let long = |p: &Path| wide(Path::new(&super::watcher::verbatim(&p.to_string_lossy())));
     let is_dir = from.is_dir();
     unsafe { MoveFileExW(PCWSTR(long(from).as_ptr()), PCWSTR(long(to).as_ptr()), MOVE_FILE_FLAGS(0)) }?;
-    let (a, b) = (wide(from), wide(to));
-    let event = if is_dir { SHCNE_RENAMEFOLDER } else { SHCNE_RENAMEITEM };
-    unsafe { SHChangeNotify(event, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(a.as_ptr() as *const _), Some(b.as_ptr() as *const _)) };
+    for (event, path) in notices(from, to, is_dir) {
+        let path = wide(path);
+        unsafe { SHChangeNotify(event, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(path.as_ptr() as *const _), None) };
+    }
     Ok(())
+}
+
+/// What Explorer is told. Not that it was renamed: our folder is beside the desktop, and Explorer
+/// then keeps the icon where it was.
+fn notices<'a>(from: &'a Path, to: &'a Path, is_dir: bool) -> [(SHCNE_ID, &'a Path); 2] {
+    let (gone, new) = if is_dir { (SHCNE_RMDIR, SHCNE_MKDIR) } else { (SHCNE_DELETE, SHCNE_CREATE) };
+    [(gone, from), (new, to)]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After a rename notice Explorer keeps the icon on a desktop that is beside our folder.
+    #[test]
+    fn explorer_hears_that_an_item_is_gone_and_a_new_one_there() {
+        let (a, b) = (Path::new("a"), Path::new("b"));
+        assert_eq!(notices(a, b, false), [(SHCNE_DELETE, a), (SHCNE_CREATE, b)]);
+        assert_eq!(notices(a, b, true), [(SHCNE_RMDIR, a), (SHCNE_MKDIR, b)]);
+    }
     use std::fs;
 
     #[test]

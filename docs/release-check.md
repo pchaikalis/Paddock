@@ -202,7 +202,7 @@ Tried with a separate copy of the program, folder windows opened for the test, a
 | 23, Tighter rows | The page and the value pass with a registry key of its own: on, exit, start, off, a value of 0 before, and one the user had set. |
 | 23, Tighter rows with a real folder window | Pass from the page: an open window went from rows of 28 to 21 pixels and back at once, and a new one was normal again |
 | 23, a real folder | Pass with one: it opened in the new view, and in its own again after Put back |
-| 23, uninstall | Unit tests only |
+| 23, uninstall | Pass in Windows Sandbox, see "Installer" |
 | Not checked | Tidy on all folders of a real account |
 
 Switching high contrast on and off by program on a PC whose theme names missing files loses the wallpaper, the classic colors
@@ -220,3 +220,7 @@ ten folder windows: 625 ms with Glass, 31 ms without. Handles and drawing object
 | Check | Result |
 |---|---|
 | 20 | Pass with the installer in silent mode, also after ending Paddock by force. The entries of another copy stay. Not checked: a PC without Rust and Visual Studio, removing autostart and menu entries on the real registry (unit tests only), clicking through the whole wizard |
+| 20, uninstall in Windows Sandbox, 31 December 2026 | Pass, compared before and after: desktop files, taskbar, folder views, Compact view, menus, autostart, program files. In use were a fence with three items, Classic or Dock, Glass, Tidy, Tighter rows, the classic menu and autostart. Four times: keeping the settings, deleting them, after ending by force with a folder window open, and after changing things by hand, which stay |
+| 20, update from the published 1.0.0 | Pass: fences, items and settings are the same |
+| 16, a desktop that is not in OneDrive | Failed at first: the icons of items in a fence stayed on the desktop. Explorer is now told that they are gone, not renamed. Pass afterwards |
+| Not checked | An uninstall with several monitors, the icons again on a desktop held by OneDrive |

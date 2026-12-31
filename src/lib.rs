@@ -15,5 +15,6 @@ pub mod shelf;
 pub mod store;
 pub mod style;
 pub mod taskbar;
+pub mod taskbar_theme;
 pub mod veil;
 pub mod win;

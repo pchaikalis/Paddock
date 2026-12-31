@@ -79,6 +79,8 @@ A fifth category, **Folders**, between Taskbar and Fences:
 - Before anything is changed, the earlier values are written to a file beside the settings. If that fails, nothing is changed.
 - Pressing it again with another view keeps the first earlier values, so "Put back" always returns to the user's own.
 - After a view the user has changed since, pressing it again counts that one as their own.
+- This PC and Network have the type of an ordinary folder. They are recognized by their entry in `BagMRU`, which is only a name.
+- If Paddock ends while it writes one folder's three values, "Put back" still knows the mix as its own.
 - "Put back" returns only values that are still the ones Paddock set. A view the user has changed since stays theirs.
 - It stays after Paddock closes, since these are Windows' own settings. The uninstaller puts it back.
 - **Limit:** folders without a saved view keep opening as Windows decides (mostly Details, pictures as large icons) until the button is pressed again after they were opened once. Folders open at that moment may save their old view when they close; the page says to close them first.

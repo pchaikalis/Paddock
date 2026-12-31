@@ -262,7 +262,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
         app.restore_taskbar();
         app.update_taskbar();
         app.release_folders();
-        app.update_folders();
+        app.start_folders();
         if app.settings.move_items && !std::mem::replace(&mut app.settings.asked_to_hide, true) {
             app.save_soon();
             Notify::new(main).post(WM_ASK, 0, 0);
@@ -377,7 +377,7 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             // These can arrive while the state is in use, so they queue behind it.
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => refresh_later(),
             WM_REFRESH => {
-                with(App::refresh);
+                refresh();
                 // Windows may still be moving things around.
                 timer(T_REFRESH, 1000);
                 return LRESULT(0);
@@ -452,9 +452,7 @@ fn on_timer(id: usize) {
             with(App::attach);
             recheck_order();
         }
-        T_REFRESH => {
-            with(App::refresh);
-        }
+        T_REFRESH => refresh(),
         T_LOADING => {
             with(App::show_loading);
         }
@@ -468,7 +466,11 @@ fn on_timer(id: usize) {
             with(App::restore_taskbar);
         }
         T_FOLDERS => {
+            let was = with(|a| a.folders_fit());
             with(App::update_folders);
+            if with(|a| a.folders_fit()) != was {
+                show_values();
+            }
             if let [next, rest @ ..] = FOLDERS_AGAIN.get() {
                 FOLDERS_AGAIN.set(rest);
                 timer(T_FOLDERS, *next);
@@ -701,9 +703,20 @@ pub fn apply(change: Change) {
             with(|a| a.change_views(None));
         }
     }
+    show_values();
+}
+
+/// In the settings window, if it is open.
+fn show_values() {
     if let Some(v) = with(|a| a.values()) {
         settings_window::show(&v);
     }
+}
+
+fn refresh() {
+    with(App::refresh);
+    // Folder windows can have a look in dark mode only, and the page says so.
+    show_values();
 }
 
 fn change_taskbar(change: impl FnOnce(&mut TaskbarSettings)) {
@@ -721,7 +734,7 @@ fn change_folders(change: impl FnOnce(&mut FolderSettings)) {
         a.save_now();
         // Worth another try: it may have been one odd window.
         a.folders_supported = true;
-        a.update_folders();
+        a.start_folders();
     });
 }
 
@@ -1548,7 +1561,7 @@ impl App {
             // Windows' own animations may have been switched off or on, too.
             b.set(self.wanted_taskbar());
         }
-        self.update_folders();
+        self.start_folders();
     }
 
     // ---- Folder windows ----
@@ -1566,6 +1579,15 @@ impl App {
 
     fn folders_wanted(&self) -> bool {
         self.settings.folders.on && self.folders_fit() == Fit::Yes
+    }
+
+    /// Now, and as after every switch of windows: Explorer may still have an earlier message to
+    /// answer, and the window in front has to be followed.
+    fn start_folders(&mut self) {
+        self.update_folders();
+        if self.folders_wanted() {
+            Notify::new(self.main).post(WM_FOLDER, unsafe { GetForegroundWindow() }.0 as usize, 0);
+        }
     }
 
     /// Gives all folder windows the look, or takes it from them.

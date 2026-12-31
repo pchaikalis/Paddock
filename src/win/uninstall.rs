@@ -182,6 +182,10 @@ mod tests {
             vec![("1".into(), self.0)]
         }
 
+        fn read(&self, _: &str) -> io::Result<Option<Numbers>> {
+            Ok(Some(self.0))
+        }
+
         fn write(&mut self, _: &str, n: Numbers) -> io::Result<()> {
             if self.1 {
                 return Err(io::ErrorKind::PermissionDenied.into());

@@ -192,6 +192,7 @@ Tried with a separate copy of the program, folder windows opened for the test, a
 | 23, undoing | Pass after exit, and after ending by force and starting with it off: no point of the picture differs from before |
 | 23, the page | Pass at 100 % and 125 %, with the keyboard, in the colors of high contrast, and in names for screen readers |
 | 23, Tidy | Pass with 200 made-up folders: No, Yes, again, Put back, ended half-way, a damaged record. The entry of a file dialog stays |
+| 23, colors | Pass with a copy that was told high contrast is on: windows return to normal and the choice is disabled, both back afterwards |
 | 23, a real folder | Pass with one: it opened in the new view, and in its own again after Put back |
 | 23, uninstall | Unit tests only |
 | Not checked | Light mode, "Transparency effects" off, high contrast switched on in Windows, compact rows, Tidy on all folders of a real account |

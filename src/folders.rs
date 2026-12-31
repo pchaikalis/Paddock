@@ -1,7 +1,7 @@
 //! Rules for File Explorer's windows: giving all folders the same view, and the way back.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 
 /// How File Explorer's windows look.
@@ -79,8 +79,8 @@ impl View {
 pub struct Changed {
     pub key: String,
     pub was: Numbers,
-    /// Every view it was given since `was`. All of them are ours: the last one may not have been
-    /// written if the program was ended.
+    /// What it may have now if it is still ours: the view it was given, and while it is being
+    /// changed also what a program that ends in between leaves behind.
     pub set: Vec<Numbers>,
 }
 
@@ -88,7 +88,21 @@ pub struct Changed {
 pub trait ViewStore {
     /// Those of ordinary folders that have all three numbers.
     fn all(&self) -> Vec<(String, Numbers)>;
+    /// None if the folder has no view any more.
+    fn read(&self, key: &str) -> io::Result<Option<Numbers>>;
+    /// One number after the other, in the order they have in `Numbers`.
     fn write(&mut self, key: &str, n: Numbers) -> io::Result<()>;
+}
+
+impl Changed {
+    /// About to go from one view to another.
+    fn expect(&mut self, from: Numbers, to: Numbers) {
+        for n in [Numbers { logical: to.logical, ..from }, Numbers { icon: from.icon, ..to }, to] {
+            if !self.set.contains(&n) {
+                self.set.push(n);
+            }
+        }
+    }
 }
 
 /// By the name Windows has for the type. Folders in OneDrive have types of their own.
@@ -97,43 +111,52 @@ pub fn is_ordinary(type_name: &str) -> bool {
     ["Generic", "Documents", "Pictures", "Music", "Videos", "Downloads"].contains(&name)
 }
 
-fn others(store: &dyn ViewStore, to: View) -> Vec<(String, Numbers)> {
-    store.all().into_iter().filter(|(_, n)| *n != to.numbers()).collect()
-}
-
 /// How many folders `tidy` would change now.
 pub fn to_change(store: &dyn ViewStore, to: View) -> usize {
-    others(store, to).len()
+    store.all().iter().filter(|(_, n)| *n != to.numbers()).count()
 }
 
 /// Gives all folders one view. `keep` has to save what is needed to put the earlier ones back.
-/// Returns how many could not be changed. Err: `keep` failed, and nothing was changed.
+/// Returns how many could not be changed. Err: `keep` failed before anything was changed.
 pub fn tidy(store: &mut dyn ViewStore, known: &mut Vec<Changed>, to: View, keep: &mut dyn FnMut(&[Changed]) -> io::Result<()>) -> io::Result<usize> {
-    let (change, n) = (others(store, to), to.numbers());
+    let n = to.numbers();
+    let saved: HashMap<_, _> = store.all().into_iter().collect();
+    let change: Vec<_> = saved.iter().filter(|(_, now)| **now != n).collect();
     let mut next = known.clone();
+    // Where the user has chosen another one since, that is theirs now.
+    next.retain(|c| saved.get(&c.key).is_none_or(|now| c.set.contains(now)));
     for (key, now) in &change {
-        let i = next.iter().position(|c| c.key == *key);
-        match i.map(|i| &mut next[i]) {
-            Some(c) if c.set.contains(now) => {
-                if !c.set.contains(&n) {
-                    c.set.push(n);
-                }
-            }
-            // The user has chosen another one since: that is theirs now.
-            Some(c) => (c.was, c.set) = (*now, vec![n]),
-            None => next.push(Changed { key: key.clone(), was: *now, set: vec![n] }),
-        }
+        let i = next.iter().position(|c| c.key == **key).unwrap_or_else(|| {
+            next.push(Changed { key: key.to_string(), was: **now, set: Vec::new() });
+            next.len() - 1
+        });
+        next[i].expect(**now, n);
     }
     keep(&next)?;
     *known = next;
-    Ok(change.iter().filter(|(key, _)| store.write(key, n).is_err()).count())
+    let failed: HashSet<_> = change.iter().filter(|(key, _)| store.write(key, n).is_err()).map(|(key, _)| *key).collect();
+    // From here on, anything else is the user's own choice, also a view they once had from us.
+    for c in known.iter_mut().filter(|c| saved.contains_key(&c.key) && !failed.contains(&c.key)) {
+        c.set = vec![n];
+    }
+    // If this fails, the longer list stays, which is only less exact.
+    let _ = keep(known);
+    Ok(failed.len())
 }
 
 /// Returns the earlier views, except where the user has chosen another one since. Folders that
-/// could not be changed are counted and stay in `known`.
+/// could not be read or changed are counted and stay in `known`.
 pub fn put_back(store: &mut dyn ViewStore, known: &mut Vec<Changed>, keep: &mut dyn FnMut(&[Changed]) -> io::Result<()>) -> io::Result<usize> {
-    let saved: HashMap<_, _> = store.all().into_iter().collect();
-    known.retain(|c| saved.get(&c.key).is_some_and(|now| c.set.contains(now)) && store.write(&c.key, c.was).is_err());
+    known.retain_mut(|c| match store.read(&c.key) {
+        Ok(Some(now)) if c.set.contains(&now) => {
+            c.expect(now, c.was);
+            true
+        }
+        Ok(_) => false,
+        Err(_) => true,
+    });
+    keep(known)?;
+    known.retain(|c| store.read(&c.key).is_err() || store.write(&c.key, c.was).is_err());
     keep(known)?;
     Ok(known.len())
 }
@@ -167,6 +190,9 @@ mod tests {
     struct Fake {
         saved: BTreeMap<String, Numbers>,
         refuses: Vec<String>,
+        /// Writes only so many of the three numbers, as when the program ends in between.
+        cut: Option<usize>,
+        unreadable: bool,
     }
 
     impl ViewStore for Fake {
@@ -174,12 +200,22 @@ mod tests {
             self.saved.iter().map(|(k, n)| (k.clone(), *n)).collect()
         }
 
+        fn read(&self, key: &str) -> io::Result<Option<Numbers>> {
+            if self.unreadable { Err(io::ErrorKind::PermissionDenied.into()) } else { Ok(self.saved.get(key).copied()) }
+        }
+
         fn write(&mut self, key: &str, n: Numbers) -> io::Result<()> {
             if self.refuses.iter().any(|r| r == key) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            *self.saved.get_mut(key).ok_or(io::ErrorKind::NotFound)? = n;
-            Ok(())
+            let now = self.saved.get_mut(key).ok_or(io::ErrorKind::NotFound)?;
+            let written = self.cut.unwrap_or(3);
+            for (i, (to, v)) in [(&mut now.logical, n.logical), (&mut now.mode, n.mode), (&mut now.icon, n.icon)].into_iter().enumerate() {
+                if i < written {
+                    *to = v;
+                }
+            }
+            if self.cut.is_some() { Err(io::ErrorKind::Interrupted.into()) } else { Ok(()) }
         }
     }
 
@@ -190,7 +226,7 @@ mod tests {
     }
 
     fn store(saved: &[(&str, Numbers)]) -> Fake {
-        Fake { saved: saved.iter().map(|(k, n)| (k.to_string(), *n)).collect(), refuses: Vec::new() }
+        Fake { saved: saved.iter().map(|(k, n)| (k.to_string(), *n)).collect(), ..Fake::default() }
     }
 
     fn fine(_: &[Changed]) -> io::Result<()> {
@@ -288,6 +324,51 @@ mod tests {
     }
 
     #[test]
+    fn a_view_paddock_gave_earlier_is_the_users_when_they_choose_it() {
+        let (mut s, mut known) = (store(&[("1", PHOTOS), ("2", PHOTOS)]), Vec::new());
+        tidy(&mut s, &mut known, View::Details, &mut fine).unwrap();
+        s.write("2", View::List.numbers()).unwrap();
+        tidy(&mut s, &mut known, View::List, &mut fine).unwrap();
+        // The first had Details from an earlier time, the second already was as asked for.
+        s.write("1", details()).unwrap();
+        s.write("2", details()).unwrap();
+        put_back(&mut s, &mut known, &mut fine).unwrap();
+        assert_eq!((s.saved["1"], s.saved["2"]), (details(), details()));
+    }
+
+    #[test]
+    fn ended_between_the_numbers_of_one_folder() {
+        for cut in 0..=3 {
+            for (first, second) in [(None, Some(View::Details)), (Some(View::Details), Some(View::LargeIcons)), (Some(View::Details), None), (Some(View::LargeIcons), None)] {
+                let (mut s, mut known, mut disk) = (store(&[("1", PHOTOS)]), Vec::new(), Vec::new());
+                let mut keep = |k: &[Changed]| {
+                    disk = k.to_vec();
+                    Ok(())
+                };
+                if let Some(v) = first {
+                    tidy(&mut s, &mut known, v, &mut keep).unwrap();
+                }
+                s.cut = Some(cut);
+                let last = match second {
+                    Some(v) => tidy(&mut s, &mut known, v, &mut keep),
+                    None => put_back(&mut s, &mut known, &mut keep),
+                };
+                assert_eq!(last.unwrap(), 1);
+                s.cut = None;
+                // Started again: once straight back, once after another tidying.
+                for again in [None, Some(View::Tiles)] {
+                    let (mut s, mut known) = (s.clone(), disk.clone());
+                    if let Some(v) = again {
+                        tidy(&mut s, &mut known, v, &mut fine).unwrap();
+                    }
+                    put_back(&mut s, &mut known, &mut fine).unwrap();
+                    assert_eq!(s.saved["1"], PHOTOS, "{cut} {first:?} {second:?} {again:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_folder_that_refuses_is_counted_and_kept_for_later() {
         let (mut s, mut known) = (store(&[("1", PHOTOS), ("2", PHOTOS)]), Vec::new());
         tidy(&mut s, &mut known, View::Details, &mut fine).unwrap();
@@ -307,6 +388,17 @@ mod tests {
         assert_eq!((report(false, 0), report(true, 0)), (None, None));
         assert_eq!(report(false, 3).unwrap(), "3 folders could not be changed. Try again later.");
         assert_eq!(report(true, 1).unwrap(), "1 folder could not be put back. Try again later.");
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_is_not_forgotten() {
+        let (mut s, mut known) = (store(&[("1", PHOTOS)]), Vec::new());
+        tidy(&mut s, &mut known, View::Details, &mut fine).unwrap();
+        s.unreadable = true;
+        assert_eq!(put_back(&mut s, &mut known, &mut fine).unwrap(), 1);
+        s.unreadable = false;
+        assert_eq!(put_back(&mut s, &mut known, &mut fine).unwrap(), 0);
+        assert_eq!(s.saved["1"], PHOTOS);
     }
 
     #[test]

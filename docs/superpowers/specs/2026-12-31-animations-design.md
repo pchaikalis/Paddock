@@ -64,7 +64,7 @@ A value on its way: from, to, start, duration. It answers its value at a time, w
 
 ### Steps
 
-Steps come from a small thread that exists only while a fence moves. It waits for the screen's next frame (`DwmFlush`) and posts a message to the main window, but not while the previous one is still unhandled. Fences are drawn on the main thread, as today. A late step skips ahead, so a movement never takes longer than planned. If waiting for a frame fails, it waits 16 ms.
+Steps come from a small thread that exists only while a fence moves. It waits for the screen's next frame (`DwmFlush`) and posts a message to the main window, but not while the previous one is still unhandled. Fences are drawn on the main thread, as today. A late step skips ahead, so a movement never takes longer than planned. If waiting for a frame fails, it waits 16 ms, and if Windows does not wait at all, 8 ms. The clock starts with the first step, so a slow start does not skip half the way.
 
 ### Fences
 
@@ -74,13 +74,15 @@ Steps come from a small thread that exists only while a fence moves. It waits fo
 - **Hiding:** a fence that fades out counts as hidden from the start. It ignores the mouse and is really hidden at the end.
 - **Scrolling** redraws the fence at each step. A click hits what is on the screen. Wheel steps smaller than one notch, as touchpads send, apply at once: they are smooth already.
 - **Place:** whoever asks for a fence's place or size while it moves gets the end state, except for finding what is under the mouse.
+- Windows reports a changed setting when the desktop icons are hidden. As long as the monitors are the same, moving fences are left alone.
 - **At once, ending any movement:** dragging or resizing the fence, a change of monitors or scaling, Explorer restarting, Paddock starting or closing, uninstalling.
 
 ### Taskbar
 
 - A second thread moves the shapes. It exists while Clear or Dock is on and animations are on, and sleeps while nothing moves. The first one only reads and passes on the goal; the second is then the only one that sets shapes.
 - Dock: bars are paired in order if their number is the same, otherwise by overlap. Clear: tiles belong to a button, recognized by its UI Automation id and its count among equal ids. A new shape grows from its middle, one that is gone shrinks to its middle.
-- **No button is cut that was there before:** each step also covers those buttons where they were last read. Only a new button may be uncovered gradually.
+- **No button is cut that was there before.** Measured: Windows reports the final places up to 350 ms before the buttons slide, or late and only in part. So while they slide, each button counts from its old place to its new one, neighbours are joined, and an end that moves outward reaches half a button further at once. The shapes shrink to the buttons once the reports have been quiet for 500 ms. In Clear the tiles are therefore one for about a second. A movement that is noticed late starts up to 50 ms ahead.
+- Not certain: if Windows answers very late, an icon at the end can still be cut for a moment.
 - A taskbar that hides itself, a new one after Explorer restarts, and one whose buttons cannot be read: at once, as today.
 - **Undoing comes first:** switching off, closing, a crash and uninstalling stop the movement before the taskbar is given back, so that no late step can cut it again.
 

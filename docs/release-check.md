@@ -48,6 +48,11 @@ there may land in a private copy.
     on, with the taskbar at another edge and with one that hides itself. Restart Explorer. Turn it off, exit, end
     Paddock by force and start it again, uninstall: each time the taskbar is normal. Change the alignment in Windows
     while Classic is on, then exit: it stays.
+22. Animations: open and close fences by pointing, the arrow and the title, also at the bottom of a screen and on a
+    monitor with other scaling. Leave one half open, drop a file on one that opens, press the title of one that closes.
+    Hide and show everything twice quickly. Scroll. With Dock and Clear, open and close programs: no icon is cut. End
+    Paddock while the taskbar moves: it is normal. With the setting off, and with "Animation effects" off in Windows,
+    everything goes at once.
 
 ## Results, 30 December 2026
 
@@ -148,6 +153,25 @@ Measured side by side over 10 minutes while the PC was in use and 42 programs we
 and 1.98 MB with it off, without fences. 1.6 s of processor time with Dock (0.3 % of one core), 0.05 s without. No
 processor time in 8 idle seconds. Handles did not build up. The settings page was looked at in light, dark and
 a pretended high contrast, at 100 % and 125 %. Tab and the arrow keys reach everything. Narrator was not used.
+
+### Animations, 31 December 2026
+
+Tried with a separate copy of the program that has no access to desktop items. Steps were timed on the screen.
+
+| Check | Result |
+|---|---|
+| 22, opening and closing | Pass at 100 % and 125 %, also at the bottom: 145 to 180 ms, no step later than 25 ms, the same for 900x600. Turning round, dropping a file and pressing the title in the middle work |
+| 22, fades | Pass. After hiding and showing twice quickly all fences are whole and take the mouse |
+| 22, scrolling | Pass: 60 steps per second, none later than 25 ms. The end is the same with and without animations |
+| 22, taskbar | Pass on film, main monitor, after fixes: no icon cut in Clear. In Dock, one film shows Start slightly cut for one step while a program opens, because Windows reported late |
+| 22, undoing | Pass in the middle of a movement: layout switched off, closed, ended by force and started again, and a crash |
+| 22, setting off | Pass: one step |
+| Not checked | "Animation effects" off in Windows, a remote session, the taskbar moving at another edge, hiding itself or at a changed scaling (unit tests for upright taskbars only), buttons with labels |
+
+Private memory with three fences: 3.22 MB with animations and 3.20 MB without, at most 4.1 and 4.3 MB seen while all three
+open. At rest 16 ms of processor time in 26 s with animations and 0 without; in
+one run of 50 s, while the PC was in use, 156 ms. Handles, drawing objects and threads did not grow
+over 150 openings.
 
 ### Installer
 

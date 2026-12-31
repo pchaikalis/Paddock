@@ -29,13 +29,14 @@ showing a folder.*
 - **Smooth movements** when fences open, close, fade and scroll, and when Dock and Clear follow the buttons.
 - **Taskbar layouts:** Classic, Clear or Dock, with your own opacity, corners and spacing.
 - **Taskbar themes:** Plain, Outline, Floating or Frosted, and a taskbar that fades while you do not use it.
+- **Start menu themes:** the same four around the Start menu and its search results.
 - **Folder windows** in Glass or Mica, and one button that gives all your folders the same view and can put it back.
 - **Classic right-click menu** switches back to the menu from before Windows 11.
 - **Replace desktop icons** hides the normal icons, so only the fences are left.
 
 | | Measured with five fences |
 |---|---|
-| Memory | about 3 MB (private), 1.4 MB more with a taskbar layout, and up to 0.5 MB more with a theme |
+| Memory | about 3 MB (private), 1.4 MB more with a taskbar layout, up to 0.5 MB more with a theme for it, and 1.5 MB more once Start was opened with a theme |
 | Processor, idle | close to zero |
 | Program size | about 1 MB, one file |
 
@@ -71,7 +72,7 @@ Start Paddock from the Start menu. Everything is in the menu of its tray icon an
 
 ![The settings window](docs/images/settings.png)
 
-The settings are in five categories. Changes apply at once. The window follows the light or dark theme
+The settings are in six categories. Changes apply at once. The window follows the light or dark theme
 and the accent color of Windows.
 
 | General | What it does |
@@ -105,6 +106,18 @@ and the accent color of Windows.
 Paddock only cuts the shape of the Windows taskbar, on every monitor, and draws a theme in windows of its own that
 let every click through. Nothing runs inside Explorer. The color
 stays the one set in Windows, under Settings > Personalization > Colors.
+
+| Start menu | What it does |
+|---|---|
+| Customize the Start menu | Off by default. Start is normal again when you turn this off or close Paddock |
+| Plain | No theme |
+| Outline | A line in your accent color around the panel |
+| Floating | A soft shadow and a thin light edge |
+| Frosted | What is behind Start shows through blurred. It needs "Transparency effects" in Windows |
+| Opacity | With Frosted, 60 to 90 %. It fades the text and icons as well |
+
+The theme appears when the panel has come to rest, on the monitor where Start opens, and goes before it closes. It is drawn
+in windows of its own that let every click through. Nothing runs inside Start.
 
 | Folders | What it does |
 |---|---|
@@ -217,6 +230,9 @@ desktop and choose View > Show desktop icons.
 force. Start Paddock again and choose Exit. Or restart Explorer, and choose the alignment in Windows Settings >
 Personalization > Taskbar.
 
+**The Start menu stays see-through.** This can happen if Paddock was ended by force. Start Paddock again: it puts that
+right. Or sign out and in.
+
 **Folder windows keep their Glass or Mica.** This can happen if Paddock was ended by force. Close them and open them
 again, or start Paddock and choose Exit.
 
@@ -250,6 +266,10 @@ reg delete "HKCU\Software\Classes\DesktopBackground\Shell\Paddock.NewPortal" /f
 - The edges of a taskbar layout are cut hard, without smoothing. Outline and Floating cover them.
 - Frosted uses a function of Windows that Microsoft does not document. If a version of Windows refuses it, Plain is shown
   and the settings say so. In high contrast there are no themes and the taskbar does not fade.
+- Frosted makes the text and icons of Start paler too. In high contrast there is no theme for Start.
+- If you press the Windows key in the search results on a second monitor, the line stays there for about a tenth of a second.
+- Themes for Start were tested with one version of Windows 11 (build 26300). If Paddock does not find the panel, Start
+  stays as it is.
 - When a program goes full screen, the line of a theme can stay for about a tenth of a second.
 - In Clear, and in Dock without Full width, the empty parts of the taskbar belong to what is behind them. The
   "Show desktop" strip in the corner is cut away in Clear and with Full width.

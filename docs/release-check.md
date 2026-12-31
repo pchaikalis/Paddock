@@ -65,6 +65,11 @@ there may land in a private copy.
     while Frosted is on: Plain shows, the note says why, and Frosted returns. Fade: rest the mouse on the taskbar, leave
     it, open Start, let a program ask for attention. Turn it off, exit, end Paddock by force and start it again: each
     time the taskbar is normal.
+25. Start menu themes, on every monitor: the theme fits the panel and the search results, appears when the panel stands and
+    goes before it closes. Type at once after opening, press the Windows key several times quickly, open with Windows + S,
+    close with Esc and with a click elsewhere. Repeat in light mode. "Transparency effects" off while Frosted is on: Plain
+    shows and the note says why. End StartMenuExperienceHost and SearchHost: the theme works with the new ones. Turn it off,
+    exit, end Paddock by force and start it again, each time with Start open: Start is normal.
 
 ## Results, 30 December 2026
 
@@ -235,6 +240,23 @@ ten folder windows: 625 ms with Glass, 31 ms without. Handles and drawing object
 
 Private memory without fences in Dock: 3.3 MB with Plain, 3.6 to 3.75 MB with a theme. At rest no processor time in 5 s. While
 the mouse moves for 4 s: 47 ms with Plain, 78 ms with Frosted and fading.
+
+### Start menu themes, 31 December 2026
+
+| Check | Result |
+|---|---|
+| 25, opening and closing | Pass for Outline, Floating and Frosted on two monitors, at 100 % and 125 %. The line comes 120 to 150 ms after the panel stands |
+| 25, searching | Pass: typing at once and after a while, the line goes around the results. Failed at first when Start went back from the results to its first page, or was closed by a click elsewhere: the line stayed. Pass after a fix. If Start moves to another monitor that way, about 0.1 s is left |
+| 25, quick presses | Pass with six and seven presses that ended with Start closed: nothing stays |
+| 25, light mode, transparency | Pass, both switched while Paddock was running and undone |
+| 25, Start's programs ended | Pass: Frosted is back in the new ones |
+| 25, undoing | Pass on switching to Plain, on exit, and after a forced end with a Frosted Start open: solid again at the next start |
+| 25, the page | Pass at 100 % and 125 %, in light and dark |
+| Not checked | Windows + S with the finished app, quick presses that end with Start open, high contrast, exit while a Frosted Start is open (only a window test with the real Start), other versions of Windows 11 |
+
+Private memory without fences: 1.98 MB without a theme; with one 2.0 MB until Start is opened, then 3.4 to 3.5 MB. The reason is
+UI Automation, through which Paddock asks Start where its panel is; Windows does not give that memory back. The limit in the
+design was 0.5 MB. At rest no processor time in 3 s. The time Start needs to open was not measured.
 
 ### Installer
 

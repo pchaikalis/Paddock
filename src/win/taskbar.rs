@@ -504,6 +504,11 @@ fn pause(moving: bool, unknown: Option<Duration>, newest: Option<Duration>) -> u
     }
 }
 
+/// Setting a shape causes notices, and they lead to the next look. So only if something is different.
+fn due(lost: bool, different: bool) -> bool {
+    lost || different
+}
+
 impl Worker {
     /// Brings all taskbars up to date. Returns how long that is good for.
     fn check(&mut self) -> u32 {
@@ -595,13 +600,12 @@ impl Worker {
                         let latest = Instant::now() - Duration::from_millis(HEAD_START);
                         let from = sliding.map_or(self.noticed.max(latest), |s| s.0);
                         *sliding = Some((from, Instant::now()));
-                        let upright = size.1 > size.0;
                         // Only the side where something moves.
                         if buttons.0 != bar.buttons.0 {
-                            bar.reach.0 = reach(&bar.reach.0, &buttons.0, upright, dpi);
+                            bar.reach.0 = reach(&bar.reach.0, &buttons.0, size, dpi);
                         }
                         if buttons.1 != bar.buttons.1 {
-                            bar.reach.1 = reach(&bar.reach.1, &buttons.1, upright, dpi);
+                            bar.reach.1 = reach(&bar.reach.1, &buttons.1, size, dpi);
                         }
                     }
                     since = sliding.map_or(since, |s| s.0);
@@ -612,10 +616,11 @@ impl Worker {
                 Cut::Shapes(s) if parts => s,
                 _ => shapes,
             };
-            if at_once || shapes != bar.shown {
+            bar.parts = parts;
+            if due(bar.sent == 0 || undone, shapes != bar.shown) {
                 self.sent += 1;
                 let goal = Goal { bar: bar.h.0 as isize, number: self.sent, shapes: shapes.clone(), since, upright: size.1 > size.0, at_once };
-                (bar.sent, bar.parts, bar.shown) = (self.sent, parts, shapes);
+                (bar.sent, bar.shown) = (self.sent, shapes);
                 if !mover.go(goal) {
                     // It has crashed. From now on without it.
                     self.wanted.smooth = false;
@@ -716,6 +721,12 @@ mod tests {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
+    }
+
+    #[test]
+    fn a_taskbar_that_stays_hidden_is_left_alone() {
+        assert!(!due(false, false));
+        assert!(due(true, false) && due(false, true));
     }
 
     #[test]

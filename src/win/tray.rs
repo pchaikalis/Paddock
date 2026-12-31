@@ -1,6 +1,6 @@
 //! The tray icon, its menu and its notifications.
 
-use super::{WM_TRAY, copy_wide, paint, wide};
+use super::{WM_TRAY, copy_wide, paint, ui, wide};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Shell::*;
@@ -83,6 +83,7 @@ pub fn make_icon() -> HICON {
 /// Shows a popup menu at the cursor and returns the chosen id. `None` in `entries` is a separator.
 /// Runs a message loop: the caller must not hold the app state.
 pub fn popup(owner: HWND, entries: &[Option<(usize, &str, bool)>]) -> usize {
+    ui::theme_menus();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return 0 };
         for e in entries {

@@ -224,3 +224,8 @@ ten folder windows: 625 ms with Glass, 31 ms without. Handles and drawing object
 | 20, update from the published 1.0.0 | Pass: fences, items and settings are the same |
 | 16, a desktop that is not in OneDrive | Failed at first: the icons of items in a fence stayed on the desktop. Explorer is now told that they are gone, not renamed. Pass afterwards |
 | Not checked | An uninstall with several monitors, the icons again on a desktop held by OneDrive |
+| Fences on top of each other, 31 December 2026 | Pass in a test copy: a new fence can be reached everywhere, a pressed one comes to the front, also after a restart |
+| An icon of a program that is written later | Pass in a portal within 4 s, in a shortcut fence when the mouse comes to it. A file written 60 times costs no measurable processor time |
+| Items that hang, crash or are slow | Pass with a copy made to do so: standard icon after 10 s, then 2 s each, a second try for slow ones. No helper stays after closing |
+| Dark menus, box for renaming, spacing | Pass at 100 % and 125 %, dark mode. Not checked: light mode, high contrast |
+| "Start with Windows" switched off in Task Manager | Unit tests only |

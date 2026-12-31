@@ -1,6 +1,7 @@
 //! Work done in a short-lived second copy of this program. Icons, menus and dialogs load other
 //! companies' code into the process; there it cannot crash or bloat the app.
 
+use super::editor::Colors;
 use super::{drop_target, editor, item_menu, new_dib, paint};
 use crate::items::{self, IconSource, MenuMode, icon_source, is_file_path};
 use crate::layout::Rect;
@@ -8,6 +9,7 @@ use crate::style::{Rgb, from_hex, to_hex};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
@@ -16,12 +18,13 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, Result};
+use windows::core::{HSTRING, Owned, PCWSTR, Result};
 
 const ICONS: &str = "--icons";
 const OPEN: &str = "--open";
@@ -81,9 +84,9 @@ pub fn pick_color(owner: isize, now: Rgb, others: [Rgb; 3]) -> Option<Rgb> {
 }
 
 /// Shows a text box at `r` and returns what was typed, or None if it was cancelled.
-pub fn ask_name(r: Rect, dpi: u32, text: &str, select: usize) -> Option<String> {
+pub fn ask_name(r: Rect, dpi: u32, colors: Colors, text: &str, select: usize) -> Option<String> {
     let n = |v: i32| v.to_string();
-    answer(command(&[EDIT, &n(r.x), &n(r.y), &n(r.w), &n(r.h), &dpi.to_string(), &select.to_string(), text]).ok()?)
+    answer(command(&[EDIT, &n(r.x), &n(r.y), &n(r.w), &n(r.h), &dpi.to_string(), &select.to_string(), &to_hex(colors.back), &to_hex(colors.text), text]).ok()?)
 }
 
 /// Calls `closed` when a chosen command starts, because its windows can stay open for long.
@@ -107,6 +110,20 @@ pub struct IconHelper {
     child: Child,
     ask: ChildStdin,
     answers: Answers,
+    _tied: Option<Owned<HANDLE>>,
+}
+
+/// The child ends when the result is dropped, and when this program ends in any way: one that hangs
+/// would keep the program file in use, and an update could not replace it.
+fn tie(child: &Child) -> Result<Owned<HANDLE>> {
+    unsafe {
+        let job = Owned::new(CreateJobObjectW(None, None)?);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(*job, JobObjectExtendedLimitInformation, &limits as *const _ as *const _, size_of_val(&limits) as u32)?;
+        AssignProcessToJobObject(*job, HANDLE(child.as_raw_handle()))?;
+        Ok(job)
+    }
 }
 
 /// Icons from a helper, read on a thread of its own: a pipe cannot be read with a time limit.
@@ -142,7 +159,8 @@ impl IconHelper {
         let (Some(ask), Some(answer)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(io::ErrorKind::BrokenPipe.into());
         };
-        Ok(IconHelper { child, ask, answers: Answers::read(answer) })
+        let _tied = tie(&child).ok();
+        Ok(IconHelper { child, ask, _tied, answers: Answers::read(answer) })
     }
 
     /// `own`: the item's own icon, not only that of its kind of file. After an error this helper is
@@ -191,7 +209,9 @@ pub fn run(args: &[OsString]) -> Option<u32> {
         EDIT => {
             let n = |i: usize| text(i).parse::<i32>().unwrap_or(0);
             let r = Rect { x: n(1), y: n(2), w: n(3), h: n(4) };
-            code(editor::edit(r, n(5).max(96) as u32, &text(7), n(6).max(0) as usize).map(|t| print(&t.unwrap_or_default())))
+            let c = |i: usize| from_hex(&text(i)).unwrap_or_default();
+            let colors = Colors { back: c(7), text: c(8) };
+            code(editor::edit(r, n(5).max(96) as u32, colors, &text(9), n(6).max(0) as usize).map(|t| print(&t.unwrap_or_default())))
         }
         _ => {
             let mode = if text(1) == "portal" { MenuMode::Portal } else { MenuMode::Shortcut };
@@ -388,6 +408,21 @@ fn shell_pick() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helper_that_hangs_ends_with_the_app() {
+        // Windows closes the handle when the app ends, however it ends.
+        let mut child = Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+        let job = tie(&child).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        drop(job);
+        let ended = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            child.try_wait().unwrap().is_some()
+        });
+        let _ = child.kill();
+        assert!(ended);
+    }
 
     #[test]
     fn an_answer_that_does_not_come_is_not_waited_for() {

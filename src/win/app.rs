@@ -1,6 +1,7 @@
 //! Owns all state and routes events. Anything that runs its own message loop (menus, message
 //! boxes) must happen while the state is not borrowed: those are the free functions.
 
+use super::editor::Colors;
 use super::fence_window::{self as fw, Drag, FenceWin, Moving, PortalView, Rename, cursor, message_cursor, rect_of};
 use super::paint::{self, FenceView, ItemView, Picture};
 use super::settings_window::{Change, Values};
@@ -886,9 +887,9 @@ fn fence_menu(id: u64) {
     }
     match tray::popup(MAIN.get(), &entries) {
         RENAME => {
-            if let Some(Some((r, dpi, title))) = with(|a| a.title_box(id)) {
+            if let Some(Some((r, dpi, title, colors))) = with(|a| a.title_box(id)) {
                 let all = title.encode_utf16().count();
-                ask_name(id, r, dpi, title, all, Rename::Fence(id));
+                ask_name(id, r, dpi, colors, title, all, Rename::Fence(id));
             }
         }
         CUSTOMIZE => customize(id),
@@ -967,20 +968,20 @@ pub fn pick_color(fence: u64, button: i32, now: Style, owner: HWND) {
 }
 
 fn rename_file(id: u64, target: &str) {
-    let Some(Some((r, dpi))) = with(|a| a.label_box(id, target)) else { return };
+    let Some(Some((r, dpi, colors))) = with(|a| a.label_box(id, target)) else { return };
     let path = PathBuf::from(target);
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     // Like Explorer: select the name without its ending.
     let stem = if path.is_dir() { None } else { path.file_stem().map(|s| s.to_string_lossy().encode_utf16().count()) };
     let select = stem.unwrap_or(name.encode_utf16().count());
-    ask_name(id, r, dpi, name, select, Rename::File(path));
+    ask_name(id, r, dpi, colors, name, select, Rename::File(path));
 }
 
-fn ask_name(fence: u64, r: Rect, dpi: u32, name: String, select: usize, what: Rename) {
+fn ask_name(fence: u64, r: Rect, dpi: u32, colors: Colors, name: String, select: usize, what: Rename) {
     with(|a| {
         a.hold(fence);
         a.out.run(move || {
-            let text = helper::ask_name(r, dpi, &name, select);
+            let text = helper::ask_name(r, dpi, colors, &name, select);
             Done::Typed { fence, what, text }
         })
     });
@@ -1820,21 +1821,21 @@ impl App {
         }
     }
 
-    fn title_box(&self, id: u64) -> Option<(Rect, u32, String)> {
+    fn title_box(&self, id: u64) -> Option<(Rect, u32, String, Colors)> {
         let (f, win) = (self.fence(id)?, self.win(id)?);
         let (r, dpi) = (self.place_of(win), self.dpi(win));
-        Some((Rect { y: r.y + layout::title_top(r.h, dpi, f.at_bottom), h: scale(TITLE_H, dpi), ..r }, dpi, f.title.clone()))
+        Some((Rect { y: r.y + layout::title_top(r.h, dpi, f.at_bottom), h: scale(TITLE_H, dpi), ..r }, dpi, f.title.clone(), Colors { back: f.style.title, text: f.style.text }))
     }
 
-    fn label_box(&self, id: u64, target: &str) -> Option<(Rect, u32)> {
-        let win = self.win(id)?;
+    fn label_box(&self, id: u64, target: &str) -> Option<(Rect, u32, Colors)> {
+        let (win, style) = (self.win(id)?, self.fence(id)?.style);
         let (r, dpi) = (self.place_of(win), self.dpi(win));
         let grid = self.grid(id)?;
         let index = (0..grid.count).find(|i| self.target(id, *i).is_some_and(|t| t == target))?;
         let c = grid.cell(index);
         let w = scale(200, dpi).max(c.w);
         let y = r.y + layout::body_top(dpi, self.at_bottom(id)) + scale(grid.icon + 8, dpi) + c.y;
-        Some((Rect { x: r.x + c.x + (c.w - w) / 2, y, w, h: scale(24, dpi) }, dpi))
+        Some((Rect { x: r.x + c.x + (c.w - w) / 2, y, w, h: scale(24, dpi) }, dpi, Colors { back: style.back, text: style.text }))
     }
 
     // ---- Items ----

@@ -8,6 +8,7 @@ use crate::items::{MenuResult, is_file_path};
 use crate::portal::{Entry, sort_entries, stamp};
 use crate::style::Rgb;
 use crate::veil::Spot;
+use std::collections::VecDeque;
 use std::io;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -71,6 +72,8 @@ pub fn start_icons(out: Outbox) -> Sender<IconJob> {
     tx
 }
 
+const FULL: Duration = Duration::from_secs(10);
+
 /// How long to wait for an icon. An item on a server that is switched off can hang for minutes.
 #[derive(Default)]
 struct Patience {
@@ -80,24 +83,42 @@ struct Patience {
 
 impl Patience {
     fn limit(&self) -> Duration {
-        Duration::from_secs(if self.lost { 2 } else { 10 })
+        if self.lost { Duration::from_secs(2) } else { FULL }
     }
 
-    fn learn(&mut self, late: bool) {
-        self.lost = late;
+    /// True if this item was cut short and deserves its full time later.
+    fn learn(&mut self, late: bool) -> bool {
+        std::mem::replace(&mut self.lost, late) && late
     }
 }
 
 fn icon_loop(rx: Receiver<IconJob>, out: Outbox) {
     let mut helper: Option<IconHelper> = None;
     let mut patience = Patience::default();
+    let mut later = VecDeque::new();
+    let send = |target, px, icon: Option<(u32, Vec<u8>)>| {
+        let bitmap = icon.and_then(|(px, bgra)| Bitmap::from_bgra(px as i32, &bgra));
+        out.send(Done::Icon { target, px, bitmap });
+    };
     loop {
         // The helper stays a moment for more work (scrolling), then goes, with all it loaded.
-        let wait = if helper.is_some() { Duration::from_secs(3) } else { Duration::MAX };
+        let wait = if !later.is_empty() { Duration::ZERO } else if helper.is_some() { Duration::from_secs(3) } else { Duration::MAX };
         let job = match rx.recv_timeout(wait) {
             Ok(job) => job,
             Err(RecvTimeoutError::Timeout) => {
-                helper = None;
+                // Nothing else to do: a second try, one at a time.
+                let Some((target, px)): Option<(String, i32)> = later.pop_front() else {
+                    helper = None;
+                    continue;
+                };
+                if helper.is_none() {
+                    helper = IconHelper::start().ok();
+                }
+                match helper.as_mut().map(|h| h.load(&target, px, true, FULL)) {
+                    Some(Ok(icon)) => send(target, px, icon),
+                    // It keeps the icon it got the first time.
+                    _ => helper = None,
+                }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => return,
@@ -110,15 +131,17 @@ fn icon_loop(rx: Receiver<IconJob>, out: Outbox) {
                 }
                 let icon = helper.as_mut()?.load(&target, job.px, own, patience.limit());
                 if own {
-                    patience.learn(icon.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::TimedOut));
+                    let late = icon.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::TimedOut);
+                    if patience.learn(late) {
+                        later.push_back((target.clone(), job.px));
+                    }
                 }
                 if icon.is_err() {
                     helper = None;
                 }
                 icon.ok()
             }).flatten();
-            let bitmap = icon.and_then(|(px, bgra)| Bitmap::from_bgra(px as i32, &bgra));
-            out.send(Done::Icon { target, px: job.px, bitmap });
+            send(target, job.px, icon);
         }
     }
 }
@@ -181,9 +204,10 @@ mod tests {
     fn many_hanging_items_do_not_each_take_the_full_time() {
         let mut p = Patience::default();
         assert_eq!(p.limit(), Duration::from_secs(10));
-        p.learn(true);
+        assert!(!p.learn(true)); // it had its time
         assert_eq!(p.limit(), Duration::from_secs(2));
-        p.learn(false);
+        assert!(p.learn(true)); // it may only have been slow
+        assert!(!p.learn(false));
         assert_eq!(p.limit(), Duration::from_secs(10));
     }
 

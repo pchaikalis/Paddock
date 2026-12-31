@@ -9,12 +9,12 @@ use crate::taskbar::Layout;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, PCWSTR, Result, w};
+use windows::core::{BOOL, PCSTR, PCWSTR, Result, w};
 
 /// WM_USER, which the `windows` crate does not name.
 pub const TBM_GETPOS: u32 = WM_USER;
@@ -42,6 +42,19 @@ fn setting(path: PCWSTR, name: PCWSTR) -> Option<u32> {
 fn bytes(c: u32) -> Rgb {
     let b = c.to_le_bytes();
     [b[0], b[1], b[2]]
+}
+
+/// Lets the menus of this process be dark when apps are. Windows has no documented way: these are
+/// SetPreferredAppMode (1: as the user chose) and FlushMenuThemes. Without them menus stay light.
+pub fn theme_menus() {
+    unsafe {
+        let Ok(lib) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+        let find = |n: usize| GetProcAddress(lib, PCSTR(n as *const u8));
+        if let (Some(mode), Some(flush)) = (find(135), find(136)) {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(i32) -> i32>(mode)(1);
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn()>(flush)();
+        }
+    }
 }
 
 impl Look {

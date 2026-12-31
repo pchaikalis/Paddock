@@ -1,6 +1,6 @@
 //! Shows the normal Windows menu for a file. Runs in the helper process only.
 
-use super::{helper, wide};
+use super::{helper, ui, wide};
 use crate::items::{MenuMode, MenuResult, is_blocked};
 use std::cell::RefCell;
 use windows::Win32::Foundation::*;
@@ -33,6 +33,7 @@ fn show(mode: MenuMode, x: i32, y: i32, target: &str) -> Result<MenuResult> {
         let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(target), None)?;
         let shell_menu: IContextMenu = item.BindToHandler(None, &BHID_SFUIObject)?;
         let owner = window()?;
+        ui::theme_menus();
         let menu = CreatePopupMenu()?;
         shell_menu.QueryContextMenu(menu, 0, FIRST, LAST, CMF_NORMAL | CMF_CANRENAME).ok()?;
         remove_blocked(menu, &shell_menu, mode);

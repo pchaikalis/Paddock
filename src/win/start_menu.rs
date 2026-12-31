@@ -326,7 +326,9 @@ impl Stage {
     }
 
     fn set(&mut self, s: Style) {
-        // Also what is below it depends on the style.
+        if s == self.style {
+            return;
+        }
         self.clear();
         self.style = s;
         self.prepare();
@@ -464,6 +466,8 @@ fn run(style: Style, says: Receiver<Say>, wake: &OwnedHandle) {
     }
     let _hooks = [EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED].map(|e| Hook::new(on_event, e, 0, 0));
     let mut stage = Stage { style, hosts: Vec::new(), others: Vec::new(), seen: Seen::new(), finder: Finder::default(), look: None, line: None, blur: None, drawn: None, now: 0, start: Instant::now() };
+    // Of a run that was killed.
+    restore();
     for h in core_windows() {
         if stage.know(h) == Some(Which::Search) && !cloaked(h) {
             stage.note(Notice::Shown(Which::Search));

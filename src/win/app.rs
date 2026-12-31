@@ -9,7 +9,7 @@ use super::steps::{self, Steps};
 use super::tray::{self, Command, Tray};
 use super::watcher::Watcher;
 use super::worker::{self, Done, IconJob, Outbox};
-use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_FOLDER, WM_STEP, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, folders, helper, mouse, overlay::{self, Blur}, registry, relocate, settings_window, taskbar::{self, Bars, Wanted}, taskbar_theme, ui, veil::{self, Veil}, wide};
+use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_FOLDER, WM_STEP, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, folders, helper, mouse, overlay::{self, Blur}, registry, relocate, settings_window, start_menu::{self, StartMenu}, taskbar::{self, Bars, Wanted}, taskbar_theme, ui, veil::{self, Veil}, wide};
 use crate::classic_menu;
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
@@ -23,6 +23,7 @@ use crate::presence::{self, Look, Presence, Rules};
 use crate::shelf::{self, Failed, Shelf};
 use crate::store::{self, Loaded};
 use crate::style::Style;
+use crate::start_menu::StartSettings;
 use crate::taskbar::{Layout, TaskbarSettings, Theme, enter_classic, leave_classic};
 use crate::veil as hiding;
 use std::cell::{Cell, RefCell};
@@ -123,6 +124,8 @@ pub struct App {
     veiled: Vec<hiding::Veiled>,
     /// Only while the taskbar is customized.
     bars: Option<Bars>,
+    /// Only while the Start menu has a theme.
+    start_menu: Option<StartMenu>,
     /// The buttons of the taskbar were moved to the left, or were there already.
     aligned: bool,
     taskbar_supported: bool,
@@ -216,8 +219,11 @@ pub fn run(first: Option<Action>) -> Result<()> {
                 // The end of the program. After a panic in another thread it goes on.
                 taskbar::crashed();
                 folders::crashed();
+                start_menu::restore();
             } else if here.name() == Some(taskbar::THREAD) {
                 taskbar::restore(false);
+            } else if here.name() == Some(start_menu::THREAD) {
+                start_menu::restore();
             }
         }));
         let main = create_main()?;
@@ -254,6 +260,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
             veil: None,
             veiled: Vec::new(),
             bars: None,
+            start_menu: None,
             aligned: false,
             taskbar_supported: true,
             folders_support: Support::default(),
@@ -276,6 +283,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
         // The last run may have been killed.
         app.restore_taskbar();
         app.update_taskbar();
+        app.start_start_menu();
         app.release_folders();
         app.start_folders();
         if app.settings.move_items && !std::mem::replace(&mut app.settings.asked_to_hide, true) {
@@ -668,6 +676,7 @@ pub fn apply(change: Change) {
                 if let Some(b) = &a.bars {
                     b.set(a.wanted_taskbar());
                 }
+                a.follow_start_menu();
             });
         }
         Change::ReplaceIcons(on) => {
@@ -702,6 +711,9 @@ pub fn apply(change: Change) {
         Change::TaskbarTheme(n) => change_taskbar(|t| t.theme = n),
         Change::TaskbarFade(on) => change_taskbar(|t| t.fade = on),
         Change::TaskbarFull(on) => change_taskbar(|t| t.now_mut().full = on),
+        Change::StartMenu(on) => change_start_menu(|t| t.on = on),
+        Change::StartTheme(n) => change_start_menu(|t| t.theme = n),
+        Change::StartOpacity(n) => change_start_menu(|t| t.opacity = n),
         Change::Folders(on) => change_folders(|f| f.on = on),
         Change::FolderLook(l) => change_folders(|f| f.look = l),
         Change::FolderView(v) => change_folders(|f| f.view = v),
@@ -752,6 +764,15 @@ fn change_taskbar(change: impl FnOnce(&mut TaskbarSettings)) {
         a.settings.clamp();
         a.save_now();
         a.update_taskbar();
+    });
+}
+
+fn change_start_menu(change: impl FnOnce(&mut StartSettings)) {
+    with(|a| {
+        change(&mut a.settings.start_menu);
+        a.settings.clamp();
+        a.save_now();
+        a.update_start_menu();
     });
 }
 
@@ -1314,6 +1335,10 @@ impl App {
             theme: s.taskbar.theme,
             blur: overlay::blur_for(s.taskbar.theme),
             fade: s.taskbar.fade,
+            start_on: s.start_menu.on,
+            start_theme: s.start_menu.theme,
+            start_opacity: s.start_menu.opacity,
+            start_blur: overlay::blur_for(s.start_menu.theme),
             folders: s.folders.on,
             folder_look: s.folders.look,
             folder_view: s.folders.view,
@@ -1461,6 +1486,7 @@ impl App {
         self.save_now();
         self.settle_all();
         self.put_back();
+        self.release_start_menu();
         self.release_taskbar();
         self.release_folders();
         let start = Instant::now();
@@ -1605,6 +1631,7 @@ impl App {
             // Windows' own animations may have been switched off or on, too.
             b.set(self.wanted_taskbar());
         }
+        self.follow_start_menu();
         self.start_folders();
     }
 
@@ -1715,6 +1742,51 @@ impl App {
             folders::undress(before);
             folders::note(None);
             self.save_now();
+        }
+    }
+
+    // ---- The Start menu ----
+
+    /// None: as Windows shows it.
+    fn wanted_start_menu(&self) -> Option<start_menu::Style> {
+        let t = &self.settings.start_menu;
+        let theme = t.theme_now(overlay::blur_for(t.theme) == Blur::Yes);
+        let smooth = self.settings.animations && steps::windows_animates();
+        let wanted = t.on && theme != Theme::Plain && !ui::high_contrast();
+        wanted.then(|| start_menu::Style { theme, accent: ui::Look::now().accent, dark: ui::dark_taskbar(), opacity: t.opacity, smooth })
+    }
+
+    /// At the start of the program: the last run may have been killed.
+    fn start_start_menu(&mut self) {
+        self.update_start_menu();
+        if self.start_menu.is_none() {
+            // Its thread does so too. A Start menu that hangs must not hold this one up.
+            std::thread::spawn(start_menu::restore);
+        }
+    }
+
+    /// Makes it look as the settings say.
+    fn update_start_menu(&mut self) {
+        let Some(s) = self.wanted_start_menu() else {
+            self.release_start_menu();
+            return;
+        };
+        if !self.start_menu.as_ref().is_some_and(|m| m.set(s)) {
+            self.start_menu = StartMenu::start(s);
+        }
+    }
+
+    /// Something in Windows has changed. If its thread has crashed, it stays off until the user changes a setting.
+    fn follow_start_menu(&mut self) {
+        match (&self.start_menu, self.wanted_start_menu()) {
+            (Some(m), Some(s)) => _ = m.set(s),
+            _ => self.update_start_menu(),
+        }
+    }
+
+    fn release_start_menu(&mut self) {
+        if let Some(m) = self.start_menu.take() {
+            m.stop();
         }
     }
 

@@ -272,8 +272,8 @@ pub enum Kind<'a> {
     Choice(&'a str),
     /// A taskbar layout, with a drawing of it above its name.
     Layout(Layout),
-    /// A theme for it and its name, the same way.
-    Theme(Theme, &'a str),
+    /// A theme for it and its name, the same way. True: for the Start menu.
+    Theme(Theme, &'a str, bool),
     Push,
     /// Shows a colour.
     Swatch(Rgb),
@@ -344,13 +344,14 @@ pub fn draw(d: &NMCUSTOMDRAW, look: &Look, fonts: &Fonts, dpi: u32, under: Rgb, 
             draw_taskbar(&mut c, l, screen, dpi, look.line, icons);
             c.text(fonts.body, &name(h), Rect { x: 0, y: s(46), w: cx, h: s(22) }, pale, DT_CENTER);
         }
-        Kind::Theme(t, label) => {
+        Kind::Theme(t, label, panel) => {
             let line = if on && off { look.faint } else if on { look.accent } else if look.card == look.back { look.line } else { look.card };
             let inside = if hot || down { look.hot } else { look.card };
             c.framed(whole, s(6), s(2), line, inside);
             let ink = if on && !off { look.accent } else { look.faint };
-            draw_theme(&mut c, t, Rect { x: s(20), y: s(11), w: cx - 2 * s(20), h: s(16) }, dpi, look, inside, ink);
-            c.text(fonts.body, label, Rect { x: 0, y: s(32), w: cx, h: s(22) }, pale, DT_CENTER);
+            let place = if panel { Rect { x: (cx - s(44)) / 2, y: s(12), w: s(44), h: s(44) } } else { Rect { x: s(20), y: s(11), w: cx - 2 * s(20), h: s(16) } };
+            draw_theme(&mut c, t, place, if panel { 2 } else { 1 }, dpi, look, inside, ink);
+            c.text(fonts.body, label, Rect { x: 0, y: cy - s(26), w: cx, h: s(22) }, pale, DT_CENTER);
         }
         Kind::Choice(_) | Kind::Push => {
             let (line, inside, ink) = if on && off { (look.faint, look.card, look.faint) } else if on { (look.accent, look.accent, look.on_accent) } else { (look.line, if hot || down { look.hot } else { look.card }, ink) };
@@ -408,8 +409,9 @@ fn draw_taskbar(c: &mut Canvas, l: Layout, screen: Rect, dpi: u32, bar: Rgb, ico
     }
 }
 
-/// A small bar with three buttons, in the theme.
-fn draw_theme(c: &mut Canvas, t: Theme, r: Rect, dpi: u32, look: &Look, back: Rgb, icons: Rgb) {
+/// A small bar or panel with rows of three buttons, in the theme.
+#[allow(clippy::too_many_arguments)]
+fn draw_theme(c: &mut Canvas, t: Theme, r: Rect, rows: i32, dpi: u32, look: &Look, back: Rgb, icons: Rgb) {
     let s = |n| scale(n, dpi);
     let mix = |a: Rgb, b: Rgb, of_b: u32| std::array::from_fn(|i| ((a[i] as u32 * (100 - of_b) + b[i] as u32 * of_b) / 100) as u8);
     match t {
@@ -429,8 +431,10 @@ fn draw_theme(c: &mut Canvas, t: Theme, r: Rect, dpi: u32, look: &Look, back: Rg
         }
     }
     let (dot, step) = (s(5), s(10));
-    for i in 0..3 {
-        c.round(Rect { x: r.x + (r.w - 2 * step - dot) / 2 + i * step, y: r.y + (r.h - dot) / 2, w: dot, h: dot }, s(1), if t == Theme::Frosted { look.text } else { icons });
+    let start = |room: i32, count: i32| (room - (count - 1) * step - dot) / 2;
+    for i in 0..3 * rows {
+        let (x, y) = (r.x + start(r.w, 3) + i % 3 * step, r.y + start(r.h, rows) + i / 3 * step);
+        c.round(Rect { x, y, w: dot, h: dot }, s(1), if t == Theme::Frosted { look.text } else { icons });
     }
 }
 

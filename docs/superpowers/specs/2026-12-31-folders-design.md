@@ -1,6 +1,6 @@
 # Folder window styles
 
-Draft of 2026-12-31, waiting for approval. Glass, Mica and Tidy view were chosen by the user from five researched styles.
+Approved on 2026-12-31. Glass, Mica and Tidy view were chosen by the user from five researched styles.
 
 ## Why
 
@@ -29,7 +29,7 @@ Windows 11, build 26300, dark mode, on a folder window opened for the test. From
 | Changing the saved view of one folder (`Shell\Bags`: `LogicalViewMode`, `Mode`, `IconSize`) | Works the next time the folder opens, without restarting Explorer |
 | Putting the three values back | Works, exact |
 
-The account it was tried on has 323 saved folder views. That is why Tidy view must be able to put them back.
+The account it was tried on has 323 saved views: 188 of ordinary folders, 108 of file dialogs, the rest of search results, archives and the like. 103 of the 188 are OneDrive folders, which Windows lists under types of their own (`StorageProviderGeneric` and so on). That is why Tidy view must be able to put them back.
 
 **Not tried yet:** light mode, Windows' "Transparency effects" switched off, high contrast, a window that is not active, several monitors, compact rows (`UseCompactMode`), and memory and processor use.
 
@@ -74,10 +74,11 @@ A fifth category, **Folders**, between Taskbar and Fences:
 
 ## Behavior of Tidy view
 
-- It changes the three values of saved views of ordinary folders: general, documents, pictures, music, videos and downloads. The desktop itself, file dialogs, This PC, search results and the like are left alone.
+- It changes the three values of saved views of ordinary folders: general, documents, pictures, music, videos and downloads, also in OneDrive. The desktop itself, file dialogs, This PC, search results and the like are left alone.
 - Column widths, sorting, grouping and window positions stay.
 - Before anything is changed, the earlier values are written to a file beside the settings. If that fails, nothing is changed.
 - Pressing it again with another view keeps the first earlier values, so "Put back" always returns to the user's own.
+- After a view the user has changed since, pressing it again counts that one as their own.
 - "Put back" returns only values that are still the ones Paddock set. A view the user has changed since stays theirs.
 - It stays after Paddock closes, since these are Windows' own settings. The uninstaller puts it back.
 - **Limit:** folders without a saved view keep opening as Windows decides (mostly Details, pictures as large icons) until the button is pressed again after they were opened once. Folders open at that moment may save their old view when they close; the page says to close them first.

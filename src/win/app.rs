@@ -1592,7 +1592,9 @@ impl App {
             body_top: layout::body_top(grid.dpi, f.at_bottom),
         };
         let percent = if win.look.dimmed { self.settings.auto_hide_percent } else { 100 };
-        paint::show(win.hwnd, r, &view, (255 * percent / 100) as u8);
+        if let Some(mut p) = paint::draw_fence(r.w, r.h, &view) {
+            p.put(win.hwnd, r, true, (255 * percent / 100) as u8);
+        }
     }
 
     /// The same icon in another size, until the right one is loaded.

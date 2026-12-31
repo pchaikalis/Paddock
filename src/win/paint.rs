@@ -2,7 +2,7 @@
 
 use super::{Bitmap, new_dib};
 use crate::layout::{Grid, Rect, TITLE_H, scale};
-use crate::style::{Rgb, Style, Align, blend, coverage, even_out, title_span};
+use crate::style::{Rgb, Style, Align, blend, coverage, even_out, round_edge, title_span};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
@@ -120,30 +120,65 @@ impl Drop for Layer {
     }
 }
 
-/// Draws the fence and puts it on the screen at `r`, position, size and contents in one step.
-/// `strength` is the opacity of the whole, of 255.
-pub fn show(hwnd: HWND, r: Rect, v: &FenceView, strength: u8) {
-    if r.w <= 0 || r.h <= 0 {
-        return;
+/// A fence drawn and ready to be shown, whole or in part, as often as needed.
+pub struct Picture {
+    layer: Layer,
+    w: i32,
+    h: i32,
+    radius: i32,
+}
+
+pub fn draw_fence(w: i32, h: i32, v: &FenceView) -> Option<Picture> {
+    if w <= 0 || h <= 0 {
+        return None;
     }
-    let (Some(mut black), Some(mut white)) = (Layer::new(r.w, r.h), Layer::new(r.w, r.h)) else { return };
+    let (mut black, mut white) = (Layer::new(w, h)?, Layer::new(w, h)?);
     unsafe {
         let f = font(v.grid.dpi);
         for (l, back) in [(&black, COLORREF(0)), (&white, COLORREF(0xFFFFFF))] {
             let old = SelectObject(l.dc, f.into());
             SetBkMode(l.dc, TRANSPARENT);
-            fill(l.dc, rect(0, 0, r.w, r.h), back);
-            draw(l.dc, r.w, r.h, v);
+            fill(l.dc, rect(0, 0, w, h), back);
+            draw(l.dc, w, h, v);
             SelectObject(l.dc, old);
         }
         let _ = DeleteObject(f.into());
     }
-    finish(black.pixels(), white.pixels(), r.w, r.h, v);
-    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: strength, AlphaFormat: AC_SRC_ALPHA as u8 };
-    let (at, size, from) = (POINT { x: r.x, y: r.y }, SIZE { cx: r.w, cy: r.h }, POINT::default());
-    unsafe {
-        let _ = UpdateLayeredWindow(hwnd, None, Some(&at), Some(&size), Some(black.dc), Some(&from), COLORREF(0), Some(&blend), ULW_ALPHA);
+    finish(black.pixels(), white.pixels(), w, h, v);
+    Some(Picture { layer: black, w, h, radius: v.style.corner(w, h, v.grid.dpi) })
+}
+
+impl Picture {
+    /// Puts it on the screen at `r`, position, size and contents in one step. If `r` is less high,
+    /// only the part next to the title shows: `from_top` or from the bottom. `strength` is the
+    /// opacity of the whole, of 255.
+    pub fn put(&mut self, hwnd: HWND, r: Rect, from_top: bool, strength: u8) {
+        let h = r.h.clamp(1, self.h);
+        let first = if from_top { 0 } else { self.h - h };
+        // The edge where it is cut gets round corners too, only for this time.
+        let radius = if h < self.h { self.radius.min(h / 2) } else { 0 };
+        let row = self.w as usize * 4;
+        let edge = if from_top { h - radius } else { first } as usize * row;
+        let edge = edge..edge + radius as usize * row;
+        let whole = self.layer.pixels()[edge.clone()].to_vec();
+        round_edge(&mut self.layer.pixels()[edge.clone()], self.w, radius, !from_top);
+        let (at, size, from) = (POINT { x: r.x, y: r.y }, SIZE { cx: self.w, cy: h }, POINT { x: 0, y: first });
+        unsafe {
+            let _ = UpdateLayeredWindow(hwnd, None, Some(&at), Some(&size), Some(self.layer.dc), Some(&from), COLORREF(0), Some(&solid(strength)), ULW_ALPHA);
+        }
+        self.layer.pixels()[edge].copy_from_slice(&whole);
     }
+}
+
+/// Changes only the opacity of what the window shows.
+pub fn fade(hwnd: HWND, strength: u8) {
+    unsafe {
+        let _ = UpdateLayeredWindow(hwnd, None, None, None, None, None, COLORREF(0), Some(&solid(strength)), ULW_ALPHA);
+    }
+}
+
+fn solid(strength: u8) -> BLENDFUNCTION {
+    BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: strength, AlphaFormat: AC_SRC_ALPHA as u8 }
 }
 
 /// Turns the two drawings into one with real transparency, in `black`.

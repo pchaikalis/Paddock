@@ -4,10 +4,11 @@
 //! It fades the taskbar too. It exists only while there is something for it to do.
 //! See docs/superpowers/specs/2026-12-31-taskbar-themes-design.md.
 
+use super::overlay::{MORE, STAY, corners, make, program_of, set_blur, strength};
 use super::paint::{self, Layer};
 use super::steps::next_frame;
 use super::taskbar::{THREAD, place, rect, screen_of, try_change};
-use super::{from_wide, ui};
+use super::from_wide;
 use crate::layout::Rect;
 use crate::taskbar::{Shape, Theme, sliding};
 use crate::taskbar_theme::{Drawing, Fade, Use, belongs_to_taskbar, floor_of, paint as draw, parts_or_whole, room};
@@ -18,14 +19,12 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, PWSTR, Result, s, w};
+use windows::core::w;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Style {
@@ -64,7 +63,6 @@ static PLACES: Mutex<Vec<(isize, Rect)>> = Mutex::new(Vec::new());
 const AGAIN: Duration = Duration::from_millis(200);
 /// When to try again what another thread has held up.
 const LATE_MS: u64 = 30;
-const CLASS: PCWSTR = w!("PaddockTheme");
 const FLASH: usize = 0x8006;
 
 thread_local! {
@@ -152,82 +150,17 @@ pub fn mouse_at(x: i32, y: i32) {
     }
 }
 
-// ---- Blur ----
-
-/// Whether Windows can show what is behind a window blurred.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Blur {
-    Yes,
-    /// Transparency effects are off, or high contrast is on.
-    Off,
-    Refused,
-}
-
-#[repr(C)]
-struct Accent {
-    state: i32,
-    flags: i32,
-    /// ABGR.
-    tint: u32,
-    animation: i32,
-}
-
-#[repr(C)]
-struct Attribute {
-    which: i32,
-    data: *mut Accent,
-    size: usize,
-}
-
-/// Not documented by Microsoft, so it may be missing or refuse. Only for our own windows.
-fn set_blur(h: HWND, dark: bool) -> bool {
-    let mut a = Accent { state: 4, flags: 0, tint: if dark { 0x4030_2830 } else { 0x40F0_F0F0 }, animation: 0 };
-    let mut what = Attribute { which: 19, data: &mut a, size: size_of::<Accent>() };
-    unsafe {
-        let Some(f) = GetModuleHandleW(w!("user32.dll")).ok().and_then(|m| GetProcAddress(m, s!("SetWindowCompositionAttribute"))) else { return false };
-        let f = std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(HWND, *mut Attribute) -> i32>(f);
-        f(h, &mut what) != 0
-    }
-}
-
-pub fn blur() -> Blur {
-    static WORKS: OnceLock<bool> = OnceLock::new();
-    let works = || {
-        let Ok(h) = make(None, false) else { return false };
-        let works = set_blur(h, true);
-        unsafe {
-            let _ = DestroyWindow(h);
-        }
-        works
-    };
-    if !ui::transparency() {
-        Blur::Off
-    } else if *WORKS.get_or_init(works) {
-        Blur::Yes
-    } else {
-        Blur::Refused
-    }
-}
-
-/// Asks Windows only if the theme needs it.
-pub fn blur_for(theme: Theme) -> Blur {
-    if theme == Theme::Frosted { blur() } else { Blur::Yes }
-}
-
 // ---- Windows ----
 
-unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        _ if msg == shell_message() => {
-            if wp.0 == FLASH {
-                ATTENTION.set(true);
-            }
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(h, msg, wp, lp) },
+/// A program asks for attention.
+fn heard(msg: u32, wp: WPARAM) -> bool {
+    if msg != shell_message() {
+        return false;
     }
+    if wp.0 == FLASH {
+        ATTENTION.set(true);
+    }
+    true
 }
 
 fn shell_message() -> u32 {
@@ -235,26 +168,10 @@ fn shell_message() -> u32 {
     *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) })
 }
 
-/// Hidden at first. With an owner it is a drawing, otherwise one to be blurred.
-fn make(owner: Option<HWND>, topmost: bool) -> Result<HWND> {
-    unsafe {
-        let inst = GetModuleHandleW(None)?;
-        // Fails if it is there already.
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), lpszClassName: CLASS, hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0), ..Default::default() });
-        let mut ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED;
-        if topmost {
-            ex |= WS_EX_TOPMOST;
-        }
-        CreateWindowExW(ex, CLASS, None, WS_POPUP, 0, 0, 1, 1, owner, None, Some(inst.into()), None)
-    }
-}
-
 fn is_topmost(h: HWND) -> bool {
     let style = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) };
     style & WS_EX_TOPMOST.0 as isize != 0
 }
-
-const STAY: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(SWP_NOMOVE.0 | SWP_NOSIZE.0 | SWP_NOACTIVATE.0 | SWP_NOOWNERZORDER.0);
 
 /// What belongs to one taskbar.
 struct Over {
@@ -351,22 +268,19 @@ impl Over {
         while self.blurs.len() < d.parts.len() {
             let Ok(h) = make(None, false) else { return };
             unsafe {
-                let none = 0xFFFF_FFFEu32;
-                let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, (&raw const none).cast(), 4);
                 let _ = SetLayeredWindowAttributes(h, COLORREF(0), strength(self.now), LWA_ALPHA);
             }
             self.blurs.push(h);
         }
         for (h, p) in self.blurs.iter().zip(&d.parts) {
-            // 1: none, 3: small, 2: normal.
-            let corners: i32 = match p.radius * 96 / d.dpi.max(1) as i32 {
+            let round = match p.radius * 96 / d.dpi.max(1) as i32 {
                 ..=1 => 1,
                 2..=5 => 3,
                 _ => 2,
             };
             set_blur(*h, dark);
+            corners(*h, round);
             unsafe {
-                let _ = DwmSetWindowAttribute(*h, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const corners).cast(), 4);
                 let _ = SetWindowPos(*h, Some(self.bar), at.x + p.rect.x, at.y + p.rect.y, p.rect.w, p.rect.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
         }
@@ -421,10 +335,6 @@ impl Over {
     }
 }
 
-fn strength(percent: u32) -> u8 {
-    (255 * percent.min(100) / 100) as u8
-}
-
 // ---- Notices ----
 
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, h: HWND, object: i32, _: i32, _: u32, _: u32) {
@@ -457,7 +367,7 @@ struct Ear(HWND);
 
 impl Ear {
     fn new() -> Option<Ear> {
-        shell_message();
+        MORE.set(heard);
         let h = make(None, false).ok()?;
         unsafe {
             let _ = RegisterShellHookWindow(h);
@@ -473,19 +383,6 @@ impl Drop for Ear {
             let _ = DestroyWindow(self.0);
         }
     }
-}
-
-fn program_of(h: HWND) -> String {
-    let mut pid = 0;
-    let (mut name, mut n) = ([0u16; 260], 260);
-    unsafe {
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        if let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            let _ = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut n);
-            let _ = CloseHandle(p);
-        }
-    }
-    from_wide(&name).rsplit('\\').next().unwrap_or_default().to_owned()
 }
 
 /// The monitor on which the taskbar, or something it has opened, is in front.
@@ -659,6 +556,7 @@ fn run(style: Style, says: Receiver<Say>, wake: &OwnedHandle, ended: Arc<AtomicB
 
 #[cfg(test)]
 mod tests {
+    use super::super::overlay::ours;
     use super::*;
     use std::thread::sleep;
 
@@ -675,12 +573,9 @@ mod tests {
         assert_eq!([at(0, 1031), at(1920, 1019), at(3840, 1050), at(-1, 1050)], [None; 4]);
     }
 
-    fn all_of(class: PCWSTR) -> Vec<HWND> {
-        let (mut all, mut last) = (Vec::new(), None);
-        while let Ok(h) = unsafe { FindWindowExW(None, last, class, None) } {
-            all.push(h);
-            last = Some(h);
-        }
+    /// The visible ones of this program: the user's Paddock may have some too.
+    fn shown() -> Vec<HWND> {
+        let mut all = ours();
         all.retain(|h| unsafe { IsWindowVisible(*h) }.as_bool());
         all
     }
@@ -711,7 +606,7 @@ mod tests {
             pump(300);
             let order = || {
                 let all = std::iter::successors(GetTopWindow(None).ok(), |h| GetWindow(*h, GW_HWNDNEXT).ok());
-                let line = all_of(CLASS)[0];
+                let line = shown()[0];
                 all.filter_map(|h| [(line, "line"), (film, "film"), (bar, "bar")].iter().find(|n| n.0 == h).map(|n| n.1)).collect::<Vec<_>>()
             };
             assert_eq!(order(), ["line", "bar", "film"]);
@@ -768,7 +663,7 @@ mod tests {
             let t = Themes::start(STYLE).unwrap();
             follow(bar, Some(&parts));
             pump(300);
-            let line = all_of(CLASS);
+            let line = shown();
             assert_eq!(line.len(), 1);
             assert_eq!(rect(place(line[0])), rect(place(bar)));
             assert_eq!(GetWindow(line[0], GW_OWNER).unwrap(), bar);
@@ -778,7 +673,7 @@ mod tests {
             assert_eq!(WindowFromPoint(POINT { x: 311, y: 520 }), bar);
             t.set(Style { theme: Theme::Frosted, ..STYLE });
             pump(300);
-            let mut blurs = all_of(CLASS);
+            let mut blurs = shown();
             blurs.retain(|h| *h != line[0]);
             let mut at: Vec<i32> = blurs.iter().map(|h| place(*h).left).collect();
             at.sort();
@@ -786,12 +681,12 @@ mod tests {
             assert!(blurs.contains(&GetWindow(bar, GW_HWNDNEXT).unwrap()));
             follow(bar, None);
             pump(200);
-            assert!(all_of(CLASS).is_empty());
+            assert!(shown().is_empty());
             follow(bar, Some(&parts[..1]));
             pump(200);
-            assert_eq!(all_of(CLASS).len(), 2);
+            assert_eq!(shown().len(), 2);
             t.stop();
-            assert!(FindWindowExW(None, None, CLASS, None).is_err());
+            assert!(ours().is_empty());
             let _ = DestroyWindow(bar);
         }
     }

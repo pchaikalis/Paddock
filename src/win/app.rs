@@ -9,7 +9,7 @@ use super::steps::{self, Steps};
 use super::tray::{self, Command, Tray};
 use super::watcher::Watcher;
 use super::worker::{self, Done, IconJob, Outbox};
-use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_FOLDER, WM_STEP, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, folders, helper, mouse, registry, relocate, settings_window, taskbar::{self, Bars, Wanted}, taskbar_theme::{self, Blur}, ui, veil::{self, Veil}, wide};
+use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_FOLDER, WM_STEP, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, folders, helper, mouse, overlay::{self, Blur}, registry, relocate, settings_window, taskbar::{self, Bars, Wanted}, taskbar_theme, ui, veil::{self, Veil}, wide};
 use crate::classic_menu;
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
@@ -696,8 +696,8 @@ pub fn apply(change: Change) {
         }
         Change::Taskbar(on) => change_taskbar(|t| t.on = on),
         Change::TaskbarLayout(l) => change_taskbar(|t| t.layout = l),
-        Change::TaskbarOpacity(n) => change_taskbar(|t| t.set_opacity(n, taskbar_theme::blur_for(t.theme) == Blur::Yes)),
-        Change::TaskbarCorners(n) => change_taskbar(|t| t.set_corners(n as i32, taskbar_theme::blur_for(t.theme) == Blur::Yes)),
+        Change::TaskbarOpacity(n) => change_taskbar(|t| t.set_opacity(n, overlay::blur_for(t.theme) == Blur::Yes)),
+        Change::TaskbarCorners(n) => change_taskbar(|t| t.set_corners(n as i32, overlay::blur_for(t.theme) == Blur::Yes)),
         Change::TaskbarSpace(n) => change_taskbar(|t| t.now_mut().space = n as i32),
         Change::TaskbarTheme(n) => change_taskbar(|t| t.theme = n),
         Change::TaskbarFade(on) => change_taskbar(|t| t.fade = on),
@@ -1309,10 +1309,10 @@ impl App {
             move_items: s.move_items,
             taskbar: s.taskbar.on,
             layout: s.taskbar.layout,
-            adjust: s.taskbar.look_now(taskbar_theme::blur_for(s.taskbar.theme) == Blur::Yes),
+            adjust: s.taskbar.look_now(overlay::blur_for(s.taskbar.theme) == Blur::Yes),
             taskbar_supported: self.taskbar_supported,
             theme: s.taskbar.theme,
-            blur: taskbar_theme::blur_for(s.taskbar.theme),
+            blur: overlay::blur_for(s.taskbar.theme),
             fade: s.taskbar.fade,
             folders: s.folders.on,
             folder_look: s.folders.look,
@@ -1723,7 +1723,7 @@ impl App {
     fn wanted_taskbar(&self) -> Wanted {
         let t = &self.settings.taskbar;
         let smooth = self.settings.animations && steps::windows_animates();
-        let blur = taskbar_theme::blur_for(t.theme) == Blur::Yes;
+        let blur = overlay::blur_for(t.theme) == Blur::Yes;
         let (theme, adjust, look) = (t.theme_now(blur), t.look_now(blur), ui::Look::now());
         let style = taskbar_theme::Style { theme, accent: look.accent, dark: ui::dark_taskbar(), opacity: adjust.opacity, fade: t.fade, smooth };
         Wanted { layout: t.layout, adjust, smooth, theme: ((theme != Theme::Plain || t.fade) && !ui::high_contrast()).then_some(style) }

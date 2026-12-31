@@ -868,7 +868,7 @@ mod tests {
 
     fn drawing_of(bar: HWND) -> Option<HWND> {
         let mut last = None;
-        while let Ok(h) = unsafe { FindWindowExW(None, last, w!("PaddockTheme"), None) } {
+        while let Ok(h) = unsafe { FindWindowExW(None, last, crate::win::overlay::CLASS, None) } {
             if unsafe { GetWindow(h, GW_OWNER) }.is_ok_and(|o| o == bar) {
                 return Some(h);
             }

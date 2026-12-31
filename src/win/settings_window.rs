@@ -6,7 +6,7 @@ use super::{app, tray};
 use crate::folders::{Fit, FolderLook, View};
 use crate::layout::{Rect, scale};
 use crate::model::{HIDE_PERCENT, HIDE_SECS};
-use super::taskbar_theme::Blur;
+use super::overlay::Blur;
 use crate::taskbar::{self, Adjust, Layout, Theme};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::*;

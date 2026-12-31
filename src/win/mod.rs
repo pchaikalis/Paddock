@@ -10,6 +10,7 @@ pub mod folders;
 pub mod helper;
 pub mod item_menu;
 pub mod mouse;
+pub mod overlay;
 pub mod paint;
 pub mod registry;
 pub mod relocate;

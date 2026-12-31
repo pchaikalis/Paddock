@@ -2,6 +2,7 @@
 
 use crate::items::same_path;
 use crate::layout::{ICON, ICONS, MIN_H, MIN_W};
+use crate::start_menu::StartSettings;
 use crate::style::Style;
 use crate::folders::FolderSettings;
 use crate::taskbar::TaskbarSettings;
@@ -35,6 +36,7 @@ pub struct Settings {
     /// The user was asked once about items that were in fences before they could leave the desktop.
     pub asked_to_hide: bool,
     pub taskbar: TaskbarSettings,
+    pub start_menu: StartSettings,
     pub folders: FolderSettings,
     /// Fences and the taskbar move and fade smoothly.
     pub animations: bool,
@@ -60,6 +62,7 @@ impl Default for Settings {
             move_items: true,
             asked_to_hide: false,
             taskbar: TaskbarSettings::default(),
+            start_menu: StartSettings::default(),
             folders: FolderSettings::default(),
             animations: true,
         }
@@ -153,6 +156,7 @@ impl Settings {
         self.auto_hide_secs = self.auto_hide_secs.clamp(HIDE_SECS.0, HIDE_SECS.1);
         self.auto_hide_percent = self.auto_hide_percent.clamp(HIDE_PERCENT.0, HIDE_PERCENT.1);
         self.taskbar.clamp();
+        self.start_menu.clamp();
         for f in &mut self.fences {
             f.style.clamp();
             f.placement.w = f.placement.w.max(MIN_W);

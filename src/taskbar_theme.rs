@@ -75,6 +75,15 @@ impl Sheet<'_> {
     }
 }
 
+/// Of the line or the light edge, inside the edge of a part.
+pub fn line_width(theme: Theme, dpi: u32) -> i32 {
+    match theme {
+        Theme::Plain => 0,
+        Theme::Outline => scale(2, dpi),
+        Theme::Floating | Theme::Frosted => scale(1, dpi),
+    }
+}
+
 /// Premultiplied BGRA for a window at `at`. The parts belong to the taskbar at `bar`.
 pub fn paint(d: &Drawing, bar: Rect, at: Rect, pixels: &mut [u8]) {
     pixels.fill(0);
@@ -91,10 +100,11 @@ pub fn paint(d: &Drawing, bar: Rect, at: Rect, pixels: &mut [u8]) {
             sheet.change(larger(r, s(REACH) + s(DROP)), straight(r, radius), strength, |px, v| px[3] = px[3].max(v as u8));
         }
     }
-    let (color, strength, width) = match d.theme {
+    let width = line_width(d.theme, d.dpi);
+    let (color, strength) = match d.theme {
         Theme::Plain => return,
-        Theme::Outline => (d.accent, 255.0, s(2)),
-        Theme::Floating | Theme::Frosted => ([255; 3], EDGE, s(1)),
+        Theme::Outline => (d.accent, 255.0),
+        Theme::Floating | Theme::Frosted => ([255; 3], EDGE),
     };
     for p in &d.parts {
         let (r, radius) = (moved(p), p.radius);

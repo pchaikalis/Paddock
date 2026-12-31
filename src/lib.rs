@@ -12,6 +12,7 @@ pub mod motion;
 pub mod portal;
 pub mod presence;
 pub mod shelf;
+pub mod start_menu;
 pub mod store;
 pub mod style;
 pub mod taskbar;

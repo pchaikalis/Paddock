@@ -1,0 +1,278 @@
+//! Themes for the Windows Start menu: where its panel is, what is drawn around it, and when.
+//! See docs/superpowers/specs/2026-12-31-start-menu-design.md.
+
+use crate::layout::{Rect, scale};
+use crate::motion::ease;
+use crate::taskbar::{Shape, Theme};
+use crate::taskbar_theme::{Drawing, line_width, room};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartSettings {
+    pub on: bool,
+    pub theme: Theme,
+    /// Percent, only with Frosted.
+    #[serde(deserialize_with = "crate::model::whole")]
+    pub opacity: u32,
+}
+
+/// Text and icons fade too: with less, small text is hard to read.
+pub const OPACITY: (u32, u32) = (60, 90);
+
+impl Default for StartSettings {
+    fn default() -> Self {
+        StartSettings { on: false, theme: Theme::Plain, opacity: 80 }
+    }
+}
+
+impl StartSettings {
+    pub fn clamp(&mut self) {
+        self.opacity = self.opacity.clamp(OPACITY.0, OPACITY.1);
+    }
+
+    /// What shows. `blur`: Windows can do it.
+    pub fn theme_now(&self, blur: bool) -> Theme {
+        if self.theme == Theme::Frosted && !blur { Theme::Plain } else { self.theme }
+    }
+}
+
+/// In 96-DPI units: the panel's corners, how far inside the search window its edge is, and how far
+/// inside the panel its own search box begins.
+const RADIUS: i32 = 8;
+const MARGIN: i32 = 12;
+const FIELD: i32 = 33;
+/// The search box is this near to the panel's upper edge once it stands.
+const FIELD_TOP: i32 = 30;
+
+/// Where the panel is. While Start itself shows, it can be narrower than the search window: then
+/// `field` is its search box. None if that is not Start as we know it, or it still slides.
+pub fn panel_of(search: Rect, field: Option<Rect>, work: Rect, dpi: u32) -> Option<Rect> {
+    let m = scale(MARGIN, dpi);
+    let mut p = Rect { x: search.x + m, y: search.y + m, w: search.w - 2 * m, h: search.h - 2 * m };
+    if let Some(f) = field {
+        let by = scale(FIELD, dpi);
+        let stands = f.w > 0 && f.y >= p.y && f.y <= p.y + scale(FIELD_TOP, dpi) && f.x - by >= p.x && f.x + f.w + by <= p.x + p.w;
+        if !stands {
+            return None;
+        }
+        (p.x, p.w) = (f.x - by, f.w + 2 * by);
+    }
+    let fits = p.w > 0 && p.h > 0 && p.x >= work.x && p.y >= work.y && p.x + p.w <= work.x + work.w && p.y + p.h <= work.y + work.h;
+    fits.then_some(p)
+}
+
+/// The drawing, the box its part is in, and where its window goes: the panel covers what is inside.
+pub fn drawing_of(theme: Theme, panel: Rect, work: Rect, accent: [u8; 3], dpi: u32) -> (Drawing, Rect, Rect) {
+    let line = line_width(theme, dpi);
+    let all = Rect { x: panel.x - line, y: panel.y - line, w: panel.w + 2 * line, h: panel.h + 2 * line };
+    let part = Shape { rect: Rect { x: 0, y: 0, ..all }, radius: scale(RADIUS, dpi) + line, key: 0 };
+    (Drawing { theme, parts: vec![part], accent, dpi }, all, room(theme, all, work, dpi))
+}
+
+/// Start is made of two windows. The one for the search is there all the time it is open, also
+/// when it is opened for searching only. The other one goes when the user types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Which {
+    Start,
+    Search,
+}
+
+/// What Windows tells about them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    Shown(Which),
+    Hidden(Which),
+    Moved(Which),
+}
+
+/// The panel slides in. When Windows does not tell that it stands, it does after this time.
+pub const SETTLE_MS: u64 = 300;
+pub const APPEAR_MS: u64 = 120;
+
+/// Whether Start is open, and since when its panel stands.
+#[derive(Debug, Default)]
+pub struct Seen {
+    stands: Option<u64>,
+    /// It is only expected.
+    slides: bool,
+}
+
+impl Seen {
+    pub fn new() -> Seen {
+        Seen::default()
+    }
+
+    pub fn note(&mut self, n: Notice, now: u64) {
+        match n {
+            Notice::Shown(Which::Search) if self.stands.is_none() => (self.stands, self.slides) = (Some(now + SETTLE_MS), true),
+            Notice::Hidden(Which::Search) => *self = Seen::new(),
+            Notice::Moved(Which::Start) if self.slides => (self.stands, self.slides) = (self.stands.map(|t| t.min(now)), false),
+            _ => {}
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.stands.is_some()
+    }
+
+    /// Of the theme, in percent.
+    pub fn strength(&self, now: u64, smooth: bool) -> u32 {
+        match self.stands {
+            Some(t) if now >= t => if smooth { (ease(now - t, APPEAR_MS) * 100.0).round() as u32 } else { 100 },
+            _ => 0,
+        }
+    }
+
+    /// When the strength changes next.
+    pub fn next(&self, now: u64, smooth: bool) -> Option<u64> {
+        let t = self.stands?;
+        if now < t { Some(t) } else { (smooth && now < t + APPEAR_MS).then_some(now) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Settings;
+    use Notice::*;
+    use Which::*;
+
+    const WORK: Rect = Rect { x: 0, y: 0, w: 1920, h: 1032 };
+    const SEARCH: Rect = Rect { x: 531, y: 142, w: 858, h: 890 };
+    const PANEL: Rect = Rect { x: 543, y: 154, w: 834, h: 866 };
+
+    #[test]
+    fn it_is_off_and_plain_at_first() {
+        let s: Settings = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert_eq!(s.start_menu, StartSettings { on: false, theme: Theme::Plain, opacity: 80 });
+    }
+
+    #[test]
+    fn nonsense_in_the_file_is_put_right() {
+        for (n, right) in [("0", 60), ("1000", 90), ("75.4", 75)] {
+            let mut s: Settings = serde_json::from_str(&format!(r#"{{"version":1,"start_menu":{{"on":true,"theme":"Frosted","opacity":{n}}}}}"#)).unwrap();
+            s.clamp();
+            assert_eq!(s.start_menu, StartSettings { on: true, theme: Theme::Frosted, opacity: right });
+        }
+    }
+
+    #[test]
+    fn frosted_is_plain_without_blur() {
+        let now = |theme, blur| StartSettings { theme, ..Default::default() }.theme_now(blur);
+        assert_eq!([now(Theme::Frosted, true), now(Theme::Frosted, false)], [Theme::Frosted, Theme::Plain]);
+        assert_eq!([now(Theme::Outline, false), now(Theme::Floating, false)], [Theme::Outline, Theme::Floating]);
+    }
+
+    #[test]
+    fn the_panel_is_inside_the_search_window() {
+        assert_eq!(panel_of(SEARCH, None, WORK, 96), Some(PANEL));
+        assert_eq!(panel_of(SEARCH, Some(Rect { x: 576, y: 171, w: 768, h: 32 }), WORK, 96), Some(PANEL));
+        // Not there yet, or something else than Start.
+        assert_eq!(panel_of(Rect { w: 0, h: 0, ..SEARCH }, None, WORK, 96), None);
+        assert_eq!(panel_of(Rect { x: 1900, ..SEARCH }, None, WORK, 96), None);
+        assert_eq!(panel_of(Rect { x: 0, y: 0, w: 1920, h: 1080 }, None, WORK, 96), None);
+    }
+
+    #[test]
+    fn start_can_be_narrower_than_search() {
+        let work = Rect { x: -1920, y: 0, w: 1920, h: 1020 };
+        let search = Rect { x: -1460, y: 82, w: 1000, h: 938 };
+        let field = Rect { x: -1321, y: 117, w: 721, h: 40 };
+        let panel = |field| panel_of(search, field, work, 120);
+        assert_eq!(panel(Some(field)), Some(Rect { x: -1362, y: 97, w: 803, h: 908 }));
+        assert_eq!(panel(None), Some(Rect { x: -1445, y: 97, w: 970, h: 908 }));
+        // It still slides, or is of another monitor, or is not there.
+        assert_eq!(panel(Some(Rect { y: 150, ..field })), None);
+        assert_eq!(panel(Some(Rect { x: 576, ..field })), None);
+        assert_eq!(panel(Some(Rect { w: 0, h: 0, ..field })), None);
+    }
+
+    #[test]
+    fn the_line_is_right_outside_the_panel() {
+        let (d, all, at) = drawing_of(Theme::Outline, PANEL, WORK, [1, 2, 3], 96);
+        assert_eq!((all, at), (Rect { x: 541, y: 152, w: 838, h: 870 }, all));
+        assert_eq!(d.parts, [Shape { rect: Rect { x: 0, y: 0, w: 838, h: 870 }, radius: 10, key: 0 }]);
+        let (d, all, _) = drawing_of(Theme::Outline, PANEL, WORK, [1, 2, 3], 120);
+        assert_eq!((all.x, all.w, d.parts[0].radius), (540, 840, 13));
+        let (d, all, _) = drawing_of(Theme::Frosted, PANEL, WORK, [1, 2, 3], 96);
+        assert_eq!((all.x, all.w, d.parts[0].radius), (542, 836, 9));
+        // Its pixels: the line is 2 wide, and nothing is where the panel is.
+        let (d, all, at) = drawing_of(Theme::Outline, PANEL, WORK, [1, 2, 3], 96);
+        let mut pixels = vec![0; (at.w * at.h * 4) as usize];
+        crate::taskbar_theme::paint(&d, all, at, &mut pixels);
+        let row = |x: i32| pixels[((400 * at.w + x) * 4 + 3) as usize];
+        assert_eq!([row(0), row(1), row(2), row(835), row(836), row(837)], [255, 255, 0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn nothing_reaches_over_the_taskbar() {
+        let (_, all, at) = drawing_of(Theme::Floating, PANEL, WORK, [0; 3], 96);
+        assert_eq!((at.y + at.h, at.x < all.x, at.y < all.y), (1032, true, true));
+    }
+
+    fn open() -> Seen {
+        let mut s = Seen::new();
+        s.note(Shown(Start), 0);
+        s.note(Shown(Search), 0);
+        s.note(Moved(Search), 0);
+        s
+    }
+
+    #[test]
+    fn it_shows_when_the_panel_stands() {
+        let mut s = open();
+        assert_eq!((s.strength(150, true), s.next(150, true)), (0, Some(300)));
+        s.note(Moved(Start), 200);
+        assert_eq!((s.strength(200, true), s.strength(320, true)), (0, 100));
+        assert!((1..100).contains(&s.strength(240, true)));
+        assert_eq!(s.next(240, true), Some(240));
+        assert_eq!(s.strength(200, false), 100);
+        assert_eq!((s.next(320, true), s.next(200, false)), (None, None));
+    }
+
+    #[test]
+    fn search_alone_shows_without_start() {
+        let mut s = Seen::new();
+        s.note(Shown(Search), 0);
+        assert_eq!((s.strength(299, true), s.strength(420, true), s.next(420, true)), (0, 100, None));
+    }
+
+    #[test]
+    fn typing_is_not_closing() {
+        let mut s = open();
+        s.note(Moved(Start), 200);
+        for n in [Moved(Start), Hidden(Start)] {
+            s.note(n, 1000);
+            assert!(s.is_open());
+            assert_eq!((s.strength(1000, true), s.next(1000, true)), (100, None));
+        }
+        let mut s = open();
+        s.note(Moved(Start), 50);
+        s.note(Hidden(Start), 50);
+        assert_eq!((s.strength(420, true), s.next(420, true)), (100, None));
+    }
+
+    #[test]
+    fn it_is_gone_at_the_first_notice_of_closing() {
+        let mut s = open();
+        s.note(Moved(Start), 200);
+        s.note(Hidden(Search), 1000);
+        assert!(!s.is_open());
+        // The end of the slide.
+        s.note(Moved(Start), 1180);
+        assert_eq!((s.strength(1180, true), s.strength(9000, false), s.next(1180, true)), (0, 0, None));
+    }
+
+    #[test]
+    fn after_quick_presses_the_last_one_counts() {
+        let mut s = Seen::new();
+        for (n, at) in [(Shown(Search), 0), (Hidden(Search), 40), (Moved(Start), 90), (Shown(Search), 100), (Hidden(Search), 200)] {
+            s.note(n, at);
+        }
+        assert_eq!((s.is_open(), s.strength(1000, true), s.next(1000, true)), (false, 0, None));
+        s.note(Moved(Start), 960);
+        s.note(Shown(Search), 1000);
+        assert_eq!((s.strength(1299, true), s.strength(1420, true)), (0, 100));
+    }
+}

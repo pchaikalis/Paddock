@@ -64,7 +64,7 @@ A fifth category, **Folders**, between Taskbar and Fences:
 
 - They apply to File Explorer windows only (class `CabinetWClass`).
 - Mica is backdrop 4, not 2.
-- A new window gets the look when it comes to the front. For a moment it may be seen without it.
+- A new window gets the look before it can be seen. Explorer removes it whenever a window comes to the front or leaves it, is minimized, or comes to a monitor with other scaling. Paddock sets it again within some hundredths of a second.
 - When Windows' colors or theme change, the look is applied again.
 - In light mode the look is only offered if it reads well there. That is checked first; otherwise the page says it needs dark mode.
 - In high contrast nothing is changed.
@@ -86,7 +86,7 @@ A fifth category, **Folders**, between Taskbar and Fences:
 
 ## Lightness
 
-- New windows are noticed through the notice about the front window that Paddock already receives. No new thread, no timer, nothing at rest.
+- New windows are noticed through the notice about the front window that Paddock already receives. No new thread. For three seconds after a switch a timer sets the look again a few times. While a folder window is in front, Paddock also hears when it moves. Nothing at rest.
 - Windows draws the blur. The aim is no measurable growth of Paddock's private memory, 0.1 MB at most, and no processor use at rest.
 - Tidy view works away from the interface, only while its button is being served.
 

@@ -27,6 +27,17 @@ Windows 11, build 26300, main monitor at 100 %, Dock, from another program and w
 | Noticing that in time | Windows' notice about a new foreground window comes when the taskbar has already changed, both on opening and on closing |
 | A button that comes or goes | The shape changes at once, so a drawing that does not follow it is in the wrong place |
 
+A second trial, before building:
+
+| Tried | Result |
+|---|---|
+| Outline without an owner | No: after the first click on the taskbar it is behind it, and cannot be brought forward |
+| Outline owned by the taskbar | Right with Start, clock and tray open and closed again |
+| Moving both beside the taskbar at every notice | No: an owned window can end up behind its owner that way. So the line moves only when the taskbar has gained or lost its place on top, and the blur only when it is not right below |
+| Full screen with that rule, before and after using Start and the tray | Line and blur are gone within 150 ms and return, exactly as the taskbar does without Paddock's windows |
+| A program asks for attention (`HSHELL_FLASH`) | The notice comes, with the program's window |
+| Outline and Frosted at 125 % on another monitor | Fit to the pixel |
+
 ## Approaches
 
 1. **Own windows above and below the real taskbar. Chosen.** Nothing runs inside Explorer, and if Paddock is ended by force, they disappear with it. Costs: they have to follow the shape and the taskbar's place in the window order.

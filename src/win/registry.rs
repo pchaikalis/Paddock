@@ -3,7 +3,9 @@
 use super::{desktop, wide};
 use crate::classic_menu::ClsidStore;
 use crate::desktop_menu;
+use crate::folders::{Numbers, ViewStore, is_ordinary};
 use crate::taskbar::Alignment;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::time::Duration;
 use windows::Win32::Foundation::*;
@@ -19,6 +21,11 @@ const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "Paddock";
 const TASKBAR: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
 const ALIGNMENT: &str = "TaskbarAl";
+const BAGS: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags";
+/// Which folder has which number in `Bags`.
+const PLACES: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\BagMRU";
+const FOLDER_TYPES: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\FolderTypes";
+const VIEW: [&str; 3] = ["LogicalViewMode", "Mode", "IconSize"];
 
 /// Class entries below a key of the current user.
 pub struct HkcuClsids {
@@ -189,6 +196,96 @@ fn set_number(path: &str, name: &str, to: Option<u32>) -> io::Result<()> {
     match to {
         Some(v) => check(unsafe { RegSetValueExW(create(path)?.0, &HSTRING::from(name), None, REG_DWORD, Some(&v.to_le_bytes())) }),
         None => delete_value(path, name),
+    }
+}
+
+fn subkeys(key: &Key) -> Vec<String> {
+    let mut all = Vec::new();
+    loop {
+        let (mut b, mut n) = ([0u16; 256], 256);
+        if unsafe { RegEnumKeyExW(key.0, all.len() as u32, Some(PWSTR(b.as_mut_ptr())), &mut n, None, None, None, None) } != ERROR_SUCCESS {
+            return all;
+        }
+        all.push(super::from_wide(&b));
+    }
+}
+
+/// What Windows calls a type of folder.
+fn type_name(id: &str) -> Option<String> {
+    let (mut b, mut size) = ([0u16; 128], 256u32);
+    let path = HSTRING::from(format!(r"{FOLDER_TYPES}\{id}"));
+    unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &path, w!("CanonicalName"), RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as *mut _), Some(&mut size)) }
+        .is_ok()
+        .then(|| super::from_wide(&b))
+}
+
+/// The views File Explorer has saved for the current user. A key is `12\Shell\{type of folder}`.
+pub struct HkcuViews {
+    root: String,
+    places: String,
+}
+
+impl Default for HkcuViews {
+    fn default() -> Self {
+        HkcuViews { root: BAGS.into(), places: PLACES.into() }
+    }
+}
+
+impl HkcuViews {
+    /// The numbers of This PC, Network and the like. Windows gives them the type of an ordinary
+    /// folder. They are at the top, and nothing but a name: 22 bytes of kind 1F.
+    fn own_places(&self) -> HashSet<String> {
+        let names = open(&self.places, KEY_READ).map(|k| subkeys(&k)).unwrap_or_default();
+        let is_name = |n: &String| {
+            let (mut b, mut size) = ([0u8; 22], 22u32);
+            let (path, name) = (HSTRING::from(&self.places), HSTRING::from(n));
+            unsafe { RegGetValueW(HKEY_CURRENT_USER, &path, &name, RRF_RT_REG_BINARY, None, Some(b.as_mut_ptr() as *mut _), Some(&mut size)) }.is_ok() && size == 22 && b[2] == 0x1F
+        };
+        names.iter().filter(|n| is_name(n)).filter_map(|n| number(&format!(r"{}\{n}", self.places), "NodeSlot")).map(|slot| slot.to_string()).collect()
+    }
+}
+
+impl ViewStore for HkcuViews {
+    fn all(&self) -> Vec<(String, Numbers)> {
+        let mut ordinary = HashMap::new();
+        let mut found = Vec::new();
+        let below = |path: &str| open(path, KEY_READ).map(|k| subkeys(&k)).unwrap_or_default();
+        let own = self.own_places();
+        for bag in below(&self.root).into_iter().filter(|b| !own.contains(b)) {
+            // File dialogs have theirs under `ComDlg`, the desktop under `Desktop`.
+            for id in below(&format!(r"{}\{bag}\Shell", self.root)) {
+                let key = format!(r"{bag}\Shell\{id}");
+                if !*ordinary.entry(id).or_insert_with_key(|id| type_name(id).is_some_and(|n| is_ordinary(&n))) {
+                    continue;
+                }
+                if let Ok(Some(n)) = self.read(&key) {
+                    found.push((key, n));
+                }
+            }
+        }
+        found
+    }
+
+    fn read(&self, key: &str) -> io::Result<Option<Numbers>> {
+        let path = format!(r"{}\{key}", self.root);
+        match open(&path, KEY_READ) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            k => k?,
+        };
+        let get = |name| number(&path, name);
+        Ok(match (get(VIEW[0]), get(VIEW[1]), get(VIEW[2])) {
+            (Some(logical), Some(mode), Some(icon)) => Some(Numbers { logical, mode, icon }),
+            _ => None,
+        })
+    }
+
+    fn write(&mut self, key: &str, n: Numbers) -> io::Result<()> {
+        // Never made here: a folder without a saved view has none.
+        let key = open(&format!(r"{}\{key}", self.root), KEY_SET_VALUE)?;
+        for (name, v) in VIEW.iter().zip([n.logical, n.mode, n.icon]) {
+            check(unsafe { RegSetValueExW(key.0, &HSTRING::from(*name), None, REG_DWORD, Some(&v.to_le_bytes())) })?;
+        }
+        Ok(())
     }
 }
 
@@ -400,6 +497,143 @@ mod tests {
     #[test]
     fn removing_what_is_not_there_is_fine() {
         assert!(Scratch::new("c").0.remove(ID).is_ok());
+    }
+
+    fn type_id(name: &str) -> String {
+        let path = HSTRING::from(FOLDER_TYPES);
+        let mut h = HKEY::default();
+        check(unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &path, None, KEY_READ, &mut h) }).unwrap();
+        subkeys(&Key(h)).into_iter().find(|id| type_name(id).as_deref() == Some(name)).unwrap()
+    }
+
+    /// Its own `Bags`, gone afterwards.
+    struct Bags(HkcuViews);
+
+    impl Bags {
+        fn new(name: &str) -> Self {
+            let root = format!(r"Software\PaddockTest-{}-{name}", std::process::id());
+            Bags(HkcuViews { places: format!(r"{root}\places"), root })
+        }
+
+        fn put(&self, key: &str, values: &[(&str, u32)]) {
+            for (name, v) in values {
+                set_number(&format!(r"{}\{key}", self.0.root), name, Some(*v)).unwrap();
+            }
+        }
+    }
+
+    impl Drop for Bags {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(&self.0.root));
+            }
+        }
+    }
+
+    const PHOTOS: [(&str, u32); 3] = [("LogicalViewMode", 3), ("Mode", 1), ("IconSize", 110)];
+
+    #[test]
+    fn finds_only_ordinary_folders() {
+        let b = Bags::new("views");
+        let id = type_id("Generic");
+        let cloud = type_id("StorageProviderGeneric");
+        b.put(&format!(r"1\Shell\{id}"), &PHOTOS);
+        b.put(&format!(r"2\Shell\{cloud}"), &PHOTOS);
+        b.put(&format!(r"3\ComDlg\{id}"), &PHOTOS);
+        b.put(&format!(r"4\Shell\{}", type_id("Generic.SearchResults")), &PHOTOS);
+        b.put(&format!(r"5\Shell\{id}"), &PHOTOS[..2]);
+        b.put(r"6\Desktop", &PHOTOS);
+        let mut found = b.0.all();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        let n = Numbers { logical: 3, mode: 1, icon: 110 };
+        assert_eq!(found, [(format!(r"1\Shell\{id}"), n), (format!(r"2\Shell\{cloud}"), n)]);
+    }
+
+    #[test]
+    fn windows_own_places_are_no_folders() {
+        let b = Bags::new("places");
+        let id = type_id("Generic");
+        for bag in 7..=9 {
+            b.put(&format!(r"{bag}\Shell\{id}"), &PHOTOS);
+        }
+        let place = |n: u32, bag: u32, item: &[u8]| {
+            let path = &b.0.places;
+            check(unsafe { RegSetValueExW(create(path).unwrap().0, &HSTRING::from(n.to_string()), None, REG_BINARY, Some(item)) }).unwrap();
+            set_number(&format!(r"{path}\{n}"), "NodeSlot", Some(bag)).unwrap();
+        };
+        // This PC is only a name. The user's own folder has more to it, and a drive is of another kind.
+        let mut pc = vec![20, 0, 0x1F, 0x50, 0xE0, 0x4F, 0xD0, 0x20, 0xEA, 0x3A, 0x69, 0x10, 0xA2, 0xD8, 0x08, 0x00, 0x2B, 0x30, 0x30, 0x9D, 0, 0];
+        place(0, 7, &pc);
+        let mut own = pc.clone();
+        own.splice(20..20, [0; 38]);
+        own[0] = 58;
+        place(1, 8, &own);
+        pc[2] = 0x2F;
+        place(2, 9, &pc);
+        let mut found: Vec<_> = b.0.all().into_iter().map(|(k, _)| k).collect();
+        found.sort();
+        assert_eq!(found, [format!(r"8\Shell\{id}"), format!(r"9\Shell\{id}")]);
+    }
+
+    #[test]
+    fn writing_a_view_changes_only_its_three_numbers() {
+        let mut b = Bags::new("write");
+        let key = format!(r"1\Shell\{}", type_id("Generic"));
+        b.put(&key, &PHOTOS);
+        b.put(&key, &[("GroupView", 7)]);
+        let n = Numbers { logical: 1, mode: 4, icon: 16 };
+        b.0.write(&key, n).unwrap();
+        assert_eq!(b.0.all(), [(key.clone(), n)]);
+        assert_eq!(number(&format!(r"{}\{key}", b.0.root), "GroupView"), Some(7));
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_is_not_made_again() {
+        let mut b = Bags::new("gone");
+        let key = format!(r"1\Shell\{}", type_id("Generic"));
+        assert!(b.0.write(&key, Numbers { logical: 1, mode: 4, icon: 16 }).is_err());
+        assert!(open(&b.0.root, KEY_READ).is_err());
+    }
+
+    /// Only reads: `cargo test -- --ignored views_of_this_account --nocapture`.
+    #[test]
+    #[ignore]
+    fn finds_the_views_of_this_account() {
+        let all = HkcuViews::default().all();
+        println!("{} views of ordinary folders", all.len());
+        assert!(all.iter().all(|(k, _)| k.contains(r"\Shell\") && !k.contains("ComDlg")));
+    }
+
+    /// For a check by hand on one real folder: `PADDOCK_TEST_KEY` is its key, `PADDOCK_TEST_DIR`
+    /// where its earlier view is kept. Tidies it to Tiles, or puts it back if that was done.
+    #[test]
+    #[ignore]
+    fn one_real_view_changes_and_returns() {
+        struct One(HkcuViews, String);
+        impl ViewStore for One {
+            fn all(&self) -> Vec<(String, Numbers)> {
+                self.0.all().into_iter().filter(|(k, _)| *k == self.1).collect()
+            }
+            fn read(&self, key: &str) -> io::Result<Option<Numbers>> {
+                self.0.read(key)
+            }
+            fn write(&mut self, key: &str, n: Numbers) -> io::Result<()> {
+                assert_eq!(key, self.1);
+                self.0.write(key, n)
+            }
+        }
+        let (Ok(key), Ok(dir)) = (std::env::var("PADDOCK_TEST_KEY"), std::env::var("PADDOCK_TEST_DIR")) else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let mut store = One(HkcuViews::default(), key);
+        assert_eq!(store.all().len(), 1);
+        let mut known = crate::store::load_views(&dir).unwrap();
+        let mut keep = |k: &[crate::folders::Changed]| crate::store::save_views(&dir, k);
+        let failed = if known.is_empty() {
+            crate::folders::tidy(&mut store, &mut known, crate::folders::View::Tiles, &mut keep)
+        } else {
+            crate::folders::put_back(&mut store, &mut known, &mut keep)
+        };
+        assert_eq!(failed.unwrap(), 0);
     }
 
     fn text_of(path: &str) -> Option<String> {

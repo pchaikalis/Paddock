@@ -8,10 +8,11 @@ use super::steps::{self, Steps};
 use super::tray::{self, Command, Tray};
 use super::watcher::Watcher;
 use super::worker::{self, Done, IconJob, Outbox};
-use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_STEP, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, helper, mouse, registry, relocate, settings_window, taskbar::{self, Bars, Wanted}, veil::{self, Veil}, wide};
+use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_FOLDER, WM_STEP, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, folders, helper, mouse, registry, relocate, settings_window, taskbar::{self, Bars, Wanted}, veil::{self, Veil}, wide};
 use crate::classic_menu;
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
+use crate::folders::{self as rules, Fit, FolderSettings, View};
 use crate::items::{MenuMode, MenuResult};
 use crate::layout::{self, Edges, Grid, Monitor, Rect, TITLE_H, Zone, scale};
 use crate::model::{Fence, FenceKind, ItemRef, Placement, Settings};
@@ -55,6 +56,7 @@ const T_RETRY: usize = 6;
 const T_PRESENCE: usize = 7;
 const T_ZOOM: usize = 8;
 const T_TASKBAR: usize = 9;
+const T_FOLDERS: usize = 10;
 
 const MAX_ICONS: usize = 128;
 
@@ -63,6 +65,8 @@ thread_local! {
     static MAIN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static RECHECK_MS: Cell<u32> = const { Cell::new(0) };
+    /// When folder windows are looked at again, after the next time.
+    static FOLDERS_AGAIN: Cell<&'static [u32]> = const { Cell::new(&[]) };
     /// Explorer is being restarted. Ending the program now would leave the user without a taskbar.
     static RESTART: Cell<Option<JoinHandle<()>>> = const { Cell::new(None) };
 }
@@ -119,6 +123,11 @@ pub struct App {
     /// The buttons of the taskbar were moved to the left, or were there already.
     aligned: bool,
     taskbar_supported: bool,
+    folders_supported: bool,
+    /// There are earlier views of folders to put back.
+    tidied: bool,
+    /// Until folders have been counted, asked about and changed.
+    tidying: bool,
     tray: Tray,
     fences: Vec<FenceWin>,
     monitors: Vec<Monitor>,
@@ -195,6 +204,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
             if here.id() == main_thread {
                 // The end of the program. After a panic in another thread it goes on.
                 taskbar::crashed();
+                folders::crashed();
             } else if here.name() == Some(taskbar::THREAD) {
                 taskbar::restore(false);
             }
@@ -232,6 +242,10 @@ pub fn run(first: Option<Action>) -> Result<()> {
             bars: None,
             aligned: false,
             taskbar_supported: true,
+            folders_supported: true,
+            // Damaged: Put back then says so.
+            tidied: store::load_views(&dir).map_or(true, |v| !v.is_empty()),
+            tidying: false,
         };
         if let Some(b) = backup {
             let name = b.file_name().unwrap_or_default().to_string_lossy();
@@ -247,6 +261,8 @@ pub fn run(first: Option<Action>) -> Result<()> {
         // The last run may have been killed.
         app.restore_taskbar();
         app.update_taskbar();
+        app.release_folders();
+        app.start_folders();
         if app.settings.move_items && !std::mem::replace(&mut app.settings.asked_to_hide, true) {
             app.save_soon();
             Notify::new(main).post(WM_ASK, 0, 0);
@@ -298,8 +314,15 @@ fn create_main() -> Result<HWND> {
     }
 }
 
-unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, h: HWND, _: i32, _: i32, _: u32, _: u32) {
     recheck_order();
+    // The state may be in use, so it queues behind it.
+    if folders::is_folder(h) {
+        Notify::new(MAIN.get()).post(WM_FOLDER, h.0 as usize, 0);
+    } else if folders::leave() {
+        // Explorer also takes the look away from a window that goes to the back.
+        Notify::new(MAIN.get()).post(WM_FOLDER, 0, 0);
+    }
 }
 
 /// Now, and at 150, 300, 600 and 1200 ms: Windows can reorder well after the event.
@@ -354,7 +377,7 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             // These can arrive while the state is in use, so they queue behind it.
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => refresh_later(),
             WM_REFRESH => {
-                with(App::refresh);
+                refresh();
                 // Windows may still be moving things around.
                 timer(T_REFRESH, 1000);
                 return LRESULT(0);
@@ -377,6 +400,17 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 // First, or a state that is in use would end the steps.
                 steps::handled();
                 with(App::step);
+                return LRESULT(0);
+            }
+            WM_FOLDER => {
+                let front = HWND(wp.0 as *mut _);
+                with(|a| a.dress_folder(front));
+                if with(|a| a.folders_wanted()) == Some(true) {
+                    folders::follow(front, Notify::new(h));
+                    // Explorer sets its own frame late.
+                    FOLDERS_AGAIN.set(&[40, 60, 200, 700, 2000]);
+                    timer(T_FOLDERS, 30);
+                }
                 return LRESULT(0);
             }
             WM_ASK => {
@@ -418,9 +452,7 @@ fn on_timer(id: usize) {
             with(App::attach);
             recheck_order();
         }
-        T_REFRESH => {
-            with(App::refresh);
-        }
+        T_REFRESH => refresh(),
         T_LOADING => {
             with(App::show_loading);
         }
@@ -432,6 +464,17 @@ fn on_timer(id: usize) {
         }
         T_TASKBAR => {
             with(App::restore_taskbar);
+        }
+        T_FOLDERS => {
+            let was = with(|a| a.folders_fit());
+            with(App::update_folders);
+            if with(|a| a.folders_fit()) != was {
+                show_values();
+            }
+            if let [next, rest @ ..] = FOLDERS_AGAIN.get() {
+                FOLDERS_AGAIN.set(rest);
+                timer(T_FOLDERS, *next);
+            }
         }
         T_PRESENCE => {
             with(App::update_presence);
@@ -476,6 +519,41 @@ fn on_done(d: Done) {
             });
             if let Some(v) = now {
                 settings_window::show(&v);
+            }
+        }
+        Done::ToTidy { to, count } => {
+            let yes = if count == 0 {
+                message("All your folders have this view already.", MB_ICONINFORMATION);
+                false
+            } else {
+                message(&rules::ask(count, to), MB_YESNO | MB_ICONQUESTION) == IDYES
+            };
+            let now = with(|a| {
+                if yes { a.change_views(Some(to)) } else { a.tidying = false }
+                a.values()
+            });
+            if let Some(v) = now {
+                settings_window::show(&v);
+            }
+        }
+        Done::Tidied { put_back, failed, left } => {
+            let now = with(|a| {
+                (a.tidying, a.tidied) = (false, left);
+                a.values()
+            });
+            if let Some(v) = now {
+                settings_window::show(&v);
+            }
+            match failed {
+                Ok(n) => {
+                    if let Some(text) = rules::report(put_back, n) {
+                        message(&text, MB_ICONWARNING);
+                    }
+                }
+                Err(e) => {
+                    let what = if put_back { "The record of your folders\u{2019} earlier views could not be read or updated." } else { "The views your folders have now could not be kept, so nothing was changed." };
+                    message(&format!("{what}\n\n{e}"), MB_ICONWARNING);
+                }
             }
         }
         d => {
@@ -611,10 +689,34 @@ pub fn apply(change: Change) {
         Change::TaskbarCorners(n) => change_taskbar(|t| t.now_mut().corners = n as i32),
         Change::TaskbarSpace(n) => change_taskbar(|t| t.now_mut().space = n as i32),
         Change::TaskbarFull(on) => change_taskbar(|t| t.now_mut().full = on),
+        Change::Folders(on) => change_folders(|f| f.on = on),
+        Change::FolderLook(l) => change_folders(|f| f.look = l),
+        Change::FolderView(v) => change_folders(|f| f.view = v),
+        Change::Tidy => {
+            with(|a| {
+                let to = a.settings.folders.view;
+                a.tidying = true;
+                a.out.run(move || Done::ToTidy { to, count: rules::to_change(&registry::HkcuViews::default(), to) });
+            });
+        }
+        Change::PutBack => {
+            with(|a| a.change_views(None));
+        }
     }
+    show_values();
+}
+
+/// In the settings window, if it is open.
+fn show_values() {
     if let Some(v) = with(|a| a.values()) {
         settings_window::show(&v);
     }
+}
+
+fn refresh() {
+    with(App::refresh);
+    // Folder windows can have a look in dark mode only, and the page says so.
+    show_values();
 }
 
 fn change_taskbar(change: impl FnOnce(&mut TaskbarSettings)) {
@@ -623,6 +725,16 @@ fn change_taskbar(change: impl FnOnce(&mut TaskbarSettings)) {
         a.settings.clamp();
         a.save_now();
         a.update_taskbar();
+    });
+}
+
+fn change_folders(change: impl FnOnce(&mut FolderSettings)) {
+    with(|a| {
+        change(&mut a.settings.folders);
+        a.save_now();
+        // Worth another try: it may have been one odd window.
+        a.folders_supported = true;
+        a.start_folders();
     });
 }
 
@@ -1172,6 +1284,12 @@ impl App {
             layout: s.taskbar.layout,
             adjust: s.taskbar.now(),
             taskbar_supported: self.taskbar_supported,
+            folders: s.folders.on,
+            folder_look: s.folders.look,
+            folder_view: s.folders.view,
+            folders_fit: self.folders_fit(),
+            tidied: self.tidied,
+            tidying: self.tidying,
         }
     }
 
@@ -1312,6 +1430,7 @@ impl App {
         self.settle_all();
         self.put_back();
         self.release_taskbar();
+        self.release_folders();
         let start = Instant::now();
         while !desktop::restore_icons() {
             if start.elapsed() > Duration::from_secs(2) {
@@ -1441,6 +1560,100 @@ impl App {
         if let Some(b) = &self.bars {
             // Windows' own animations may have been switched off or on, too.
             b.set(self.wanted_taskbar());
+        }
+        self.start_folders();
+    }
+
+    // ---- Folder windows ----
+
+    fn folders_fit(&self) -> Fit {
+        // Not in high contrast either, which counts as light.
+        if !self.folders_supported {
+            Fit::NotSupported
+        } else if !super::ui::Look::now().dark {
+            Fit::NeedsDark
+        } else {
+            Fit::Yes
+        }
+    }
+
+    fn folders_wanted(&self) -> bool {
+        self.settings.folders.on && self.folders_fit() == Fit::Yes
+    }
+
+    /// Now, and as after every switch of windows: Explorer may still have an earlier message to
+    /// answer, and the window in front has to be followed.
+    fn start_folders(&mut self) {
+        self.update_folders();
+        if self.folders_wanted() {
+            Notify::new(self.main).post(WM_FOLDER, unsafe { GetForegroundWindow() }.0 as usize, 0);
+        }
+    }
+
+    /// Gives all folder windows the look, or takes it from them.
+    fn update_folders(&mut self) {
+        if self.folders_wanted() {
+            for h in folders::windows() {
+                self.dress_folder(h);
+            }
+        } else {
+            self.release_folders();
+        }
+    }
+
+    fn dress_folder(&mut self, h: HWND) {
+        if !self.folders_wanted() || !folders::is_folder(h) {
+            return;
+        }
+        if self.settings.folders.before.is_none() {
+            if !folders::is_ready(h) {
+                return;
+            }
+            // On disk first, so that the next start can undo it after a crash.
+            let Some(before) = folders::backdrop(h) else { return self.no_look(h) };
+            self.settings.folders.before = Some(before);
+            if !self.save_now() {
+                self.settings.folders.before = None;
+                return;
+            }
+            folders::note(self.settings.folders.before);
+        }
+        if !folders::dress(h, self.settings.folders.look) {
+            self.no_look(h);
+        }
+    }
+
+    /// A window that has just closed says nothing about Windows.
+    fn no_look(&mut self, h: HWND) {
+        self.folders_supported &= !folders::is_folder(h);
+    }
+
+    /// Gives all folders a view, or puts the earlier ones back. Away from the interface.
+    fn change_views(&mut self, to: Option<View>) {
+        self.tidying = true;
+        let dir = self.dir.clone();
+        self.out.run(move || {
+            let mut store = registry::HkcuViews::default();
+            let mut known = match store::load_views(&dir) {
+                Ok(k) => k,
+                Err(e) => return Done::Tidied { put_back: to.is_none(), failed: Err(e), left: true },
+            };
+            let mut keep = |k: &[rules::Changed]| store::save_views(&dir, k);
+            let failed = match to {
+                Some(to) => rules::tidy(&mut store, &mut known, to, &mut keep),
+                None => rules::put_back(&mut store, &mut known, &mut keep),
+            };
+            Done::Tidied { put_back: to.is_none(), failed, left: !known.is_empty() }
+        });
+    }
+
+    /// The normal windows. The setting stays.
+    fn release_folders(&mut self) {
+        if let Some(before) = self.settings.folders.before.take() {
+            folders::leave();
+            folders::undress(before);
+            folders::note(None);
+            self.save_now();
         }
     }
 
@@ -1909,7 +2122,7 @@ impl App {
                 hiding::set_spot(&mut self.settings, &target, spot);
                 self.save_soon();
             }
-            Done::Spot { .. } | Done::Taskbar { .. } | Done::Picked(_) | Done::Colored { .. } | Done::MenuClosed { .. } | Done::ItemMenu { .. } => {}
+            Done::Spot { .. } | Done::Taskbar { .. } | Done::ToTidy { .. } | Done::Tidied { .. } | Done::Picked(_) | Done::Colored { .. } | Done::MenuClosed { .. } | Done::ItemMenu { .. } => {}
         }
     }
 

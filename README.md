@@ -28,6 +28,7 @@ showing a folder.*
 - **New fence and New portal** in the desktop's own right-click menu.
 - **Smooth movements** when fences open, close, fade and scroll, and when Dock and Clear follow the buttons.
 - **Taskbar layouts:** Classic, Clear or Dock, with your own opacity, corners and spacing.
+- **Folder windows** in Glass or Mica, and one button that gives all your folders the same view and can put it back.
 - **Classic right-click menu** switches back to the menu from before Windows 11.
 - **Replace desktop icons** hides the normal icons, so only the fences are left.
 
@@ -69,7 +70,7 @@ Start Paddock from the Start menu. Everything is in the menu of its tray icon an
 
 ![The settings window](docs/images/settings.png)
 
-The settings are in four categories. Changes apply at once. The window follows the light or dark theme
+The settings are in five categories. Changes apply at once. The window follows the light or dark theme
 and the accent color of Windows.
 
 | General | What it does |
@@ -97,6 +98,18 @@ and the accent color of Windows.
 
 Paddock only cuts the shape of the Windows taskbar, on every monitor. Nothing runs inside Explorer. The color
 stays the one set in Windows, under Settings > Personalization > Colors.
+
+| Folders | What it does |
+|---|---|
+| Style folder windows | Off by default. Needs dark mode. Folder windows are normal again when you turn this off or close Paddock |
+| Glass | The blurred desktop and windows behind show through |
+| Mica | A quiet tint of your wallpaper |
+| Details, List, Tiles, Large icons | The view for Tidy all folders |
+| Tidy all folders | Gives every folder you have opened before this view. It says how many and asks first. This stays when you close Paddock |
+| Put back | Returns the views you had before. It leaves alone what you changed since. Shown only when there is something to put back |
+
+Tidy changes only the kind of view and the icon size. Sorting, grouping, columns, the desktop, This PC and the windows
+for opening and saving files stay as they are. Close your folder windows first: one that is open can save its old view again.
 
 | Fences | What it does |
 |---|---|
@@ -148,6 +161,8 @@ It makes `target\installer\Paddock-Setup-<version>.exe` and its checksum.
 Fences are windows that belong to the desktop, so they stay visible with Win+D and behind normal
 windows. Icons, item menus, opening and renaming run in short-lived helper processes of the same
 program. That keeps Paddock small, and another program's faulty Explorer add-on cannot crash it.
+Nothing of Paddock runs inside Explorer: it asks Windows for the background of a folder window from outside, and
+Windows draws it. The views of folders are Windows' own settings for your account.
 
 | Folder | Contents |
 |---|---|
@@ -159,7 +174,7 @@ program. That keeps Paddock small, and another program's faulty Explorer add-on 
 ## Settings
 
 Kept in `%APPDATA%\Paddock\settings.json`. A damaged file is kept as `settings.damaged-1.json`
-and the app starts empty. Set `PADDOCK_HOME` to use another folder.
+and the app starts empty. While folders are tidied, their earlier views are beside it in `views.json`. Set `PADDOCK_HOME` to use another folder.
 
 ## Remove Paddock
 
@@ -167,7 +182,8 @@ Uninstall it in Windows Settings > Apps > Installed apps. Paddock closes first, 
 fences and return to the desktop. If one cannot, you are told which, and nothing is removed.
 
 This also removes "Start with Windows", the entries in the desktop's right-click menu and, if Paddock
-turned it on, the classic menu (from the next sign-in). The taskbar returns to normal. You are asked whether to delete your fences and
+turned it on, the classic menu (from the next sign-in). The taskbar and folder windows return to normal, and
+folders get their earlier views back. You are asked whether to delete your fences and
 settings as well.
 
 If you use `paddock.exe` without the installer, run `paddock.exe --uninstall` before you delete it. Add
@@ -192,6 +208,9 @@ desktop and choose View > Show desktop icons.
 **The taskbar keeps its shape, or its buttons stay at the left.** This can happen if Paddock was ended by
 force. Start Paddock again and choose Exit. Or restart Explorer, and choose the alignment in Windows Settings >
 Personalization > Taskbar.
+
+**Folder windows keep their Glass or Mica.** This can happen if Paddock was ended by force. Close them and open them
+again, or start Paddock and choose Exit.
 
 **Undo the classic menu by hand.** Delete these two keys and restart Explorer:
 
@@ -225,6 +244,12 @@ reg delete "HKCU\Software\Classes\DesktopBackground\Shell\Paddock.NewPortal" /f
   "Show desktop" strip in the corner is cut away in Clear and with Full width.
 - A taskbar layout follows a change of the tray icons within 15 seconds, other changes at once.
 - If Paddock cannot read the taskbar of a Windows version, it leaves the taskbar as it is and says so in the settings.
+- In Glass and Mica the toolbar, the column headers, the strip by the scroll bar and Explorer's Home page stay dark: Explorer
+  paints them itself.
+- Glass and Mica are a flat gray while "Transparency effects" is off in Windows, and Glass also in windows that are not active.
+- A folder window can be dark for a few hundredths of a second when you switch to it or away from it, because Explorer
+  removes the look each time.
+- Tidy all folders does not reach folders you have never opened. Open them once and press it again.
 - The classic menu relies on undocumented registry keys. A Windows update may break it.
 - You cannot drop files into a portal.
 - While a portal shows a USB drive, Windows may say the drive is in use when you eject it.

@@ -1,5 +1,6 @@
 //! Loading and saving settings without ever losing the user's file.
 
+use crate::folders::Changed;
 use crate::model::Settings;
 use std::fs;
 use std::io::{self, Write};
@@ -7,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 const FILE: &str = "settings.json";
 const TEMP: &str = "settings.json.tmp";
+const VIEWS: &str = "views.json";
+const VIEWS_TEMP: &str = "views.json.tmp";
 
 #[derive(Debug)]
 pub enum Loaded {
@@ -45,13 +48,38 @@ pub fn load(dir: &Path) -> io::Result<Loaded> {
 }
 
 pub fn save(dir: &Path, s: &Settings) -> io::Result<()> {
+    replace(dir, FILE, TEMP, &serde_json::to_vec_pretty(s)?)
+}
+
+/// The views folders had before Paddock changed them. A damaged file is an error: it is all that
+/// is left of them.
+pub fn load_views(dir: &Path) -> io::Result<Vec<Changed>> {
+    match fs::read(dir.join(VIEWS)) {
+        Ok(b) => Ok(serde_json::from_slice(&b)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn save_views(dir: &Path, v: &[Changed]) -> io::Result<()> {
+    if v.is_empty() {
+        return match fs::remove_file(dir.join(VIEWS)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    replace(dir, VIEWS, VIEWS_TEMP, &serde_json::to_vec(v)?)
+}
+
+/// Either the old file or the whole new one is there, whatever happens.
+fn replace(dir: &Path, file: &str, temp: &str, bytes: &[u8]) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let tmp = dir.join(TEMP);
+    let tmp = dir.join(temp);
     let mut f = fs::File::create(&tmp)?;
-    f.write_all(&serde_json::to_vec_pretty(s)?)?;
+    f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
-    fs::rename(&tmp, dir.join(FILE))
+    fs::rename(&tmp, dir.join(file))
 }
 
 /// Notes that the desktop icons are visible again, after the app has let go of its settings.
@@ -72,7 +100,7 @@ pub fn forget(dir: &Path) -> io::Result<()> {
         let f = f?;
         let name = f.file_name().to_string_lossy().into_owned();
         let backup = name.strip_prefix("settings.damaged-").and_then(|n| n.strip_suffix(".json"));
-        if name == FILE || name == TEMP || backup.is_some_and(|n| n.parse::<u32>().is_ok()) {
+        if [FILE, TEMP, VIEWS, VIEWS_TEMP].contains(&name.as_str()) || backup.is_some_and(|n| n.parse::<u32>().is_ok()) {
             fs::remove_file(f.path())?;
         }
     }
@@ -84,6 +112,38 @@ pub fn forget(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folders::Numbers;
+
+    fn earlier() -> Vec<Changed> {
+        let (was, now) = (Numbers { logical: 3, mode: 1, icon: 110 }, Numbers { logical: 1, mode: 4, icon: 16 });
+        vec![Changed { key: r"12\Shell\{5c4f28b5}".into(), was, set: vec![now] }]
+    }
+
+    #[test]
+    fn earlier_views_survive_a_restart() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("Paddock");
+        assert_eq!(load_views(&dir).unwrap(), []);
+        save_views(&dir, &earlier()).unwrap();
+        assert_eq!(load_views(&dir).unwrap(), earlier());
+    }
+
+    #[test]
+    fn no_earlier_views_no_file() {
+        let t = tempfile::tempdir().unwrap();
+        save_views(t.path(), &[]).unwrap();
+        save_views(t.path(), &earlier()).unwrap();
+        save_views(t.path(), &[]).unwrap();
+        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn damaged_earlier_views_are_an_error_and_stay() {
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join(VIEWS), "[{").unwrap();
+        assert!(load_views(t.path()).is_err());
+        assert_eq!(fs::read(t.path().join(VIEWS)).unwrap(), b"[{");
+    }
 
     #[test]
     fn forgetting_deletes_only_our_own_files() {
@@ -92,7 +152,7 @@ mod tests {
         forget(&dir).unwrap();
         for other in [true, false] {
             fs::create_dir_all(&dir).unwrap();
-            for f in ["settings.json", "settings.json.tmp", "settings.damaged-1.json", "settings.damaged-12.json"] {
+            for f in ["settings.json", "settings.json.tmp", "settings.damaged-1.json", "settings.damaged-12.json", "views.json", "views.json.tmp"] {
                 fs::write(dir.join(f), "x").unwrap();
             }
             if other {

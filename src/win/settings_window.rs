@@ -3,6 +3,7 @@
 
 use super::ui::{self, Fonts, Kind, Look};
 use super::{app, tray};
+use crate::folders::{Fit, FolderLook, View};
 use crate::layout::{Rect, scale};
 use crate::model::{HIDE_PERCENT, HIDE_SECS};
 use crate::taskbar::{self, Adjust, Layout};
@@ -36,6 +37,11 @@ pub enum Change {
     TaskbarCorners(u32),
     TaskbarSpace(u32),
     TaskbarFull(bool),
+    Folders(bool),
+    FolderLook(FolderLook),
+    FolderView(View),
+    Tidy,
+    PutBack,
 }
 
 /// What the window shows: always the real state, not what was asked for.
@@ -57,6 +63,15 @@ pub struct Values {
     /// Those of the layout.
     pub adjust: Adjust,
     pub taskbar_supported: bool,
+    pub folders: bool,
+    pub folder_look: FolderLook,
+    /// For "Tidy all folders".
+    pub folder_view: View,
+    pub folders_fit: Fit,
+    /// There are earlier views to put back.
+    pub tidied: bool,
+    /// Folders are being changed right now.
+    pub tidying: bool,
 }
 
 const CLASS: PCWSTR = w!("PaddockSettings");
@@ -70,13 +85,18 @@ const CORNERS: i32 = 204;
 const SPACE: i32 = 205;
 const TASKBAR_ON: i32 = 109;
 const FULL: i32 = 110;
+const FOLDERS_ON: i32 = 112;
+const TIDY: i32 = 531;
+const PUT_BACK: i32 = 532;
 /// The slider ends here. A longer time that was saved before stays until it is moved.
 const MOST_SECONDS: u32 = 60;
 
 /// Control id, name, picture from the Windows icon font.
-const PAGES: [(i32, &str, &str); 4] = [(401, "General", "\u{E713}"), (402, "Desktop", "\u{E7F4}"), (403, "Taskbar", "\u{E90E}"), (404, "Fences", "\u{F0E2}")];
+const PAGES: [(i32, &str, &str); 5] =
+    [(401, "General", "\u{E713}"), (402, "Desktop", "\u{E7F4}"), (403, "Taskbar", "\u{E90E}"), (404, "Folders", "\u{E8B7}"), (405, "Fences", "\u{F0E2}")];
 const TASKBAR: usize = 2;
-const FENCES: usize = 3;
+const FOLDERS: usize = 3;
+const FENCES: usize = 4;
 
 const LAYOUTS: [(i32, &str, Layout); 3] = [(501, "Classic", Layout::Classic), (502, "Clear", Layout::Clear), (503, "Dock", Layout::Dock)];
 
@@ -96,7 +116,7 @@ const fn row(id: i32, page: usize, slot: i32, name: &'static str, about: &'stati
     Row { id, page, slot, name, about, change, is_on }
 }
 
-const ROWS: [Row; 11] = [
+const ROWS: [Row; 12] = [
     row(105, 0, 0, "Start with Windows", "Start Paddock when you sign in", Change::Autostart, |v| v.autostart),
     row(111, 0, 1, "Animations", "Move and fade fences and the taskbar smoothly", Change::Animations, |v| v.animations),
     row(101, 1, 0, "Hide with a double-click", "Double-click the empty desktop to hide icons and fences", Change::DoubleClick, |v| v.double_click),
@@ -105,6 +125,7 @@ const ROWS: [Row; 11] = [
     row(103, 1, 3, "Paddock in the desktop menu", "Adds \u{201C}New fence\u{201D} and \u{201C}New portal\u{201D}", Change::DesktopMenu, |v| v.desktop_menu),
     row(TASKBAR_ON, TASKBAR, 0, "Customize the taskbar", "Returns to normal when you close Paddock", Change::Taskbar, |v| v.taskbar),
     row(FULL, TASKBAR, 5, "Full width", "One bar from edge to edge", Change::TaskbarFull, |v| v.adjust.full),
+    row(FOLDERS_ON, FOLDERS, 0, "Style folder windows", "Returns to normal when you close Paddock", Change::Folders, |v| v.folders),
     row(108, FENCES, 0, "Move desktop items into fences", "They return to the desktop when you close Paddock", Change::MoveItems, |v| v.move_items),
     row(107, FENCES, 1, "Auto collapse", "Show only the title until you point at a fence", Change::AutoCollapse, |v| v.auto_collapse),
     row(106, FENCES, 2, "Auto hide", "Dim fences while the mouse is elsewhere", Change::AutoHide, |v| v.auto_hide),
@@ -168,6 +189,69 @@ fn sliders_on(page: usize, l: Layout) -> impl Iterator<Item = &'static Slider> {
 
 const NOTE: [&str; 2] = ["Opacity also fades the icons. The color is set in Windows:", "Settings > Personalization > Colors."];
 const NOT_SUPPORTED: [&str; 2] = ["Paddock cannot read the taskbar of this version of Windows,", "so it was left as it is."];
+
+/// On the Folders page, below its switch: two groups of choices, then two plain buttons.
+struct FolderButton {
+    id: i32,
+    name: &'static str,
+    place: Rect,
+    change: Change,
+    /// Of a choice.
+    is_on: fn(&Values) -> bool,
+}
+
+const fn choice(id: i32, name: &'static str, (x, w): (i32, i32), y: i32, change: Change, is_on: fn(&Values) -> bool) -> FolderButton {
+    FolderButton { id, name, place: Rect { x: 164 + x, y, w, h: 36 }, change, is_on }
+}
+
+const LOOKS_Y: i32 = 120;
+const VIEWS_Y: i32 = 250;
+const TIDY_Y: i32 = 294;
+
+const FOLDER_BUTTONS: [FolderButton; 8] = [
+    choice(511, "Glass", (0, 148), LOOKS_Y, Change::FolderLook(FolderLook::Glass), |v| v.folder_look == FolderLook::Glass),
+    choice(512, "Mica", (156, 148), LOOKS_Y, Change::FolderLook(FolderLook::Mica), |v| v.folder_look == FolderLook::Mica),
+    choice(521, "Details", (0, 109), VIEWS_Y, Change::FolderView(View::Details), |v| v.folder_view == View::Details),
+    choice(522, "List", (117, 109), VIEWS_Y, Change::FolderView(View::List), |v| v.folder_view == View::List),
+    choice(523, "Tiles", (234, 109), VIEWS_Y, Change::FolderView(View::Tiles), |v| v.folder_view == View::Tiles),
+    choice(524, "Large icons", (351, 109), VIEWS_Y, Change::FolderView(View::LargeIcons), |v| v.folder_view == View::LargeIcons),
+    choice(TIDY, "Tidy all folders", (0, 148), TIDY_Y, Change::Tidy, |_| false),
+    choice(PUT_BACK, "Put back", (156, 148), TIDY_Y, Change::PutBack, |_| false),
+];
+
+fn is_push(b: &FolderButton) -> bool {
+    b.id == TIDY || b.id == PUT_BACK
+}
+
+fn shows(b: &FolderButton, v: &Values) -> bool {
+    b.id != PUT_BACK || v.tidied
+}
+
+fn works(b: &FolderButton, v: &Values) -> bool {
+    match b.change {
+        Change::FolderLook(_) => v.folders && v.folders_fit == Fit::Yes,
+        Change::Tidy | Change::PutBack => !v.tidying,
+        _ => true,
+    }
+}
+
+const fn folder_text(y: i32, h: i32) -> Rect {
+    Rect { x: 164, y, w: 460, h }
+}
+
+const FOLDER_NOTE: Rect = folder_text(162, 18);
+const TIDY_HEAD: Rect = folder_text(200, 24);
+const TIDY_ABOUT: Rect = folder_text(224, 18);
+const TIDY_NOTE: Rect = folder_text(338, 36);
+const TIDY_NOTES: [&str; 2] = ["Close your folder windows first. Folders you have never opened", "are not included. Put back returns the views you had before."];
+
+fn folder_note(f: Fit) -> &'static str {
+    match f {
+        Fit::Yes => "The toolbar and column headers keep Windows\u{2019} own color.",
+        Fit::NeedsDark => "Glass and Mica need dark mode: Settings > Personalization > Colors.",
+        Fit::NotSupported => "This version of Windows does not support it, so windows were left as they are.",
+    }
+}
 
 const fn row_place(slot: i32) -> Rect {
     Rect { x: 164, y: 54 + slot * 64, w: 460, h: 58 }
@@ -258,6 +342,14 @@ pub fn show(v: &Values) {
         };
         LAYOUTS.iter().for_each(|l| enable(l.0, v.taskbar));
         enable(FULL, v.taskbar);
+        for b in &FOLDER_BUTTONS {
+            let _ = CheckDlgButton(h, b.id, if (b.is_on)(v) { BST_CHECKED } else { BST_UNCHECKED });
+            // One that is about to go must not take the keyboard with it.
+            if !(shows(b, v) && works(b, v)) && GetDlgItem(Some(h), b.id).is_ok_and(|c| c == GetFocus()) {
+                let _ = GetDlgItem(Some(h), PAGES[FOLDERS].0).and_then(|c| SetFocus(Some(c)));
+            }
+            enable(b.id, works(b, v));
+        }
         for s in &SLIDERS {
             enable(s.id, if s.page == TASKBAR { v.taskbar } else { v.auto_hide });
             ui::set_position(h, s.id, (s.value)(v));
@@ -287,6 +379,7 @@ fn arrange(h: HWND) {
     };
     ROWS.iter().for_each(|r| show(r.id, r.page == page && (r.id != FULL || layout == Layout::Dock)));
     LAYOUTS.iter().for_each(|l| show(l.0, page == TASKBAR));
+    FOLDER_BUTTONS.iter().for_each(|b| show(b.id, page == FOLDERS && SHOWN.get().is_some_and(|v| shows(b, &v))));
     for s in &SLIDERS {
         let on = sliders_on(page, layout).any(|o| o.id == s.id);
         show(s.id, on);
@@ -359,6 +452,12 @@ fn fill(h: HWND) -> Result<()> {
             let first = if i == 0 { WS_GROUP.0 | WS_TABSTOP.0 } else { 0 };
             ui::add(h, WC_BUTTONW, name, first | BS_AUTORADIOBUTTON as u32, at(layout_place(i as i32)), *id)?;
         }
+        for b in &FOLDER_BUTTONS {
+            // The arrow keys stay within a group.
+            let first = if [511, 521].contains(&b.id) || is_push(b) { WS_GROUP.0 | WS_TABSTOP.0 } else { 0 };
+            let kind = if is_push(b) { BS_PUSHBUTTON } else { BS_AUTORADIOBUTTON };
+            ui::add(h, WC_BUTTONW, b.name, first | kind as u32, at(b.place), b.id)?;
+        }
         for page in [TASKBAR, FENCES] {
             for (i, s) in SLIDERS.iter().filter(|s| s.page == page).enumerate() {
                 ui::slider(h, s.spoken, at(slider_place(page, i)[1]), s.id, s.range, s.step)?;
@@ -397,6 +496,14 @@ fn paint(h: HWND) {
                 c.text(f.body, s.name, scaled(name, dpi), ink, DT_LEFT);
                 c.text(f.body, &(s.text)(&v), scaled(value, dpi), ink, DT_RIGHT);
             }
+            if page == FOLDERS {
+                c.text(f.small, folder_note(v.folders_fit), scaled(FOLDER_NOTE, dpi), look.faint, DT_LEFT);
+                c.text(f.body, "Tidy view", scaled(TIDY_HEAD, dpi), look.text, DT_LEFT);
+                c.text(f.small, "Opens all your folders the same way. This stays when you close Paddock.", scaled(TIDY_ABOUT, dpi), look.faint, DT_LEFT);
+                for (i, line) in TIDY_NOTES.iter().enumerate() {
+                    c.text(f.small, line, scaled(Rect { y: TIDY_NOTE.y + i as i32 * 18, h: 18, ..TIDY_NOTE }, dpi), look.faint, DT_LEFT);
+                }
+            }
             if page == TASKBAR {
                 let r = note_place(v.layout);
                 for (i, line) in (if v.taskbar_supported { NOTE } else { NOT_SUPPORTED }).iter().enumerate() {
@@ -424,6 +531,8 @@ fn draw(h: HWND, d: &NMCUSTOMDRAW) -> LRESULT {
         (look.back, Kind::Category(p.2))
     } else if let Some(l) = LAYOUTS.iter().find(|l| l.0 == id) {
         (look.back, Kind::Layout(l.2))
+    } else if let Some(b) = FOLDER_BUTTONS.iter().find(|b| b.id == id) {
+        (look.back, if is_push(b) { Kind::Push } else { Kind::Choice(b.name) })
     } else {
         (look.card, Kind::Slider)
     };
@@ -449,6 +558,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                         && SHOWN.get().is_some_and(|v| v.layout != l.2)
                     {
                         app::apply(Change::TaskbarLayout(l.2));
+                    } else if let Some(b) = FOLDER_BUTTONS.iter().find(|b| b.id == id)
+                        && SHOWN.get().is_some_and(|v| !(b.is_on)(&v))
+                    {
+                        app::apply(b.change);
                     }
                 }
                 return LRESULT(0);
@@ -541,6 +654,46 @@ mod tests {
     }
 
     #[test]
+    fn everything_on_the_folders_page_fits() {
+        let on = row_place(ROWS.iter().find(|r| r.id == FOLDERS_ON).unwrap().slot);
+        let buttons = |from: usize, to: usize| FOLDER_BUTTONS[from..to].iter().map(|b| b.place);
+        // From top to bottom, with nothing over something else.
+        let rows = [vec![on], buttons(0, 2).collect(), vec![FOLDER_NOTE], vec![TIDY_HEAD], vec![TIDY_ABOUT], buttons(2, 6).collect(), buttons(6, 8).collect(), vec![TIDY_NOTE]];
+        for (above, below) in rows.iter().zip(&rows[1..]) {
+            assert!(above.iter().all(|a| below.iter().all(|b| bottom(*a) <= b.y)));
+        }
+        for row in &rows {
+            assert!(row.windows(2).all(|p| p[0].x + p[0].w < p[1].x));
+            assert!(row.iter().all(|r| r.x >= on.x && r.x + r.w <= on.x + on.w && bottom(*r) < SIZE.1));
+        }
+    }
+
+    #[test]
+    fn put_back_shows_only_when_there_is_something() {
+        let ids = |v: &Values| FOLDER_BUTTONS.iter().filter(|b| shows(b, v)).map(|b| b.id).collect::<Vec<_>>();
+        let usable = |v: &Values| FOLDER_BUTTONS.iter().filter(|b| shows(b, v) && works(b, v)).map(|b| b.id).collect::<Vec<_>>();
+        let v = off();
+        assert_eq!(ids(&v), [511, 512, 521, 522, 523, 524, TIDY]);
+        assert_eq!(usable(&v), [521, 522, 523, 524, TIDY]);
+        let v = Values { folders: true, tidied: true, ..v };
+        assert_eq!(usable(&v), [511, 512, 521, 522, 523, 524, TIDY, PUT_BACK]);
+        let v = Values { tidying: true, ..v };
+        assert_eq!(usable(&v), [511, 512, 521, 522, 523, 524]);
+        assert_eq!(usable(&Values { folders_fit: Fit::NeedsDark, ..v }), [521, 522, 523, 524]);
+    }
+
+    #[test]
+    fn one_look_and_one_view_are_chosen() {
+        for look in [FolderLook::Glass, FolderLook::Mica] {
+            for view in [View::Details, View::List, View::Tiles, View::LargeIcons] {
+                let v = Values { folder_look: look, folder_view: view, ..off() };
+                let chosen: Vec<_> = FOLDER_BUTTONS.iter().filter(|b| (b.is_on)(&v)).map(|b| b.change).collect();
+                assert_eq!(chosen, [Change::FolderLook(look), Change::FolderView(view)]);
+            }
+        }
+    }
+
+    #[test]
     fn only_the_adjustments_of_the_layout_show() {
         assert_eq!(sliders_of(Layout::Classic), [OPACITY]);
         assert_eq!(sliders_of(Layout::Clear), [OPACITY, CORNERS]);
@@ -569,6 +722,7 @@ mod tests {
         Values {
             double_click: false, classic_menu: false, desktop_menu: false, replace_icons: false, autostart: false, animations: false, auto_hide: false, seconds: 5, percent: 30,
             auto_collapse: false, move_items: false, taskbar: false, layout: Layout::Dock, adjust: Adjust::default(), taskbar_supported: true,
+            folders: false, folder_look: FolderLook::Glass, folder_view: View::Details, folders_fit: Fit::Yes, tidied: false, tidying: false,
         }
     }
 
@@ -588,6 +742,7 @@ mod tests {
                 Change::MoveItems(on) => v.move_items = on,
                 Change::Taskbar(on) => v.taskbar = on,
                 Change::TaskbarFull(on) => v.adjust.full = on,
+                Change::Folders(on) => v.folders = on,
                 _ => unreachable!(),
             }
             let on: Vec<i32> = ROWS.iter().filter(|o| (o.is_on)(&v)).map(|o| o.id).collect();

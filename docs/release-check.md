@@ -53,6 +53,11 @@ there may land in a private copy.
     Hide and show everything twice quickly. Scroll. With Dock and Clear, open and close programs: no icon is cut. End
     Paddock while the taskbar moves: it is normal. With the setting off, and with "Animation effects" off in Windows,
     everything goes at once.
+23. Folders, for Glass and Mica: open and new windows get the look. Switch between windows, minimize, use tabs, and move
+    one to a monitor with other scaling: it stays. Turn it off, exit, end Paddock by force and start it again, uninstall:
+    each time the windows are normal. In light mode and high contrast nothing is changed. Tidy: No changes nothing, Yes
+    gives every folder the view, Put back returns each one, also after ending Paddock in the middle. A view changed by
+    hand in between stays. File dialogs and the desktop keep theirs.
 
 ## Results, 30 December 2026
 
@@ -176,6 +181,31 @@ Private memory with three fences: 3.22 MB with animations and 3.20 MB without, a
 open. At rest 16 ms of processor time in 26 s with animations and 0 without; in
 one run of 50 s, while the PC was in use, 156 ms. Handles, drawing objects and threads did not grow
 over 150 openings.
+
+### Folders, 31 December 2026
+
+Tried with a separate copy of the program, folder windows opened for the test, and made-up views in a registry key of its own.
+
+| Check | Result |
+|---|---|
+| 23, windows | Pass for Glass: open and new windows, minimized and back, a second tab, three monitors, one at 125 %. On a switch the inside is dark for 25 to 65 ms as a rule. Explorer's Home page stays dark. Mica: an open window, and normal after exit |
+| 23, undoing | Pass after exit, and after ending by force and starting with it off: no point of the picture differs from before |
+| 23, the page | Pass at 100 % and 125 %, with the keyboard, in the colors of high contrast, and in names for screen readers |
+| 23, Tidy | Pass with 200 made-up folders: No, Yes, again, Put back, ended half-way, a damaged record. The entry of a file dialog stays |
+| 23, colors | Pass, switched in Windows while Paddock was running: in light mode and high contrast the windows are normal, and have the look again afterwards. The choice on the page follows |
+| 23, light mode | Tried by hand: names and dates cannot be read in Glass or Mica. So the looks stay limited to dark mode |
+| 23, "Transparency effects" off | Readable. Glass and Mica are a flat gray |
+| 23, a window that is not active | The same flat gray for Glass, readable |
+| Compact view (`UseCompactMode`) | Works in new windows: rows of 21 instead of 28 pixels. Not part of Paddock |
+| 23, a real folder | Pass with one: it opened in the new view, and in its own again after Put back |
+| 23, uninstall | Unit tests only |
+| Not checked | Tidy on all folders of a real account |
+
+Switching high contrast on and off by program on a PC whose theme names missing files loses the wallpaper, the classic colors
+and the accent color. Note them first, or use a PC for testing.
+
+Private memory with no fences: 1.96 MB with Glass and 1.98 MB without. In 60 s of rest: no processor time in either. Opening and closing
+ten folder windows: 625 ms with Glass, 31 ms without. Handles and drawing objects did not grow.
 
 ### Installer
 

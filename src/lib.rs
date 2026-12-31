@@ -4,6 +4,7 @@
 pub mod classic_menu;
 pub mod desktop_menu;
 pub mod desktop_state;
+pub mod folders;
 pub mod items;
 pub mod layout;
 pub mod model;

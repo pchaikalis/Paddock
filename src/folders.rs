@@ -138,6 +138,26 @@ pub fn put_back(store: &mut dyn ViewStore, known: &mut Vec<Changed>, keep: &mut 
     Ok(known.len())
 }
 
+fn folders(n: usize) -> String {
+    if n == 1 { "1 folder".into() } else { format!("{n} folders") }
+}
+
+pub fn ask(count: usize, to: View) -> String {
+    let view = match to {
+        View::Details => "Details",
+        View::List => "List",
+        View::Tiles => "Tiles",
+        View::LargeIcons => "Large icons",
+    };
+    format!("Give {} the {view} view?\n\nTheir views now are kept, and Put back returns them. Close your folder windows first: one that is open can save its old view again.", folders(count))
+}
+
+/// What to tell the user about folders that were left out, if there are any.
+pub fn report(put_back: bool, failed: usize) -> Option<String> {
+    let what = if put_back { "put back" } else { "changed" };
+    (failed > 0).then(|| format!("{} could not be {what}. Try again later.", folders(failed)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +295,18 @@ mod tests {
         assert_eq!(put_back(&mut s, &mut known, &mut fine).unwrap(), 1);
         assert_eq!(known.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), ["2"]);
         assert_eq!(s.saved["1"], PHOTOS);
+    }
+
+    #[test]
+    fn what_the_user_reads() {
+        assert_eq!(
+            ask(188, View::Details),
+            "Give 188 folders the Details view?\n\nTheir views now are kept, and Put back returns them. Close your folder windows first: one that is open can save its old view again."
+        );
+        assert!(ask(1, View::LargeIcons).starts_with("Give 1 folder the Large icons view?"));
+        assert_eq!((report(false, 0), report(true, 0)), (None, None));
+        assert_eq!(report(false, 3).unwrap(), "3 folders could not be changed. Try again later.");
+        assert_eq!(report(true, 1).unwrap(), "1 folder could not be put back. Try again later.");
     }
 
     #[test]

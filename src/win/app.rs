@@ -12,7 +12,7 @@ use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_FOLDER, WM_S
 use crate::classic_menu;
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
-use crate::folders::{Fit, FolderSettings};
+use crate::folders::{self as rules, Fit, FolderSettings, View};
 use crate::items::{MenuMode, MenuResult};
 use crate::layout::{self, Edges, Grid, Monitor, Rect, TITLE_H, Zone, scale};
 use crate::model::{Fence, FenceKind, ItemRef, Placement, Settings};
@@ -124,6 +124,10 @@ pub struct App {
     aligned: bool,
     taskbar_supported: bool,
     folders_supported: bool,
+    /// There are earlier views of folders to put back.
+    tidied: bool,
+    /// Until folders have been counted, asked about and changed.
+    tidying: bool,
     tray: Tray,
     fences: Vec<FenceWin>,
     monitors: Vec<Monitor>,
@@ -239,6 +243,9 @@ pub fn run(first: Option<Action>) -> Result<()> {
             aligned: false,
             taskbar_supported: true,
             folders_supported: true,
+            // Damaged: Put back then says so.
+            tidied: store::load_views(&dir).map_or(true, |v| !v.is_empty()),
+            tidying: false,
         };
         if let Some(b) = backup {
             let name = b.file_name().unwrap_or_default().to_string_lossy();
@@ -512,6 +519,41 @@ fn on_done(d: Done) {
                 settings_window::show(&v);
             }
         }
+        Done::ToTidy { to, count } => {
+            let yes = if count == 0 {
+                message("All your folders have this view already.", MB_ICONINFORMATION);
+                false
+            } else {
+                message(&rules::ask(count, to), MB_YESNO | MB_ICONQUESTION) == IDYES
+            };
+            let now = with(|a| {
+                if yes { a.change_views(Some(to)) } else { a.tidying = false }
+                a.values()
+            });
+            if let Some(v) = now {
+                settings_window::show(&v);
+            }
+        }
+        Done::Tidied { put_back, failed, left } => {
+            let now = with(|a| {
+                (a.tidying, a.tidied) = (false, left);
+                a.values()
+            });
+            if let Some(v) = now {
+                settings_window::show(&v);
+            }
+            match failed {
+                Ok(n) => {
+                    if let Some(text) = rules::report(put_back, n) {
+                        message(&text, MB_ICONWARNING);
+                    }
+                }
+                Err(e) => {
+                    let what = if put_back { "The record of your folders\u{2019} earlier views could not be read or updated." } else { "The views your folders have now could not be kept, so nothing was changed." };
+                    message(&format!("{what}\n\n{e}"), MB_ICONWARNING);
+                }
+            }
+        }
         d => {
             with(|a| a.on_done(d));
         }
@@ -648,7 +690,16 @@ pub fn apply(change: Change) {
         Change::Folders(on) => change_folders(|f| f.on = on),
         Change::FolderLook(l) => change_folders(|f| f.look = l),
         Change::FolderView(v) => change_folders(|f| f.view = v),
-        Change::Tidy | Change::PutBack => {}
+        Change::Tidy => {
+            with(|a| {
+                let to = a.settings.folders.view;
+                a.tidying = true;
+                a.out.run(move || Done::ToTidy { to, count: rules::to_change(&registry::HkcuViews::default(), to) });
+            });
+        }
+        Change::PutBack => {
+            with(|a| a.change_views(None));
+        }
     }
     if let Some(v) = with(|a| a.values()) {
         settings_window::show(&v);
@@ -1224,8 +1275,8 @@ impl App {
             folder_look: s.folders.look,
             folder_view: s.folders.view,
             folders_fit: self.folders_fit(),
-            tidied: false,
-            tidying: false,
+            tidied: self.tidied,
+            tidying: self.tidying,
         }
     }
 
@@ -1553,6 +1604,25 @@ impl App {
     /// A window that has just closed says nothing about Windows.
     fn no_look(&mut self, h: HWND) {
         self.folders_supported &= !folders::is_folder(h);
+    }
+
+    /// Gives all folders a view, or puts the earlier ones back. Away from the interface.
+    fn change_views(&mut self, to: Option<View>) {
+        self.tidying = true;
+        let dir = self.dir.clone();
+        self.out.run(move || {
+            let mut store = registry::HkcuViews::default();
+            let mut known = match store::load_views(&dir) {
+                Ok(k) => k,
+                Err(e) => return Done::Tidied { put_back: to.is_none(), failed: Err(e), left: true },
+            };
+            let mut keep = |k: &[rules::Changed]| store::save_views(&dir, k);
+            let failed = match to {
+                Some(to) => rules::tidy(&mut store, &mut known, to, &mut keep),
+                None => rules::put_back(&mut store, &mut known, &mut keep),
+            };
+            Done::Tidied { put_back: to.is_none(), failed, left: !known.is_empty() }
+        });
     }
 
     /// The normal windows. The setting stays.
@@ -2030,7 +2100,7 @@ impl App {
                 hiding::set_spot(&mut self.settings, &target, spot);
                 self.save_soon();
             }
-            Done::Spot { .. } | Done::Taskbar { .. } | Done::Picked(_) | Done::Colored { .. } | Done::MenuClosed { .. } | Done::ItemMenu { .. } => {}
+            Done::Spot { .. } | Done::Taskbar { .. } | Done::ToTidy { .. } | Done::Tidied { .. } | Done::Picked(_) | Done::Colored { .. } | Done::MenuClosed { .. } | Done::ItemMenu { .. } => {}
         }
     }
 

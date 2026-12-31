@@ -547,6 +547,35 @@ mod tests {
         assert!(all.iter().all(|(k, _)| k.contains(r"\Shell\") && !k.contains("ComDlg")));
     }
 
+    /// For a check by hand on one real folder: `PADDOCK_TEST_KEY` is its key, `PADDOCK_TEST_DIR`
+    /// where its earlier view is kept. Tidies it to Tiles, or puts it back if that was done.
+    #[test]
+    #[ignore]
+    fn one_real_view_changes_and_returns() {
+        struct One(HkcuViews, String);
+        impl ViewStore for One {
+            fn all(&self) -> Vec<(String, Numbers)> {
+                self.0.all().into_iter().filter(|(k, _)| *k == self.1).collect()
+            }
+            fn write(&mut self, key: &str, n: Numbers) -> io::Result<()> {
+                assert_eq!(key, self.1);
+                self.0.write(key, n)
+            }
+        }
+        let (Ok(key), Ok(dir)) = (std::env::var("PADDOCK_TEST_KEY"), std::env::var("PADDOCK_TEST_DIR")) else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let mut store = One(HkcuViews::default(), key);
+        assert_eq!(store.all().len(), 1);
+        let mut known = crate::store::load_views(&dir).unwrap();
+        let mut keep = |k: &[crate::folders::Changed]| crate::store::save_views(&dir, k);
+        let failed = if known.is_empty() {
+            crate::folders::tidy(&mut store, &mut known, crate::folders::View::Tiles, &mut keep)
+        } else {
+            crate::folders::put_back(&mut store, &mut known, &mut keep)
+        };
+        assert_eq!(failed.unwrap(), 0);
+    }
+
     fn text_of(path: &str) -> Option<String> {
         super::text_of(path, None)
     }

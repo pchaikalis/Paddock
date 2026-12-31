@@ -3,6 +3,7 @@
 use super::fence_window::Rename;
 use super::helper::IconHelper;
 use super::{Bitmap, Notify, WM_DONE};
+use crate::folders::View;
 use crate::items::{MenuResult, is_file_path};
 use crate::portal::{Entry, sort_entries};
 use crate::style::Rgb;
@@ -31,6 +32,10 @@ pub enum Done {
     Colored { fence: u64, button: i32, color: Option<Rgb> },
     /// Whether the buttons of the taskbar can be read, when that has changed.
     Taskbar { supported: bool },
+    /// How many folders do not have this view yet.
+    ToTidy { to: View, count: usize },
+    /// `failed`: how many folders were left out. `left`: there are views to put back.
+    Tidied { put_back: bool, failed: io::Result<usize>, left: bool },
 }
 
 /// Results go into a queue, and the window gets a message to come and look.

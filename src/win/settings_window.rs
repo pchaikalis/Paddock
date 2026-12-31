@@ -24,6 +24,7 @@ pub enum Change {
     DesktopMenu(bool),
     ReplaceIcons(bool),
     Autostart(bool),
+    Animations(bool),
     AutoHide(bool),
     Seconds(u32),
     Percent(u32),
@@ -45,6 +46,7 @@ pub struct Values {
     pub desktop_menu: bool,
     pub replace_icons: bool,
     pub autostart: bool,
+    pub animations: bool,
     pub auto_hide: bool,
     pub seconds: u32,
     pub percent: u32,
@@ -94,8 +96,9 @@ const fn row(id: i32, page: usize, slot: i32, name: &'static str, about: &'stati
     Row { id, page, slot, name, about, change, is_on }
 }
 
-const ROWS: [Row; 10] = [
+const ROWS: [Row; 11] = [
     row(105, 0, 0, "Start with Windows", "Start Paddock when you sign in", Change::Autostart, |v| v.autostart),
+    row(111, 0, 1, "Animations", "Move and fade fences and the taskbar smoothly", Change::Animations, |v| v.animations),
     row(101, 1, 0, "Hide with a double-click", "Double-click the empty desktop to hide icons and fences", Change::DoubleClick, |v| v.double_click),
     row(104, 1, 1, "Replace desktop icons", "Hide the normal icons and keep only the fences", Change::ReplaceIcons, |v| v.replace_icons),
     row(102, 1, 2, "Classic right-click menu", "The full menu from before Windows 11, everywhere", Change::ClassicMenu, |v| v.classic_menu),
@@ -564,7 +567,7 @@ mod tests {
 
     fn off() -> Values {
         Values {
-            double_click: false, classic_menu: false, desktop_menu: false, replace_icons: false, autostart: false, auto_hide: false, seconds: 5, percent: 30,
+            double_click: false, classic_menu: false, desktop_menu: false, replace_icons: false, autostart: false, animations: false, auto_hide: false, seconds: 5, percent: 30,
             auto_collapse: false, move_items: false, taskbar: false, layout: Layout::Dock, adjust: Adjust::default(), taskbar_supported: true,
         }
     }
@@ -579,6 +582,7 @@ mod tests {
                 Change::DesktopMenu(on) => v.desktop_menu = on,
                 Change::ReplaceIcons(on) => v.replace_icons = on,
                 Change::Autostart(on) => v.autostart = on,
+                Change::Animations(on) => v.animations = on,
                 Change::AutoHide(on) => v.auto_hide = on,
                 Change::AutoCollapse(on) => v.auto_collapse = on,
                 Change::MoveItems(on) => v.move_items = on,

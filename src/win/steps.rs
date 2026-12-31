@@ -49,9 +49,9 @@ pub fn next_frame() {
     let start = Instant::now();
     if unsafe { DwmFlush() }.is_err() {
         std::thread::sleep(Duration::from_millis(16));
-    } else if start.elapsed() < Duration::from_millis(1) {
-        // The frame was almost over. If Windows never waits, this keeps us from spinning.
-        std::thread::sleep(Duration::from_millis(3));
+    } else if start.elapsed() < Duration::from_millis(4) {
+        // Windows does not always wait. More steps than frames would be wasted.
+        std::thread::sleep(Duration::from_millis(8));
     }
 }
 

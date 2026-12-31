@@ -68,6 +68,12 @@ pub fn stand(p: &Placement, rolled_up: bool, at_bottom: bool, monitors: &[Monito
     }
 }
 
+/// Where a fence is while it opens or closes and is `h` high.
+pub fn on_the_way(closed: Rect, open: Rect, h: i32) -> Rect {
+    let y = closed.y + (open.y - closed.y) * (h - closed.h) / (open.h - closed.h).max(1);
+    Rect { y, h, ..open }
+}
+
 /// Whether a fence let go here belongs to the bottom of the screen.
 pub fn reaches_bottom(r: Rect, monitors: &[Monitor]) -> bool {
     nearest(r, monitors).is_some_and(|m| r.y + r.h >= m.work.y + m.work.h - scale(SNAP, m.dpi))
@@ -261,6 +267,17 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_opening_fence_keeps_the_edge_that_stays() {
+        let r = |y, h| Rect { x: 10, y, w: 300, h };
+        assert_eq!(on_the_way(r(100, 28), r(100, 228), 128), r(100, 128));
+        // At the bottom of the screen the lower edge stays, at every height.
+        assert!((28..=228).all(|h| on_the_way(r(1012, 28), r(812, 228), h) == r(1040 - h, h)));
+        // One that has to move up to have room arrives together with its height.
+        assert_eq!(on_the_way(r(1000, 28), r(900, 228), 128), r(950, 128));
+        assert_eq!(on_the_way(r(100, 28), r(100, 28), 28), r(100, 28));
+    }
 
     fn mon(id: &str, x: i32, y: i32, w: i32, h: i32, dpi: u32, primary: bool) -> Monitor {
         Monitor { id: id.into(), work: Rect { x, y, w, h }, dpi, primary }

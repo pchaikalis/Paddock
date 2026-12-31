@@ -2,8 +2,10 @@
 
 use super::app::{self, App};
 use super::watcher::Watcher;
+use super::paint::Picture;
 use super::point;
 use crate::layout::{Edges, Rect, Zone, scale};
+use crate::motion::Motion;
 use crate::portal::{Entry, PortalNav};
 use crate::presence::{Look, Presence};
 use std::path::PathBuf;
@@ -30,6 +32,11 @@ pub struct FenceWin {
     pub presence: Presence,
     /// How it looks right now, as `presence` last said.
     pub look: Look,
+    /// Its opacity, of 255, and the one that is on the screen.
+    pub strength: Motion,
+    pub shown: i32,
+    /// Only while it opens or closes.
+    pub moving: Option<Moving>,
     /// The mouse is over it.
     pub pointer: bool,
     /// Something from another program is being dragged over it.
@@ -38,6 +45,22 @@ pub struct FenceWin {
     pub turned: i32,
     /// Open menus and rename boxes that belong to it.
     pub busy: u32,
+}
+
+/// A fence on its way between open and closed.
+pub struct Moving {
+    /// The open fence. Part of it shows.
+    pub picture: Picture,
+    pub open: Rect,
+    pub closed: Rect,
+    pub height: Motion,
+}
+
+impl Moving {
+    /// Where the window ends up.
+    pub fn end(&self) -> Rect {
+        if self.height.goal() == self.open.h { self.open } else { self.closed }
+    }
 }
 
 #[derive(Clone, Copy)]

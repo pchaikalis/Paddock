@@ -8,10 +8,11 @@ use super::steps::{self, Steps};
 use super::tray::{self, Command, Tray};
 use super::watcher::Watcher;
 use super::worker::{self, Done, IconJob, Outbox};
-use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_STEP, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, helper, mouse, registry, relocate, settings_window, taskbar::{self, Bars, Wanted}, veil::{self, Veil}, wide};
+use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_FOLDER, WM_STEP, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, folders, helper, mouse, registry, relocate, settings_window, taskbar::{self, Bars, Wanted}, veil::{self, Veil}, wide};
 use crate::classic_menu;
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
+use crate::folders::Fit;
 use crate::items::{MenuMode, MenuResult};
 use crate::layout::{self, Edges, Grid, Monitor, Rect, TITLE_H, Zone, scale};
 use crate::model::{Fence, FenceKind, ItemRef, Placement, Settings};
@@ -55,6 +56,7 @@ const T_RETRY: usize = 6;
 const T_PRESENCE: usize = 7;
 const T_ZOOM: usize = 8;
 const T_TASKBAR: usize = 9;
+const T_FOLDERS: usize = 10;
 
 const MAX_ICONS: usize = 128;
 
@@ -63,6 +65,8 @@ thread_local! {
     static MAIN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static RECHECK_MS: Cell<u32> = const { Cell::new(0) };
+    /// When folder windows are looked at again, after the next time.
+    static FOLDERS_AGAIN: Cell<&'static [u32]> = const { Cell::new(&[]) };
     /// Explorer is being restarted. Ending the program now would leave the user without a taskbar.
     static RESTART: Cell<Option<JoinHandle<()>>> = const { Cell::new(None) };
 }
@@ -119,6 +123,7 @@ pub struct App {
     /// The buttons of the taskbar were moved to the left, or were there already.
     aligned: bool,
     taskbar_supported: bool,
+    folders_supported: bool,
     tray: Tray,
     fences: Vec<FenceWin>,
     monitors: Vec<Monitor>,
@@ -195,6 +200,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
             if here.id() == main_thread {
                 // The end of the program. After a panic in another thread it goes on.
                 taskbar::crashed();
+                folders::crashed();
             } else if here.name() == Some(taskbar::THREAD) {
                 taskbar::restore(false);
             }
@@ -232,6 +238,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
             bars: None,
             aligned: false,
             taskbar_supported: true,
+            folders_supported: true,
         };
         if let Some(b) = backup {
             let name = b.file_name().unwrap_or_default().to_string_lossy();
@@ -247,6 +254,8 @@ pub fn run(first: Option<Action>) -> Result<()> {
         // The last run may have been killed.
         app.restore_taskbar();
         app.update_taskbar();
+        app.release_folders();
+        app.update_folders();
         if app.settings.move_items && !std::mem::replace(&mut app.settings.asked_to_hide, true) {
             app.save_soon();
             Notify::new(main).post(WM_ASK, 0, 0);
@@ -298,8 +307,14 @@ fn create_main() -> Result<HWND> {
     }
 }
 
-unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, h: HWND, _: i32, _: i32, _: u32, _: u32) {
     recheck_order();
+    // The state may be in use, so it queues behind it.
+    if folders::is_folder(h) {
+        Notify::new(MAIN.get()).post(WM_FOLDER, h.0 as usize, 0);
+    } else {
+        folders::leave();
+    }
 }
 
 /// Now, and at 150, 300, 600 and 1200 ms: Windows can reorder well after the event.
@@ -379,6 +394,17 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 with(App::step);
                 return LRESULT(0);
             }
+            WM_FOLDER => {
+                let front = HWND(wp.0 as *mut _);
+                with(|a| a.dress_folder(front));
+                if with(|a| a.folders_wanted()) == Some(true) {
+                    folders::follow(front, Notify::new(h));
+                    // Explorer sets its own frame late.
+                    FOLDERS_AGAIN.set(&[40, 60, 200, 700, 2000]);
+                    timer(T_FOLDERS, 30);
+                }
+                return LRESULT(0);
+            }
             WM_ASK => {
                 ask_about_links();
                 return LRESULT(0);
@@ -432,6 +458,13 @@ fn on_timer(id: usize) {
         }
         T_TASKBAR => {
             with(App::restore_taskbar);
+        }
+        T_FOLDERS => {
+            with(App::update_folders);
+            if let [next, rest @ ..] = FOLDERS_AGAIN.get() {
+                FOLDERS_AGAIN.set(rest);
+                timer(T_FOLDERS, *next);
+            }
         }
         T_PRESENCE => {
             with(App::update_presence);
@@ -1312,6 +1345,7 @@ impl App {
         self.settle_all();
         self.put_back();
         self.release_taskbar();
+        self.release_folders();
         let start = Instant::now();
         while !desktop::restore_icons() {
             if start.elapsed() > Duration::from_secs(2) {
@@ -1441,6 +1475,72 @@ impl App {
         if let Some(b) = &self.bars {
             // Windows' own animations may have been switched off or on, too.
             b.set(self.wanted_taskbar());
+        }
+        self.update_folders();
+    }
+
+    // ---- Folder windows ----
+
+    fn folders_fit(&self) -> Fit {
+        // Not in high contrast either, which counts as light.
+        if !self.folders_supported {
+            Fit::NotSupported
+        } else if !super::ui::Look::now().dark {
+            Fit::NeedsDark
+        } else {
+            Fit::Yes
+        }
+    }
+
+    fn folders_wanted(&self) -> bool {
+        self.settings.folders.on && self.folders_fit() == Fit::Yes
+    }
+
+    /// Gives all folder windows the look, or takes it from them.
+    fn update_folders(&mut self) {
+        if self.folders_wanted() {
+            for h in folders::windows() {
+                self.dress_folder(h);
+            }
+        } else {
+            self.release_folders();
+        }
+    }
+
+    fn dress_folder(&mut self, h: HWND) {
+        if !self.folders_wanted() || !folders::is_folder(h) {
+            return;
+        }
+        if self.settings.folders.before.is_none() {
+            if !folders::is_ready(h) {
+                return;
+            }
+            // On disk first, so that the next start can undo it after a crash.
+            let Some(before) = folders::backdrop(h) else { return self.no_look(h) };
+            self.settings.folders.before = Some(before);
+            if !self.save_now() {
+                self.settings.folders.before = None;
+                return;
+            }
+            folders::note(self.settings.folders.before);
+        }
+        if !folders::dress(h, self.settings.folders.look) {
+            self.no_look(h);
+        }
+    }
+
+    /// A window that has just closed says nothing about Windows.
+    fn no_look(&mut self, h: HWND) {
+        self.folders_supported &= !folders::is_folder(h);
+    }
+
+    /// The normal windows. The setting stays.
+    fn release_folders(&mut self) {
+        if let Some(before) = self.settings.folders.before.take() {
+            folders::leave();
+            folders::undress(before);
+            folders::note(None);
+            self.save_now();
         }
     }
 

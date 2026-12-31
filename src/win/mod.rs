@@ -6,6 +6,7 @@ pub mod desktop;
 pub mod drop_target;
 pub mod editor;
 pub mod fence_window;
+pub mod folders;
 pub mod helper;
 pub mod item_menu;
 pub mod mouse;
@@ -37,6 +38,8 @@ pub const WM_DOUBLE_CLICK: u32 = WM_APP + 6;
 pub const WM_ACTION: u32 = WM_APP + 7;
 /// Time to draw what moves a little further.
 pub const WM_STEP: u32 = WM_APP + 9;
+/// wparam: a folder window that has come to the front, or to a monitor with other scaling; 0: one went to the back.
+pub const WM_FOLDER: u32 = WM_APP + 10;
 
 /// A window handle that may be handed to other threads, only to post messages to it.
 #[derive(Clone, Copy)]

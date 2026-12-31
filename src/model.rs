@@ -3,6 +3,7 @@
 use crate::items::same_path;
 use crate::layout::{ICON, ICONS};
 use crate::style::Style;
+use crate::folders::FolderSettings;
 use crate::taskbar::TaskbarSettings;
 use crate::veil::Spot;
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,7 @@ pub struct Settings {
     /// The user was asked once about items that were in fences before they could leave the desktop.
     pub asked_to_hide: bool,
     pub taskbar: TaskbarSettings,
+    pub folders: FolderSettings,
     /// Fences and the taskbar move and fade smoothly.
     pub animations: bool,
 }
@@ -56,6 +58,7 @@ impl Default for Settings {
             move_items: true,
             asked_to_hide: false,
             taskbar: TaskbarSettings::default(),
+            folders: FolderSettings::default(),
             animations: true,
         }
     }

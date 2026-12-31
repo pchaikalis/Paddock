@@ -4,6 +4,46 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
 
+/// How File Explorer's windows look.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum FolderLook {
+    /// What is behind the window shows through, blurred.
+    #[default]
+    Glass,
+    /// A tint of the wallpaper.
+    Mica,
+}
+
+impl FolderLook {
+    /// As in `DWM_SYSTEMBACKDROP_TYPE`. The one Windows calls Mica is a flat gray; this is its
+    /// other one, which Explorer has in its title bar.
+    pub fn backdrop(self) -> i32 {
+        match self {
+            FolderLook::Glass => 3,
+            FolderLook::Mica => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FolderSettings {
+    pub on: bool,
+    pub look: FolderLook,
+    /// What "Tidy all folders" gives them.
+    pub view: View,
+    /// The backdrop folder windows had before, for as long as some may have ours.
+    pub before: Option<i32>,
+}
+
+/// Whether folder windows can have a look now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fit {
+    Yes,
+    NeedsDark,
+    NotSupported,
+}
+
 /// How a folder shows its files.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub enum View {
@@ -135,6 +175,17 @@ mod tests {
 
     fn fine(_: &[Changed]) -> io::Result<()> {
         Ok(())
+    }
+
+    #[test]
+    fn the_looks_have_the_backdrops_windows_uses() {
+        assert_eq!((FolderLook::Glass.backdrop(), FolderLook::Mica.backdrop()), (3, 4));
+    }
+
+    #[test]
+    fn folders_start_switched_off() {
+        let old: crate::model::Settings = serde_json::from_str("{\"version\":1}").unwrap();
+        assert_eq!(old.folders, FolderSettings { on: false, look: FolderLook::Glass, view: View::Details, before: None });
     }
 
     #[test]

@@ -267,7 +267,7 @@ Windows: class `PaddockTheme`, styles `WS_POPUP`, `WS_EX_NOACTIVATE | WS_EX_TOOL
 
 - [ ] **Step 1: Write the failing test** (ignored, on the real screen, its own fake taskbar): a plain topmost window of the test, 800 x 48, stands in for the taskbar. Assert after `follow` with two parts: one drawing right above it in the window order, for Frosted two windows below it with the parts' places; `WindowFromPoint` inside gives the fake taskbar; after `hide` none is visible; after `stop` no window of the class exists.
 - [ ] **Step 2: Run** `cargo test --lib -- --ignored theme_windows`. Expected: does not compile.
-- [ ] **Step 3: Implement**, with or without owner as Task 0 decided.
+- [ ] **Step 3: Implement**: the drawing is owned by the taskbar, the blur has no owner (Task 0).
 - [ ] **Step 4: Run** the same, then the whole suite. Expected: PASS.
 - [ ] **Step 5: Commit** `feat: windows for the taskbar themes`.
 
@@ -280,7 +280,7 @@ Windows: class `PaddockTheme`, styles `WS_POPUP`, `WS_EX_NOACTIVATE | WS_EX_TOOL
 - Wherever `show(h, shapes)` is called for a wanted shape, `follow` goes out right after it, in `Moving::step` too. `restore` and `crashed` send nothing.
 - `hide` for `Bar.strip`, for a hung Explorer and while the shape is unknown.
 - `Ask::Set` with only a new `Style` must not make the shape jump: `fresh` stays false then. **Test:** `only_a_new_theme_leaves_the_shape_alone` for a pure `fn only_style(old: &Wanted, new: &Wanted) -> bool`.
-- The theme thread hooks `EVENT_SYSTEM_FOREGROUND` of all programs. At each notice every drawing takes its taskbar's place again: topmost or not as the taskbar is, then right above it, blur right below. Once more 200 ms later, because some programs become full screen only after they are in front.
+- The theme thread hooks `EVENT_SYSTEM_FOREGROUND` of all programs. At each notice, only if its taskbar has gained or lost "topmost": the drawing (owned by the taskbar) gets the same, and without topmost it is put right above the taskbar. The blur (without owner) is put right below if it is not there. Once more 200 ms later, because some programs become full screen only after they are in front.
 - A taskbar that is gone (Explorer restarted) loses its windows; `follow` for a new one makes new ones.
 
 - [ ] **Step 1: Write the failing tests:** the one above; and ignored `the_theme_follows_the_real_taskbar`: after `Bars::start` with Outline the drawing's box is the taskbar's box, and after `stop` nothing is left and region and style are as before.

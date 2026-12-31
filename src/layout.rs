@@ -229,6 +229,12 @@ impl Grid {
         self.metrics().2
     }
 
+    /// Where a turn of the wheel leads, from the goal of the one before, and whether to glide
+    /// there: a touchpad's small steps are smooth already.
+    pub fn turned(&self, goal: i32, delta: i32) -> (i32, bool) {
+        ((goal - delta * self.row() / 120).clamp(0, self.max_scroll()), delta.abs() >= 120)
+    }
+
     pub fn cell(&self, index: usize) -> Rect {
         let (cols, w, h) = self.metrics();
         let i = index as i32;
@@ -267,6 +273,18 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wheel_adds_to_where_it_is_going() {
+        let g = Grid { width: 320, height: 200, count: 40, scroll: 0, dpi: 96, icon: 48 };
+        let (row, end) = (g.row(), g.max_scroll());
+        assert_eq!(g.turned(0, -120), (row, true));
+        assert_eq!(g.turned(row, -120), (2 * row, true));
+        assert_eq!(g.turned(row, 240), (0, true));
+        assert_eq!(g.turned(end, -120), (end, true));
+        // A touchpad's small steps are smooth already.
+        assert_eq!(g.turned(100, -30), (100 + row / 4, false));
+    }
 
     #[test]
     fn an_opening_fence_keeps_the_edge_that_stays() {

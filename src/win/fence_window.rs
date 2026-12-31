@@ -24,7 +24,9 @@ pub const CLASS: PCWSTR = w!("PaddockFence");
 pub struct FenceWin {
     pub id: u64,
     pub hwnd: HWND,
+    /// As on the screen. `glide` knows where it is going.
     pub scroll: i32,
+    pub glide: Motion,
     pub hover: Option<usize>,
     pub marker: Option<usize>,
     pub drag: Option<Drag>,
@@ -35,6 +37,8 @@ pub struct FenceWin {
     /// Its opacity, of 255, and the one that is on the screen.
     pub strength: Motion,
     pub shown: i32,
+    /// It fades out and hides then. The mouse goes through it already.
+    pub leaving: bool,
     /// Only while it opens or closes.
     pub moving: Option<Moving>,
     /// The mouse is over it.
@@ -45,6 +49,24 @@ pub struct FenceWin {
     pub turned: i32,
     /// Open menus and rename boxes that belong to it.
     pub busy: u32,
+}
+
+impl FenceWin {
+    pub fn scroll_to(&mut self, y: i32) {
+        self.scroll = y;
+        self.glide = Motion::still(y);
+    }
+
+    pub fn on_its_way(&self, now: u64) -> bool {
+        self.moving.is_some() || self.leaving || !self.strength.arrived(now) || !self.glide.arrived(now)
+    }
+
+    /// Everything on its way arrives. The place it was opening or closing to, if it was.
+    pub fn arrive(&mut self) -> Option<Rect> {
+        self.scroll_to(self.glide.goal());
+        self.strength = Motion::still(self.strength.goal());
+        self.moving.take().map(|m| m.end())
+    }
 }
 
 /// A fence on its way between open and closed.
@@ -125,6 +147,15 @@ pub fn create(id: u64, r: Rect) -> Result<HWND> {
         )?;
         SetWindowLongPtrW(h, GWLP_USERDATA, id as isize);
         Ok(h)
+    }
+}
+
+/// Whether the mouse reaches what is behind the window instead of it.
+pub fn let_through(h: HWND, on: bool) {
+    unsafe {
+        let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let bit = WS_EX_TRANSPARENT.0 as isize;
+        SetWindowLongPtrW(h, GWL_EXSTYLE, if on { style | bit } else { style & !bit });
     }
 }
 

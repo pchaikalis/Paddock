@@ -138,7 +138,7 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, h: HWND, object
     }
     let mut class = [0u16; 64];
     unsafe { GetClassNameW(h, &mut class) };
-    if from_wide(&class) == "Windows.UI.Core.CoreWindow" {
+    if event == EVENT_SYSTEM_FOREGROUND || from_wide(&class) == "Windows.UI.Core.CoreWindow" {
         EVENTS.with_borrow_mut(|e| e.push((event, h.0 as isize)));
     }
 }
@@ -340,14 +340,23 @@ impl Stage {
     fn note(&mut self, n: Notice) {
         let (now, was) = (self.time(), self.seen.is_open());
         self.seen.note(n, now);
-        if !self.seen.is_open() {
+        // Closed, or it slides in again.
+        let gone = self.seen.strength(now, self.style.smooth) == 0;
+        if gone {
             self.clear();
-        } else if !was || n != Notice::Moved(Which::Start) {
+        }
+        if self.seen.is_open() && (gone || !was || n != Notice::Moved(Which::Start)) {
             self.look = Some(now);
         }
     }
 
     fn on_event(&mut self, event: u32, h: HWND) {
+        if event == EVENT_SYSTEM_FOREGROUND {
+            if self.seen.is_open() && which_of(h).is_none() {
+                self.note(Notice::Left);
+            }
+            return;
+        }
         let Some(which) = self.know(h) else { return };
         self.note(match event {
             EVENT_OBJECT_UNCLOAKED => Notice::Shown(which),
@@ -464,7 +473,7 @@ fn run(style: Style, says: Receiver<Say>, wake: &OwnedHandle) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let _hooks = [EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED].map(|e| Hook::new(on_event, e, 0, 0));
+    let _hooks = [EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND].map(|e| Hook::new(on_event, e, 0, 0));
     let mut stage = Stage { style, hosts: Vec::new(), others: Vec::new(), seen: Seen::new(), finder: Finder::default(), look: None, line: None, blur: None, drawn: None, now: 0, start: Instant::now() };
     // Of a run that was killed.
     restore();

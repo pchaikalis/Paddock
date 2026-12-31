@@ -84,6 +84,8 @@ pub enum Notice {
     Shown(Which),
     Hidden(Which),
     Moved(Which),
+    /// Something else is in front.
+    Left,
 }
 
 /// The panel slides in. When Windows does not tell that it stands, it does after this time.
@@ -106,7 +108,8 @@ impl Seen {
     pub fn note(&mut self, n: Notice, now: u64) {
         match n {
             Notice::Shown(Which::Search) if self.stands.is_none() => (self.stands, self.slides) = (Some(now + SETTLE_MS), true),
-            Notice::Hidden(Which::Search) => *self = Seen::new(),
+            Notice::Shown(Which::Start) if self.is_open() && !self.slides => (self.stands, self.slides) = (Some(now + SETTLE_MS), true),
+            Notice::Hidden(Which::Search) | Notice::Left => *self = Seen::new(),
             Notice::Moved(Which::Start) if self.slides => (self.stands, self.slides) = (self.stands.map(|t| t.min(now)), false),
             _ => {}
         }
@@ -251,6 +254,28 @@ mod tests {
         s.note(Moved(Start), 50);
         s.note(Hidden(Start), 50);
         assert_eq!((s.strength(420, true), s.next(420, true)), (100, None));
+    }
+
+    /// Win, or the arrow, in the search results: Start slides in again.
+    #[test]
+    fn back_from_the_results_it_waits_for_the_panel_again() {
+        let mut s = open();
+        s.note(Moved(Start), 200);
+        s.note(Hidden(Start), 1000);
+        s.note(Shown(Start), 2000);
+        assert_eq!((s.strength(2000, true), s.strength(2190, false), s.next(2000, true)), (0, 0, Some(2300)));
+        s.note(Moved(Start), 2200);
+        assert_eq!((s.strength(2320, true), s.next(2320, true)), (100, None));
+    }
+
+    /// Windows closes it then, but tells so only when it is gone.
+    #[test]
+    fn it_is_gone_when_another_program_comes_to_the_front() {
+        let mut s = open();
+        s.note(Moved(Start), 200);
+        s.note(Left, 1000);
+        s.note(Hidden(Search), 1200);
+        assert_eq!((s.is_open(), s.strength(1000, true), s.next(1200, true)), (false, 0, None));
     }
 
     #[test]

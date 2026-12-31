@@ -1,13 +1,15 @@
 //! What the installer needs from the program: closing the copy that runs, and undoing everything
 //! Paddock has changed before its files are deleted.
 
-use super::{app, desktop, registry, relocate, taskbar, wide};
+use super::{app, desktop, folders as windows_of_folders, registry, relocate, taskbar, wide};
+use crate::folders::{self, ViewStore};
 use crate::model::Settings;
 use crate::shelf::{self, Shelf};
 use crate::store::{self, Loaded};
 use crate::classic_menu;
 use crate::taskbar::{Alignment, leave_classic};
 use std::ffi::OsString;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Ole::OleInitialize;
@@ -108,6 +110,12 @@ fn uninstall(forget: bool) -> bool {
     if s.taskbar.changed && taskbar::restore(true) {
         s.taskbar.changed = false;
     }
+    if let Some(before) = s.folders.before.take() {
+        windows_of_folders::undress(before);
+    }
+    if !give_back_views(&mut registry::HkcuViews::default(), &dir) {
+        message("Some folders keep the view Paddock gave them. You can change it in File Explorer.", MB_OK);
+    }
     // What cannot be removed only does nothing from now on.
     let _ = registry::forget_program();
     let _ = classic_menu::turn_off(&mut registry::HkcuClsids::default(), &mut s.classic_menu_keys_added);
@@ -124,6 +132,11 @@ fn give_back_alignment(s: &mut Settings, current: Option<u32>) -> Alignment {
     leave_classic(current, &mut s.taskbar.alignment_before)
 }
 
+/// False if some folders keep the view Paddock gave them.
+fn give_back_views(views: &mut dyn ViewStore, dir: &Path) -> bool {
+    store::load_views(dir).and_then(|mut known| if known.is_empty() { Ok(0) } else { folders::put_back(views, &mut known, &mut |k| store::save_views(dir, k)) }).is_ok_and(|failed| failed == 0)
+}
+
 /// Brings everything back to the desktop. What to tell the user if something stays behind.
 fn still_away(s: &mut Settings, shelf: Option<&Shelf>, save: &mut dyn FnMut(&Settings) -> bool) -> Option<String> {
     let failed = match shelf {
@@ -138,10 +151,10 @@ fn still_away(s: &mut Settings, shelf: Option<&Shelf>, save: &mut dyn FnMut(&Set
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folders::{Numbers, View};
     use crate::taskbar::Before;
     use std::fs;
     use std::io;
-    use std::path::Path;
 
     #[test]
     fn only_its_own_arguments_are_taken() {
@@ -160,6 +173,37 @@ mod tests {
         // Chosen in Windows since then.
         s.taskbar.alignment_before = Some(Before::Missing);
         assert_eq!(give_back_alignment(&mut s, Some(1)), Alignment::Leave);
+    }
+
+    struct One(Numbers, bool);
+
+    impl ViewStore for One {
+        fn all(&self) -> Vec<(String, Numbers)> {
+            vec![("1".into(), self.0)]
+        }
+
+        fn write(&mut self, _: &str, n: Numbers) -> io::Result<()> {
+            if self.1 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            self.0 = n;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn folder_views_go_back_when_removed() {
+        let was = Numbers { logical: 3, mode: 1, icon: 110 };
+        for refuses in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let mut s = One(was, false);
+            assert!(give_back_views(&mut s, t.path()));
+            folders::tidy(&mut s, &mut Vec::new(), View::Details, &mut |k| store::save_views(t.path(), k)).unwrap();
+            s.1 = refuses;
+            assert_eq!(give_back_views(&mut s, t.path()), !refuses);
+            assert_eq!(s.0 == was, !refuses);
+            assert_eq!(store::load_views(t.path()).unwrap().is_empty(), !refuses);
+        }
     }
 
     fn rename(a: &Path, b: &Path) -> io::Result<()> {

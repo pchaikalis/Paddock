@@ -1725,7 +1725,7 @@ impl App {
         let smooth = self.settings.animations && steps::windows_animates();
         let blur = taskbar_theme::blur_for(t.theme) == Blur::Yes;
         let (theme, adjust, look) = (t.theme_now(blur), t.look_now(blur), ui::Look::now());
-        let style = taskbar_theme::Style { theme, accent: look.accent, dark: look.dark, opacity: adjust.opacity, fade: t.fade, smooth };
+        let style = taskbar_theme::Style { theme, accent: look.accent, dark: ui::dark_taskbar(), opacity: adjust.opacity, fade: t.fade, smooth };
         Wanted { layout: t.layout, adjust, smooth, theme: ((theme != Theme::Plain || t.fade) && !ui::high_contrast()).then_some(style) }
     }
 

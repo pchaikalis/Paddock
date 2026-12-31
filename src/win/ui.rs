@@ -68,6 +68,11 @@ pub fn transparency() -> bool {
     !high_contrast() && setting(w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("EnableTransparency")) != Some(0)
 }
 
+/// The taskbar is dark. Programs can have the other mode.
+pub fn dark_taskbar() -> bool {
+    setting(w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("SystemUsesLightTheme")) == Some(0)
+}
+
 impl Look {
     pub fn now() -> Look {
         if high_contrast() {

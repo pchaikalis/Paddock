@@ -222,7 +222,8 @@ ten folder windows: 625 ms with Glass, 31 ms without. Handles and drawing object
 | Check | Result |
 |---|---|
 | 24, themes | Pass for Outline, Floating and Frosted with Classic, Clear (Frosted: Plain) and Dock, at 100 % and 125 % |
-| 24, full screen | Pass on the main monitor. The line was still there after 80 ms, gone at the next look, and returned |
+| 24, full screen | Failed at first for a program that was in front already (F11, a video in a browser): the line stayed over it. Pass after a fix with a stand-in for the taskbar and the program. A program opened in full screen: pass on the main monitor |
+| 24, quick settings | Were not known as a part of the taskbar on 26300, so it faded below them. Added, unit test only |
 | 24, light mode, transparency | Pass, both switched while Paddock was running and undone |
 | 24, fade | Pass after a fix: the last movement of the mouse was not noticed. Full after about 0.2 s, only on the monitor in use |
 | 24, undoing | Pass: shape, style and opacity of all three taskbars were as before after exit |

@@ -209,7 +209,7 @@ pub fn floor_of(opacity: u32) -> u32 {
 /// A window of the taskbar, or one that it opens.
 pub fn belongs_to_taskbar(class: &str, program: &str) -> bool {
     let is = |s: &str, all: &[&str]| all.iter().any(|a| a.eq_ignore_ascii_case(s));
-    is(class, &["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "TopLevelWindowForOverflowXamlIsland", "XamlExplorerHostIslandWindow"])
+    is(class, &["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "TopLevelWindowForOverflowXamlIsland", "XamlExplorerHostIslandWindow", "ControlCenterWindow"])
         || is(class, &["Windows.UI.Core.CoreWindow"]) && is(program, &["StartMenuExperienceHost.exe", "SearchHost.exe", "ShellExperienceHost.exe"])
 }
 
@@ -360,6 +360,8 @@ mod tests {
         for program in ["StartMenuExperienceHost.exe", "searchhost.exe", "ShellExperienceHost.exe"] {
             assert!(belongs_to_taskbar("Windows.UI.Core.CoreWindow", program));
         }
+        // Quick settings: network, volume and battery.
+        assert!(belongs_to_taskbar("ControlCenterWindow", "ShellHost.exe"));
         assert!(!belongs_to_taskbar("Windows.UI.Core.CoreWindow", "Calculator.exe"));
         assert!(!belongs_to_taskbar("Chrome_WidgetWin_1", "SearchHost.exe"));
     }

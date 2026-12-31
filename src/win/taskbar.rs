@@ -179,6 +179,16 @@ pub(super) fn change(f: impl FnOnce()) {
     }
 }
 
+/// The same without waiting. None: another thread holds it.
+pub(super) fn try_change<T>(f: impl FnOnce() -> T) -> Option<T> {
+    let _held = match CHANGING.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(g)) => g.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    (!ENDED.load(Ordering::Relaxed)).then(f)
+}
+
 /// The main one first.
 fn taskbars() -> Vec<HWND> {
     let mut all = Vec::new();
@@ -834,6 +844,17 @@ mod tests {
     }
 
     const OUTLINE: Style = Style { theme: crate::taskbar::Theme::Outline, accent: [200, 100, 50], dark: true, opacity: 100, fade: false, smooth: false };
+
+    #[test]
+    fn the_theme_does_not_wait_for_a_change_of_the_shape() {
+        let _one = ONE_AT_A_TIME.lock();
+        let held = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
+        let (tx, rx) = channel();
+        std::thread::spawn(move || tx.send(try_change(|| 1)));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(None));
+        drop(held);
+        assert_eq!(try_change(|| 1), Some(1));
+    }
 
     #[test]
     fn only_a_new_theme_leaves_the_shape_alone() {

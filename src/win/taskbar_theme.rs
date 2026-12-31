@@ -6,7 +6,7 @@
 
 use super::paint::{self, Layer};
 use super::steps::next_frame;
-use super::taskbar::{change, place, rect, screen_of, THREAD};
+use super::taskbar::{THREAD, place, rect, screen_of, try_change};
 use super::{from_wide, ui};
 use crate::layout::Rect;
 use crate::taskbar::{Shape, Theme, sliding};
@@ -62,11 +62,13 @@ static PLACES: Mutex<Vec<(isize, Rect)>> = Mutex::new(Vec::new());
 
 /// Some programs fill the screen only after they have come to the front.
 const AGAIN: Duration = Duration::from_millis(200);
+/// When to try again what another thread has held up.
+const LATE_MS: u64 = 30;
 const CLASS: PCWSTR = w!("PaddockTheme");
 const FLASH: usize = 0x8006;
 
 thread_local! {
-    /// Another window has come to the front.
+    /// Another window has come to the front, or a taskbar has another place among them.
     static FRONT: Cell<bool> = const { Cell::new(false) };
     /// A taskbar has moved.
     static MOVED: Cell<bool> = const { Cell::new(false) };
@@ -266,6 +268,8 @@ struct Over {
     fade: Fade,
     /// Percent of the strength now.
     now: u32,
+    /// The taskbar itself could not get it yet.
+    late: bool,
 }
 
 impl Drop for Over {
@@ -327,11 +331,13 @@ impl Over {
         let Some(mut sheet) = Layer::new(area.w, area.h) else { return };
         draw(&drawing, at, area, sheet.pixels());
         paint::put(h, area, &sheet, strength(self.now));
-        unsafe {
-            let _ = ShowWindow(h, SW_SHOWNA);
-        }
         self.drawn = Some((drawing, at));
         self.order();
+        unsafe {
+            if !IsWindowVisible(h).as_bool() {
+                let _ = SetWindowPos(h, None, 0, 0, 0, 0, STAY | SWP_NOZORDER | SWP_SHOWWINDOW);
+            }
+        }
     }
 
     fn place_blurs(&mut self, d: &Drawing, at: Rect, dark: bool) {
@@ -374,8 +380,11 @@ impl Over {
         }
         let top = is_topmost(self.bar);
         unsafe {
-            if let Some(h) = self.line.filter(|h| is_topmost(*h) != top) {
-                let _ = SetWindowPos(h, Some(if top { HWND_TOPMOST } else { HWND_NOTOPMOST }), 0, 0, 0, 0, STAY);
+            if let Some(h) = self.line {
+                if is_topmost(h) != top {
+                    let _ = SetWindowPos(h, Some(if top { HWND_TOPMOST } else { HWND_NOTOPMOST }), 0, 0, 0, 0, STAY);
+                }
+                // Under a program in full screen a new window begins above that one.
                 if !top
                     && let Ok(above) = GetWindow(self.bar, GW_HWNDPREV)
                     && above != h
@@ -405,12 +414,9 @@ impl Over {
             for h in &self.blurs {
                 let _ = SetLayeredWindowAttributes(*h, COLORREF(0), strength(percent), LWA_ALPHA);
             }
-            // The taskbar's thread has made it a layered window.
-            change(|| {
-                if !ended.load(Ordering::Relaxed) {
-                    let _ = SetLayeredWindowAttributes(self.bar, COLORREF(0), (255 * style.opacity * percent / 10_000) as u8, LWA_ALPHA);
-                }
-            });
+            // The taskbar's thread makes it a layered window. That one can wait for Explorer, this one must not.
+            let done = try_change(|| ended.load(Ordering::Relaxed) || SetLayeredWindowAttributes(self.bar, COLORREF(0), (255 * style.opacity * percent / 10_000) as u8, LWA_ALPHA).is_ok());
+            self.late = done.map_or(true, |ok| !ok && style.fade);
         }
     }
 }
@@ -422,9 +428,10 @@ fn strength(percent: u32) -> u8 {
 // ---- Notices ----
 
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, h: HWND, object: i32, _: i32, _: u32, _: u32) {
-    if event == EVENT_SYSTEM_FOREGROUND {
+    // The windows of the desktop have another order: what is in front already can go full screen.
+    if event == EVENT_SYSTEM_FOREGROUND || event == EVENT_OBJECT_REORDER && h == unsafe { GetDesktopWindow() } {
         FRONT.set(true);
-    } else if object == OBJID_WINDOW.0 && BARS.with_borrow(|b| b.contains(&(h.0 as isize))) {
+    } else if event == EVENT_OBJECT_LOCATIONCHANGE && object == OBJID_WINDOW.0 && BARS.with_borrow(|b| b.contains(&(h.0 as isize))) {
         MOVED.set(true);
     }
 }
@@ -497,8 +504,8 @@ struct Stage {
     mouse: Option<isize>,
     open: Option<HMONITOR>,
     ear: Option<Ear>,
-    /// Of the taskbars' own thread.
-    moves: Option<Hook>,
+    /// Of the taskbars' own thread, and of Explorer.
+    moves: Option<(Hook, Hook)>,
     ended: Arc<AtomicBool>,
     start: Instant,
 }
@@ -514,10 +521,10 @@ impl Stage {
         match self.bars.iter_mut().find(|o| o.bar == window(h)) {
             Some(o) => o.shapes = shapes,
             None => {
-                self.bars.push(Over { bar: window(h), shapes, line: None, drawn: None, blurs: Vec::new(), used: Use::default(), fade: Fade::new(now), now: 100 });
+                self.bars.push(Over { bar: window(h), shapes, line: None, drawn: None, blurs: Vec::new(), used: Use::default(), fade: Fade::new(now), now: 100, late: false });
                 let mut pid = 0;
                 let thread = unsafe { GetWindowThreadProcessId(window(h), Some(&mut pid)) };
-                self.moves = Some(Hook::new(EVENT_OBJECT_LOCATIONCHANGE, pid, thread));
+                self.moves = Some((Hook::new(EVENT_OBJECT_LOCATIONCHANGE, pid, thread), Hook::new(EVENT_OBJECT_REORDER, pid, 0)));
                 self.look_who_is_open();
             }
         }
@@ -574,6 +581,12 @@ impl Stage {
         let mut next: Option<u64> = None;
         for o in &mut self.bars {
             o.update(&self.style);
+            if o.late {
+                o.set_strength(o.now, &self.style, &self.ended);
+            }
+            if o.late {
+                next = next.into_iter().chain([now + LATE_MS]).min();
+            }
             if !self.style.fade {
                 continue;
             }
@@ -649,6 +662,9 @@ mod tests {
     use super::*;
     use std::thread::sleep;
 
+    /// Those that show windows.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
     const STYLE: Style = Style { theme: Theme::Outline, accent: [200, 100, 50], dark: true, opacity: 100, fade: false, smooth: false };
 
     #[test]
@@ -669,10 +685,68 @@ mod tests {
         all
     }
 
+    /// A program that is in front already goes full screen: no other window comes to the front.
+    #[test]
+    #[ignore]
+    fn the_line_never_covers_a_full_screen_program() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        use windows::Win32::UI::HiDpi::*;
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let window = |y, h, ex| CreateWindowExW(ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_POPUP | WS_VISIBLE | WINDOW_STYLE(0x100), 300, y, 800, h, None, None, None, None).unwrap();
+            let pump = |ms| {
+                let end = Instant::now() + Duration::from_millis(ms);
+                while Instant::now() < end {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                    sleep(Duration::from_millis(5));
+                }
+            };
+            let (bar, film) = (window(500, 48, WS_EX_TOPMOST), window(400, 200, WINDOW_EX_STYLE(0)));
+            let shape = |w| [Shape { rect: Rect { x: 10, y: 2, w, h: 44 }, radius: 4, key: 0 }];
+            let t = Themes::start(STYLE).unwrap();
+            follow(bar, Some(&shape(300)));
+            pump(300);
+            let order = || {
+                let all = std::iter::successors(GetTopWindow(None).ok(), |h| GetWindow(*h, GW_HWNDNEXT).ok());
+                let line = all_of(CLASS)[0];
+                all.filter_map(|h| [(line, "line"), (film, "film"), (bar, "bar")].iter().find(|n| n.0 == h).map(|n| n.1)).collect::<Vec<_>>()
+            };
+            assert_eq!(order(), ["line", "bar", "film"]);
+            // As Explorer does it: no longer on top, and behind the program.
+            let step_back = || {
+                let _ = SetWindowPos(bar, Some(HWND_NOTOPMOST), 0, 0, 0, 0, STAY);
+                let _ = SetWindowPos(bar, Some(film), 0, 0, 0, 0, STAY);
+            };
+            step_back();
+            pump(100);
+            assert_eq!(order(), ["film", "line", "bar"]);
+            // A button slides meanwhile.
+            follow(bar, Some(&shape(340)));
+            pump(100);
+            assert_eq!(order(), ["film", "line", "bar"]);
+            // The theme is chosen meanwhile.
+            t.set(Style { theme: Theme::Plain, ..STYLE });
+            pump(100);
+            t.set(STYLE);
+            pump(100);
+            assert_eq!(order(), ["film", "line", "bar"]);
+            let _ = SetWindowPos(bar, Some(HWND_TOPMOST), 0, 0, 0, 0, STAY);
+            pump(100);
+            assert_eq!(order(), ["line", "bar", "film"]);
+            t.stop();
+            let _ = DestroyWindow(film);
+            let _ = DestroyWindow(bar);
+        }
+    }
+
     /// Shows windows for a moment, in place of a taskbar one of its own.
     #[test]
     #[ignore]
     fn theme_windows_are_beside_their_taskbar_and_take_no_clicks() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
         use windows::Win32::UI::HiDpi::*;
         let pump = |ms| {
             let end = Instant::now() + Duration::from_millis(ms);

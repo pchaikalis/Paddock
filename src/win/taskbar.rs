@@ -7,7 +7,7 @@ use super::steps::next_frame;
 use super::worker::{Done, Outbox};
 use crate::layout::Rect;
 use crate::motion::{SHAPE_MS, ease};
-use crate::taskbar::{HEAD_START, Adjust, Before, Button, Cut, keys, Layout, Part, Shape, between, cut, during, leave_classic, pair, part_of, reach, sliding};
+use crate::taskbar::{HEAD_START, loose, Adjust, Before, Button, Cut, keys, Layout, Part, Shape, between, cut, during, leave_classic, pair, part_of, reach, sliding};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -466,6 +466,8 @@ struct Bar {
     /// and not all that is on the screen.
     sent: u64,
     parts: bool,
+    /// It was last seen hidden or on its way.
+    strip: bool,
     /// The last answer, and all places the buttons had since they last rested.
     buttons: Buttons,
     reach: Buttons,
@@ -504,6 +506,12 @@ fn pause(moving: bool, unknown: Option<Duration>, newest: Option<Duration>) -> u
     }
 }
 
+/// Whether what shows now stays when the buttons cannot be read, for so long already. `strip`: it is
+/// what was on the screen of a taskbar on its way, too little for one that has arrived.
+fn stays(strip: bool, unknown: Duration) -> bool {
+    !strip && unknown < PATIENCE
+}
+
 /// Setting a shape causes notices, and they lead to the next look. So only if something is different.
 fn due(lost: bool, different: bool) -> bool {
     lost || different
@@ -517,7 +525,7 @@ impl Worker {
             let mut old = std::mem::take(&mut self.bars);
             self.bars = found.iter().map(|h| match old.iter().position(|b| b.h == *h) {
                 Some(i) => old.swap_remove(i),
-                None => Bar { h: *h, seen: None, shown: Vec::new(), shown_box: visible_box(*h), sent: 0, parts: false, buttons: Buttons::default(), reach: Buttons::default(), sliding: None, unknown_since: None, found: Instant::now() },
+                None => Bar { h: *h, seen: None, shown: Vec::new(), shown_box: visible_box(*h), sent: 0, parts: false, strip: false, buttons: Buttons::default(), reach: Buttons::default(), sliding: None, unknown_since: None, found: Instant::now() },
             }).collect();
         }
         let smooth = self.wanted.smooth && self.wanted.layout != Layout::Classic;
@@ -538,7 +546,12 @@ impl Worker {
             if self.ending.load(Ordering::Relaxed) {
                 return STEP;
             }
+            let still = self.bars[i].sliding.is_none();
             moving |= self.check_bar(i);
+            if let Some((since, _)) = self.bars[i].sliding.filter(|_| still) {
+                self.loosen(since);
+                moving = true;
+            }
         }
         self.fresh = false;
         let supported = self.bars.first().is_none_or(|b| b.unknown_since.is_none_or(|t| t.elapsed() < PATIENCE));
@@ -548,6 +561,26 @@ impl Worker {
         }
         let unknown = self.bars.iter().filter_map(|b| b.unknown_since).max().map(|t| t.elapsed());
         pause(moving, unknown, self.bars.iter().map(|b| b.found).max().map(|t| t.elapsed()))
+    }
+
+    /// The buttons of one taskbar have begun to slide. The others most likely do the same, and
+    /// reading them takes until their icons would be cut.
+    fn loosen(&mut self, since: Instant) {
+        let Wanted { layout, adjust, .. } = self.wanted;
+        let Some(mover) = &self.mover else { return };
+        for bar in self.bars.iter_mut().filter(|b| b.parts && b.sliding.is_none()) {
+            let at = place(bar.h);
+            let size = (at.right - at.left, at.bottom - at.top);
+            let dpi = unsafe { GetDpiForWindow(bar.h) };
+            let apps = loose(&bar.buttons.0, size, dpi);
+            let Cut::Shapes(shapes) = cut(layout, &adjust, size, &apps, &bar.buttons.1, dpi) else { continue };
+            bar.reach.0 = apps;
+            bar.sliding = Some((since, Instant::now()));
+            self.sent += 1;
+            (bar.sent, bar.shown) = (self.sent, shapes.clone());
+            // If it has crashed, the next look finds out.
+            mover.go(Goal { bar: bar.h.0 as isize, number: self.sent, shapes, since, upright: size.1 > size.0, at_once: false });
+        }
     }
 
     fn check_bar(&mut self, i: usize) -> bool {
@@ -575,12 +608,13 @@ impl Worker {
         };
         if new == Cut::Unknown {
             // Whatever shows now stays for a while. `pause` decides when to ask again.
-            if bar.unknown_since.get_or_insert_with(Instant::now).elapsed() < PATIENCE {
+            if stays(bar.strip, bar.unknown_since.get_or_insert_with(Instant::now).elapsed()) {
                 return false;
             }
         } else {
             bar.unknown_since = None;
         }
+        bar.strip = hidden.is_some();
         let buttons = (apps, tray);
         let still = bar.seen.as_ref() == Some(&new);
         let shapes = match &new {
@@ -721,6 +755,13 @@ mod tests {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
+    }
+
+    #[test]
+    fn a_taskbar_that_came_up_is_whole_until_its_buttons_are_known() {
+        let secs = Duration::from_secs;
+        assert!(stays(false, secs(0)) && !stays(false, PATIENCE));
+        assert!(!stays(true, secs(0)));
     }
 
     #[test]

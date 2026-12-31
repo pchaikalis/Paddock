@@ -163,10 +163,14 @@ Tried with a separate copy of the program that has no access to desktop items. S
 | 22, opening and closing | Pass at 100 % and 125 %, also at the bottom: 145 to 180 ms, no step later than 25 ms, the same for 900x600. Turning round, dropping a file and pressing the title in the middle work |
 | 22, fades | Pass. After hiding and showing twice quickly all fences are whole and take the mouse |
 | 22, scrolling | Pass: 60 steps per second, none later than 25 ms. The end is the same with and without animations |
-| 22, taskbar | Pass on film, main monitor, after fixes: no icon cut in Clear. In Dock, one film shows Start slightly cut for one step while a program opens, because Windows reported late |
+| 22, taskbar | Pass on film after fixes, for Dock and Clear on all three monitors, one at 125 %: no icon is cut |
+| 22, hiding itself | Pass on the main monitor after two fixes. While hidden: no processor time in 5 s, 172 ms before the fix. One that came up while Windows did not answer stayed a 16 pixel strip. Now it is whole until the buttons are known |
+| 22, other edges | Pass on film at the left and right after a fix, and at the top. Normal after exit |
+| 22, scaling | Pass: one monitor from 100 % to the next step and back, with programs opened meanwhile |
+| 22, switched off in Windows | Pass, switched while Paddock was running: one step instead of 10, and smooth again afterwards |
 | 22, undoing | Pass in the middle of a movement: layout switched off, closed, ended by force and started again, and a crash |
 | 22, setting off | Pass: one step |
-| Not checked | "Animation effects" off in Windows, a remote session, the taskbar moving at another edge, hiding itself or at a changed scaling (unit tests for upright taskbars only), buttons with labels |
+| Not checked | A remote session, buttons with labels, a taskbar at the side that also hides itself (Windows did not accept that setting from the test) |
 
 Private memory with three fences: 3.22 MB with animations and 3.20 MB without, at most 4.1 and 4.3 MB seen while all three
 open. At rest 16 ms of processor time in 26 s with animations and 0 without; in

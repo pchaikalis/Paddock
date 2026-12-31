@@ -7,6 +7,7 @@ pub mod desktop_state;
 pub mod items;
 pub mod layout;
 pub mod model;
+pub mod motion;
 pub mod portal;
 pub mod presence;
 pub mod shelf;

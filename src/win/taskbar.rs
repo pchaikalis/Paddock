@@ -812,7 +812,10 @@ mod tests {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     fn now() -> Vec<(RECT, isize)> {
-        taskbars().into_iter().map(|h| (visible_box(h), unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) })).collect()
+        let mut all = taskbars();
+        // Windows lists them in another order when one of them was in front.
+        all.sort_by_key(|h| h.0 as isize);
+        all.into_iter().map(|h| (visible_box(h), unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) })).collect()
     }
 
     /// As the program itself is, through its manifest. For all threads.

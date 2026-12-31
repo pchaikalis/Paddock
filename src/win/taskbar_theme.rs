@@ -131,13 +131,19 @@ fn taskbar_at(places: &[(isize, Rect)], x: i32, y: i32) -> Option<isize> {
     places.iter().find(|(_, r)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).map(|p| p.0)
 }
 
-/// For every movement of the mouse, on the thread that gets them.
-pub fn mouse_at(x: i32, y: i32) {
-    thread_local!(static LAST: Cell<Option<isize>> = const { Cell::new(None) });
-    if !FADING.load(Ordering::Relaxed) {
+thread_local!(static LAST: Cell<Option<isize>> = const { Cell::new(None) });
+
+/// Whether `mouse_at` is needed. For every movement of the mouse, on the thread that gets them.
+pub fn wants_mouse() -> bool {
+    let wants = FADING.load(Ordering::Relaxed);
+    if !wants {
         LAST.set(None);
-        return;
     }
+    wants
+}
+
+/// Where the mouse is now, on the same thread.
+pub fn mouse_at(x: i32, y: i32) {
     let on = taskbar_at(&lock(&PLACES), x, y);
     if LAST.replace(on) != on {
         say(Say::Mouse(on));

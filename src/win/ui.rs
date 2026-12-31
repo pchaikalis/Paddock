@@ -233,8 +233,14 @@ pub fn slider(h: HWND, name: &str, r: Rect, id: i32, (min, max): (u32, u32), pag
 pub fn set_range(h: HWND, id: i32, (min, max): (u32, u32)) {
     if let Ok(c) = unsafe { GetDlgItem(Some(h), id) } {
         unsafe {
+            let get = |m| SendMessageW(c, m, None, None).0;
+            if (get(TBM_GETRANGEMIN), get(TBM_GETRANGEMAX)) == (min as isize, max as isize) {
+                return;
+            }
             SendMessageW(c, TBM_SETRANGEMIN, Some(WPARAM(0)), Some(LPARAM(min as isize)));
+            // Only with a redraw does the thumb move, and then a part of the old one stays.
             SendMessageW(c, TBM_SETRANGEMAX, Some(WPARAM(1)), Some(LPARAM(max as isize)));
+            let _ = InvalidateRect(Some(c), None, true);
         }
     }
 }

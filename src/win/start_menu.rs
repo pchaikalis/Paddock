@@ -1,10 +1,11 @@
 //! The theme of the Windows Start menu: a click-through drawing around its panel while it is open.
-//! Start is in a layer above all normal windows, so only what is outside the panel shows. One thread
+//! Start is in a layer above all normal windows, so only what is outside the panel shows, except
+//! with Frosted: that makes Start itself see-through, with a blurred window below. One thread
 //! waits for Windows' notices that Start opens or closes; it exists only while there is a theme.
 //! See docs/superpowers/specs/2026-12-31-start-menu-design.md.
 
 use super::from_wide;
-use super::overlay::{Hook, make, program_of, strength};
+use super::overlay::{Hook, STAY, corners, make, program_of, set_blur, strength};
 use super::paint::{self, Layer};
 use super::steps::next_frame;
 use super::taskbar::{place, rect};
@@ -142,6 +143,51 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, h: HWND, object
     }
 }
 
+// ---- Making it see-through ----
+
+/// On a window whose opacity we may have changed. It is the window's, so it also tells after a crash.
+const MARK: PCWSTR = w!("Paddock.Opacity");
+
+/// Prepares it, still solid, while Start is closed. Setting the style waits for its program, so not
+/// for one that hangs. False: it cannot be done, or something else has done so already.
+fn can_fade(h: HWND) -> bool {
+    unsafe {
+        if !GetPropW(h, MARK).is_invalid() {
+            return true;
+        }
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        if ex & WS_EX_LAYERED.0 as isize != 0 || IsHungAppWindow(h).as_bool() || SetPropW(h, MARK, Some(HANDLE(1 as _))).is_err() {
+            return false;
+        }
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+        if SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA).is_ok() {
+            return true;
+        }
+    }
+    restore_one(h);
+    false
+}
+
+fn restore_one(h: HWND) {
+    unsafe {
+        if GetPropW(h, MARK).is_invalid() {
+            return;
+        }
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+        // It keeps the mark then, and a later start undoes the rest.
+        if IsHungAppWindow(h).as_bool() {
+            return;
+        }
+        SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) & !(WS_EX_LAYERED.0 as isize));
+        let _ = RemovePropW(h, MARK);
+    }
+}
+
+/// Start as Windows made it, also when another Paddock has changed it. From any thread.
+pub fn restore() {
+    core_windows().into_iter().for_each(restore_one);
+}
+
 /// Finds the panel.
 #[derive(Default)]
 struct Finder {
@@ -208,7 +254,8 @@ struct Stage {
     /// Where the panel is may have changed. Since when it is looked for.
     look: Option<u64>,
     line: Option<HWND>,
-    /// What it shows, and where.
+    blur: Option<HWND>,
+    /// What the line shows, and where.
     drawn: Option<(Drawing, Rect)>,
     /// Percent of the strength now.
     now: u32,
@@ -218,6 +265,7 @@ struct Stage {
 impl Drop for Stage {
     fn drop(&mut self) {
         self.clear();
+        restore();
     }
 }
 
@@ -247,7 +295,44 @@ impl Stage {
         };
         self.hosts.retain(|o| o.which != which);
         self.hosts.push(Host::new(h, which)?);
+        self.prepare();
         Some(which)
+    }
+
+    fn frosted(&self) -> bool {
+        self.style.theme == Theme::Frosted
+    }
+
+    fn prepare(&self) {
+        for o in &self.hosts {
+            if self.frosted() {
+                can_fade(o.h);
+            } else {
+                restore_one(o.h);
+            }
+        }
+    }
+
+    /// Start itself, in percent of the theme's strength.
+    fn fade_start(&self, percent: u32) {
+        let opacity = 100 - (100 - self.style.opacity) * percent / 100;
+        for o in &self.hosts {
+            unsafe {
+                if !GetPropW(o.h, MARK).is_invalid() {
+                    let _ = SetLayeredWindowAttributes(o.h, COLORREF(0), strength(opacity), LWA_ALPHA);
+                }
+            }
+        }
+    }
+
+    fn set(&mut self, s: Style) {
+        // Also what is below it depends on the style.
+        self.clear();
+        self.style = s;
+        self.prepare();
+        if self.seen.is_open() {
+            self.look = Some(self.time());
+        }
     }
 
     fn note(&mut self, n: Notice) {
@@ -280,7 +365,11 @@ impl Stage {
 
     fn clear(&mut self) {
         (self.drawn, self.look, self.now) = (None, None, 0);
-        if let Some(h) = self.line.take() {
+        // First of all, so that nothing unblurred shows through.
+        if self.frosted() {
+            self.fade_start(0);
+        }
+        for h in self.line.take().into_iter().chain(self.blur.take()) {
             unsafe {
                 let _ = DestroyWindow(h);
             }
@@ -299,6 +388,9 @@ impl Stage {
         if self.drawn.as_ref().is_some_and(|d| d.0 == drawing && d.1 == at) {
             return true;
         }
+        if self.frosted() && !self.place_blur(panel) {
+            return false;
+        }
         let Some(h) = self.line.or_else(|| make(None, true).ok()) else { return false };
         self.line = Some(h);
         let Some(mut sheet) = Layer::new(at.w, at.h) else { return false };
@@ -306,13 +398,33 @@ impl Stage {
         paint::put(h, at, &sheet, strength(self.now));
         self.drawn = Some((drawing, at));
         unsafe {
-            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, super::overlay::STAY | SWP_SHOWWINDOW);
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, STAY | SWP_SHOWWINDOW);
         }
         true
     }
 
+    fn place_blur(&mut self, panel: Rect) -> bool {
+        if self.blur.is_none() {
+            self.blur = make(None, true).ok();
+        }
+        let Some(h) = self.blur else { return false };
+        corners(h, 2);
+        unsafe {
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), strength(self.now), LWA_ALPHA);
+            set_blur(h, self.style.dark) && SetWindowPos(h, Some(HWND_TOPMOST), panel.x, panel.y, panel.w, panel.h, SWP_NOACTIVATE | SWP_SHOWWINDOW).is_ok()
+        }
+    }
+
     fn set_strength(&mut self, percent: u32) {
         self.now = percent;
+        if self.frosted() {
+            if let Some(h) = self.blur {
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(h, COLORREF(0), strength(percent), LWA_ALPHA);
+                }
+            }
+            self.fade_start(percent);
+        }
         if let Some(h) = self.line {
             paint::fade(h, strength(percent));
         }
@@ -351,7 +463,7 @@ fn run(style: Style, says: Receiver<Say>, wake: &OwnedHandle) {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let _hooks = [EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED].map(|e| Hook::new(on_event, e, 0, 0));
-    let mut stage = Stage { style, hosts: Vec::new(), others: Vec::new(), seen: Seen::new(), finder: Finder::default(), look: None, line: None, drawn: None, now: 0, start: Instant::now() };
+    let mut stage = Stage { style, hosts: Vec::new(), others: Vec::new(), seen: Seen::new(), finder: Finder::default(), look: None, line: None, blur: None, drawn: None, now: 0, start: Instant::now() };
     for h in core_windows() {
         if stage.know(h) == Some(Which::Search) && !cloaked(h) {
             stage.note(Notice::Shown(Which::Search));
@@ -360,12 +472,7 @@ fn run(style: Style, says: Receiver<Say>, wake: &OwnedHandle) {
     let done = 'run: loop {
         loop {
             match says.try_recv() {
-                Ok(Say::Set(s)) => {
-                    stage.style = s;
-                    if stage.seen.is_open() {
-                        stage.look = Some(stage.time());
-                    }
-                }
+                Ok(Say::Set(s)) => stage.set(s),
                 Ok(Say::End(tx)) => break 'run Some(tx),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break 'run None,
@@ -428,6 +535,72 @@ mod tests {
 
     fn shown() -> Vec<HWND> {
         ours().into_iter().filter(|h| unsafe { IsWindowVisible(*h) }.as_bool()).collect()
+    }
+
+    fn style_of(h: HWND) -> isize {
+        unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) }
+    }
+
+    /// Percent of 255, None if it has none of its own.
+    fn alpha_of(h: HWND) -> Option<u8> {
+        let mut a = 0;
+        unsafe { GetLayeredWindowAttributes(h, None, Some(&mut a), None) }.is_ok().then_some(a)
+    }
+
+    /// Needs no key: Start stays closed.
+    #[test]
+    #[ignore]
+    fn a_forced_end_is_undone() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let both = [host(Which::Start), host(Which::Search)];
+        let before = both.map(style_of);
+        for h in both {
+            assert!(can_fade(h));
+            unsafe { SetLayeredWindowAttributes(h, COLORREF(0), 128, LWA_ALPHA) }.unwrap();
+        }
+        assert_eq!(both.map(alpha_of), [Some(128); 2]);
+        // A Paddock that starts later.
+        restore();
+        assert_eq!((both.map(style_of), both.map(alpha_of)), (before, [None; 2]));
+        assert!(both.iter().all(|h| unsafe { GetPropW(*h, MARK) }.is_invalid()));
+    }
+
+    /// One that something else has made see-through is not ours to undo.
+    #[test]
+    #[ignore]
+    fn only_what_is_marked_is_undone() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let h = host(Which::Search);
+        assert!(can_fade(h));
+        unsafe { RemovePropW(h, MARK) }.unwrap();
+        assert!(!can_fade(h));
+        restore();
+        assert_eq!(alpha_of(h), Some(255));
+        unsafe { SetPropW(h, MARK, Some(HANDLE(1 as _))) }.unwrap();
+        restore();
+        assert_eq!(alpha_of(h), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn start_is_solid_again_after_frosted() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let both = [host(Which::Start), host(Which::Search)];
+        assert!(cloaked(both[1]), "Start is open");
+        let before = both.map(style_of);
+        let t = StartMenu::start(Style { theme: Theme::Frosted, ..STYLE }).unwrap();
+        sleep(Duration::from_millis(300));
+        assert_eq!(both.map(alpha_of), [Some(255); 2]);
+        press(900);
+        let (open, places) = (both.map(alpha_of), shown().iter().map(|h| rect(place(*h))).collect::<Vec<_>>());
+        let panel = Finder::default().panel(both[1], Some(both[0])).map(|p| p.0);
+        press(100);
+        let (closed, left) = (both.map(alpha_of), shown().len());
+        assert!(t.stop());
+        assert_eq!((open, closed, left), ([Some(204); 2], [Some(255); 2], 0));
+        assert!(places.len() == 2 && places.contains(&panel.expect("no panel")));
+        assert_eq!((both.map(style_of), both.map(alpha_of)), (before, [None; 2]));
+        assert!(both.iter().all(|h| unsafe { GetPropW(*h, MARK) }.is_invalid()));
     }
 
     #[test]

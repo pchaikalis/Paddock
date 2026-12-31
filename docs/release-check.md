@@ -190,6 +190,7 @@ Tried with a separate copy of the program, folder windows opened for the test, a
 |---|---|
 | 23, windows | Pass for Glass: open and new windows, minimized and back, a second tab, three monitors, one at 125 %. On a switch the inside is dark for 25 to 65 ms as a rule. Explorer's Home page stays dark. Mica: an open window, and normal after exit |
 | 23, undoing | Pass after exit, and after ending by force and starting with it off: no point of the picture differs from before |
+| 23, rare cases | Pass with a copy made to do so: a window that refuses the look does not stop it for the others, and a message while Paddock closes does not bring it back |
 | 23, the page | Pass at 100 % and 125 %, with the keyboard, in the colors of high contrast, and in names for screen readers |
 | 23, Tidy | Pass with 200 made-up folders: No, Yes, again, Put back, ended half-way, a damaged record. The entry of a file dialog stays |
 | 23, colors | Pass, switched in Windows while Paddock was running: in light mode and high contrast the windows are normal, and have the look again afterwards. The choice on the page follows |

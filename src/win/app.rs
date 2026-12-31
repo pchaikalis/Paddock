@@ -312,8 +312,9 @@ unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, h: HWND, _: i3
     // The state may be in use, so it queues behind it.
     if folders::is_folder(h) {
         Notify::new(MAIN.get()).post(WM_FOLDER, h.0 as usize, 0);
-    } else {
-        folders::leave();
+    } else if folders::leave() {
+        // Explorer also takes the look away from a window that goes to the back.
+        Notify::new(MAIN.get()).post(WM_FOLDER, 0, 0);
     }
 }
 

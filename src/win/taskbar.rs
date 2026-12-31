@@ -3,14 +3,18 @@
 //! while a layout is on. See docs/superpowers/specs/2026-12-30-taskbar-design.md.
 
 use super::registry;
+use super::steps::next_frame;
 use super::worker::{Done, Outbox};
 use crate::layout::Rect;
-use crate::taskbar::{Adjust, Before, Button, Cut, keys, Layout, Part, Shape, cut, during, leave_classic, part_of, sliding};
+use crate::motion::{SHAPE_MS, ease};
+use crate::taskbar::{HEAD_START, Adjust, Before, Button, Cut, keys, Layout, Part, Shape, between, cut, during, leave_classic, pair, part_of, reach, sliding};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -25,6 +29,8 @@ use windows::core::{Interface, Result, w};
 pub struct Wanted {
     pub layout: Layout,
     pub adjust: Adjust,
+    /// The shapes move to a new place instead of jumping there.
+    pub smooth: bool,
 }
 
 enum Ask {
@@ -43,11 +49,14 @@ pub struct Bars {
     ending: Arc<AtomicBool>,
 }
 
-/// Its thread's name.
+/// Its thread's name, and that of the one that moves shapes.
 pub const THREAD: &str = "taskbar";
 
 /// Buttons slide to their places. They are read this often until they are still.
 const STEP: u32 = 60;
+/// Windows tells the new places first, up to 350 ms before the buttons begin to slide there. So
+/// they rest only when nothing has changed for this long.
+const REST: Duration = Duration::from_millis(500);
 /// A change in the tray alone sends no notice.
 const LOOK_AGAIN: u32 = 15_000;
 /// While Explorer starts, its buttons can come late, and it may undo a shape.
@@ -66,6 +75,8 @@ static ALIGNMENT: Mutex<Option<Before>> = Mutex::new(None);
 
 thread_local! {
     static CHANGED: Cell<bool> = const { Cell::new(false) };
+    /// When the first change since the last look was told.
+    static NOTICED: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 fn event(h: &OwnedHandle) -> HANDLE {
@@ -256,8 +267,12 @@ fn set_solid(h: HWND) {
 unsafe extern "system" fn on_change(_: HWINEVENTHOOK, _: u32, _: HWND, object: i32, _: i32, _: u32, _: u32) {
     if object != OBJID_CURSOR.0 {
         CHANGED.set(true);
+        NOTICED.set(NOTICED.get().or_else(|| Some(Instant::now())));
     }
 }
+
+/// Of the programs and of the tray, inside the taskbar's window.
+type Buttons = (Vec<Button>, Vec<Button>);
 
 /// Reads the buttons, and gets notices from the thread the taskbars belong to.
 struct Reader {
@@ -297,8 +312,8 @@ impl Reader {
         }
     }
 
-    /// The program buttons and the tray of a taskbar at `at`, inside its window.
-    fn buttons(&self, h: HWND, at: &RECT) -> Result<(Vec<Button>, Vec<Button>)> {
+    /// Those of a taskbar at `at`.
+    fn buttons(&self, h: HWND, at: &RECT) -> Result<Buttons> {
         let (mut ids, mut found_at) = (Vec::new(), Vec::new());
         unsafe {
             let found = self.ui.ElementFromHandle(h)?.FindAllBuildCache(TreeScope_Descendants, &self.all, &self.fields)?;
@@ -322,6 +337,124 @@ impl Reader {
     }
 }
 
+/// Where the shapes of a taskbar have to go.
+struct Goal {
+    bar: isize,
+    /// Told back when it is reached.
+    number: u64,
+    shapes: Vec<Shape>,
+    /// When the movement began. Another goal with the same time only corrects where it leads.
+    since: Instant,
+    upright: bool,
+    at_once: bool,
+}
+
+/// Sets the shapes, step by step, in a thread of its own: reading the buttons takes too long for
+/// that. While it exists, nobody else sets them. The thread sleeps while nothing moves.
+struct Mover {
+    goals: Option<Sender<Goal>>,
+    /// The goal each taskbar has reached, and the box of its shape then.
+    rest: Arc<Mutex<HashMap<isize, (u64, RECT)>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Mover {
+    fn start() -> Option<Mover> {
+        let (goals, rx) = channel();
+        let rest = Arc::new(Mutex::new(HashMap::new()));
+        let theirs = rest.clone();
+        let thread = std::thread::Builder::new().name(THREAD.into()).stack_size(128 * 1024).spawn(move || move_shapes(rx, &theirs)).ok()?;
+        Some(Mover { goals: Some(goals), rest, thread: Some(thread) })
+    }
+
+    /// False if its thread is gone.
+    fn go(&self, g: Goal) -> bool {
+        self.goals.as_ref().is_some_and(|s| s.send(g).is_ok())
+    }
+
+    /// The box of a taskbar's shape. None as long as it is on its way to this goal.
+    fn rest(&self, h: HWND, number: u64) -> Option<RECT> {
+        let rest = self.rest.lock().unwrap_or_else(PoisonError::into_inner);
+        rest.get(&(h.0 as isize)).filter(|r| r.0 == number).map(|r| r.1)
+    }
+}
+
+impl Drop for Mover {
+    /// After this no shape is set any more.
+    fn drop(&mut self) {
+        self.goals = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// One taskbar on its way.
+struct Moving {
+    goal: Goal,
+    arrived: bool,
+    from: Vec<Shape>,
+    pairs: Vec<(Shape, Shape)>,
+    /// What shows now.
+    at: Vec<Shape>,
+}
+
+impl Moving {
+    /// A little further. The box of the shape if it has arrived.
+    fn step(&mut self) -> Option<RECT> {
+        let h = HWND(self.goal.bar as *mut _);
+        if self.arrived {
+            return None;
+        }
+        let passed = self.goal.since.elapsed().as_millis() as u64;
+        // Changing a window waits for its owner. No taskbar has an empty box, so this one is
+        // sent again when it answers.
+        if unsafe { IsHungAppWindow(h) }.as_bool() {
+            self.arrived = true;
+            return Some(RECT::default());
+        }
+        let there = self.goal.at_once || passed >= SHAPE_MS;
+        let at = if there { self.goal.shapes.clone() } else { between(&self.pairs, ease(passed, SHAPE_MS)) };
+        if there || at != self.at {
+            change(|| show(h, &at));
+            self.at = at;
+        }
+        self.arrived = there;
+        there.then(|| visible_box(h))
+    }
+}
+
+fn move_shapes(goals: Receiver<Goal>, rest: &Mutex<HashMap<isize, (u64, RECT)>>) {
+    let mut bars: Vec<Moving> = Vec::new();
+    loop {
+        let mut next = if bars.iter().any(|b| !b.arrived) {
+            next_frame();
+            goals.try_recv()
+        } else {
+            goals.recv().map_err(|_| TryRecvError::Disconnected)
+        };
+        while let Ok(goal) = next {
+            let old = bars.iter().position(|b| b.goal.bar == goal.bar).map(|i| bars.swap_remove(i));
+            let (from, at) = match old {
+                Some(b) if b.goal.since == goal.since => (b.from, b.at),
+                Some(b) => (b.at.clone(), b.at),
+                None => Default::default(),
+            };
+            let pairs = pair(&from, &goal.shapes, goal.upright);
+            bars.push(Moving { goal, arrived: false, from, pairs, at });
+            next = goals.try_recv();
+        }
+        if matches!(next, Err(TryRecvError::Disconnected)) {
+            return;
+        }
+        for b in &mut bars {
+            if let Some(there) = b.step() {
+                rest.lock().unwrap_or_else(PoisonError::into_inner).insert(b.goal.bar, (b.goal.number, there));
+            }
+        }
+    }
+}
+
 struct Bar {
     h: HWND,
     /// The last answer. The buttons are still when it comes twice.
@@ -329,12 +462,28 @@ struct Bar {
     /// What shows now, and the box around it as Windows tells it.
     shown: Vec<Shape>,
     shown_box: RECT,
+    /// For the mover: the last goal, if there was one, and whether it was a part of the taskbar
+    /// and not all that is on the screen.
+    sent: u64,
+    parts: bool,
+    /// The last answer, and all places the buttons had since they last rested.
+    buttons: Buttons,
+    reach: Buttons,
+    /// Since when they move, and when the answer last changed.
+    sliding: Option<(Instant, Instant)>,
     unknown_since: Option<Instant>,
     found: Instant,
 }
 
 struct Worker {
     wanted: Wanted,
+    mover: Option<Mover>,
+    /// Counts the goals.
+    sent: u64,
+    /// Something else than the buttons may have changed: then nothing moves, it jumps.
+    fresh: bool,
+    /// When Windows gave notice of a change, or when this look began.
+    noticed: Instant,
     bars: Vec<Bar>,
     reader: Option<Reader>,
     supported: bool,
@@ -363,8 +512,16 @@ impl Worker {
             let mut old = std::mem::take(&mut self.bars);
             self.bars = found.iter().map(|h| match old.iter().position(|b| b.h == *h) {
                 Some(i) => old.swap_remove(i),
-                None => Bar { h: *h, seen: None, shown: Vec::new(), shown_box: visible_box(*h), unknown_since: None, found: Instant::now() },
+                None => Bar { h: *h, seen: None, shown: Vec::new(), shown_box: visible_box(*h), sent: 0, parts: false, buttons: Buttons::default(), reach: Buttons::default(), sliding: None, unknown_since: None, found: Instant::now() },
             }).collect();
+        }
+        let smooth = self.wanted.smooth && self.wanted.layout != Layout::Classic;
+        if smooth != self.mover.is_some() {
+            self.mover = if smooth { Mover::start() } else { None };
+            for b in &mut self.bars {
+                // Whatever shows now, it is set again.
+                (b.sent, b.shown_box) = (0, RECT::default());
+            }
         }
         // Classic does not need to know where the buttons are.
         let main = found.first().filter(|_| self.wanted.layout != Layout::Classic);
@@ -378,6 +535,7 @@ impl Worker {
             }
             moving |= self.check_bar(i);
         }
+        self.fresh = false;
         let supported = self.bars.first().is_none_or(|b| b.unknown_since.is_none_or(|t| t.elapsed() < PATIENCE));
         if supported != self.supported {
             self.supported = supported;
@@ -388,7 +546,7 @@ impl Worker {
     }
 
     fn check_bar(&mut self, i: usize) -> bool {
-        let Wanted { layout, adjust } = self.wanted;
+        let Wanted { layout, adjust, .. } = self.wanted;
         let bar = &mut self.bars[i];
         if unsafe { IsHungAppWindow(bar.h) }.as_bool() {
             return true;
@@ -418,11 +576,54 @@ impl Worker {
         } else {
             bar.unknown_since = None;
         }
+        let buttons = (apps, tray);
         let still = bar.seen.as_ref() == Some(&new);
         let shapes = match &new {
             Cut::Shapes(s) => s.clone(),
             Cut::Whole | Cut::Unknown => Vec::new(),
         };
+        if let Some(mover) = &self.mover {
+            let undone = mover.rest(bar.h, bar.sent).is_some_and(|there| there != visible_box(bar.h));
+            let parts = hidden.is_none() && !shapes.is_empty();
+            let at_once = bar.sent == 0 || undone || self.fresh || !parts || !bar.parts;
+            let mut since = Instant::now();
+            match &mut bar.sliding {
+                _ if at_once => (bar.sliding, bar.reach) = (None, buttons.clone()),
+                Some((_, last)) if buttons == bar.buttons && last.elapsed() >= REST => (bar.sliding, bar.reach) = (None, buttons.clone()),
+                sliding => {
+                    if buttons != bar.buttons {
+                        let latest = Instant::now() - Duration::from_millis(HEAD_START);
+                        let from = sliding.map_or(self.noticed.max(latest), |s| s.0);
+                        *sliding = Some((from, Instant::now()));
+                        let upright = size.1 > size.0;
+                        // Only the side where something moves.
+                        if buttons.0 != bar.buttons.0 {
+                            bar.reach.0 = reach(&bar.reach.0, &buttons.0, upright, dpi);
+                        }
+                        if buttons.1 != bar.buttons.1 {
+                            bar.reach.1 = reach(&bar.reach.1, &buttons.1, upright, dpi);
+                        }
+                    }
+                    since = sliding.map_or(since, |s| s.0);
+                }
+            }
+            bar.buttons = buttons;
+            let shapes = match cut(layout, &adjust, size, &bar.reach.0, &bar.reach.1, dpi) {
+                Cut::Shapes(s) if parts => s,
+                _ => shapes,
+            };
+            if at_once || shapes != bar.shown {
+                self.sent += 1;
+                let goal = Goal { bar: bar.h.0 as isize, number: self.sent, shapes: shapes.clone(), since, upright: size.1 > size.0, at_once };
+                (bar.sent, bar.parts, bar.shown) = (self.sent, parts, shapes);
+                if !mover.go(goal) {
+                    // It has crashed. From now on without it.
+                    self.wanted.smooth = false;
+                }
+            }
+            bar.seen = Some(new);
+            return !still || bar.sliding.is_some();
+        }
         let shapes = match &bar.seen {
             Some(Cut::Shapes(old)) if !still && hidden.is_none() && !shapes.is_empty() => during(old, &shapes),
             _ => shapes,
@@ -453,19 +654,24 @@ fn run(wanted: Wanted, asks: Receiver<Ask>, wake: OwnedHandle, out: Outbox, endi
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let mut w = Worker { wanted, bars: Vec::new(), reader: None, supported: true, out, ending };
+    let mut w = Worker { wanted, mover: None, sent: 0, fresh: false, noticed: Instant::now(), bars: Vec::new(), reader: None, supported: true, out, ending };
     let mut done = None;
     'run: loop {
         CHANGED.set(false);
+        w.noticed = NOTICED.take().unwrap_or_else(Instant::now);
         let good_for = w.check();
         let from = Instant::now();
         loop {
             match asks.try_recv() {
                 Ok(Ask::Set(wanted)) => {
                     w.wanted = wanted;
+                    w.fresh = true;
                     CHANGED.set(true);
                 }
-                Ok(Ask::Again) => CHANGED.set(true),
+                Ok(Ask::Again) => {
+                    w.fresh = true;
+                    CHANGED.set(true);
+                }
                 Ok(Ask::End(tx)) => {
                     done = Some(tx);
                     break 'run;
@@ -482,6 +688,7 @@ fn run(wanted: Wanted, asks: Receiver<Ask>, wake: OwnedHandle, out: Outbox, endi
             }
         }
     }
+    // Waits until nothing sets a shape any more.
     drop(w);
     let all = restore(false);
     if let Some(tx) = done {
@@ -545,7 +752,7 @@ mod tests {
         let before = now();
         let (tx, _rx) = channel();
         let adjust = Adjust { opacity: 80, ..Default::default() };
-        let bars = Bars::start(Wanted { layout: Layout::Dock, adjust }, Outbox { tx, notify: Notify::new(HWND::default()) }).unwrap();
+        let bars = Bars::start(Wanted { layout: Layout::Dock, adjust, smooth: false }, Outbox { tx, notify: Notify::new(HWND::default()) }).unwrap();
         std::thread::sleep(Duration::from_secs(1));
         assert_ne!(now(), before);
         crashed();
@@ -566,10 +773,10 @@ mod tests {
         assert!(!before.is_empty());
         let (tx, rx) = channel();
         let adjust = Adjust { opacity: 80, ..Default::default() };
-        let bars = Bars::start(Wanted { layout: Layout::Dock, adjust }, Outbox { tx, notify: Notify::new(HWND::default()) }).unwrap();
+        let bars = Bars::start(Wanted { layout: Layout::Dock, adjust, smooth: false }, Outbox { tx, notify: Notify::new(HWND::default()) }).unwrap();
         std::thread::sleep(Duration::from_secs(2));
         let shaped = now();
-        bars.set(Wanted { layout: Layout::Classic, adjust: Adjust { opacity: 100, ..adjust } });
+        bars.set(Wanted { layout: Layout::Classic, adjust: Adjust { opacity: 100, ..adjust }, smooth: false });
         std::thread::sleep(Duration::from_millis(500));
         let classic = now();
         assert!(bars.stop());
@@ -577,5 +784,103 @@ mod tests {
         assert_eq!(classic, before);
         assert!(shaped.iter().zip(&before).all(|(s, b)| s.0 != b.0 && s.1 != b.1), "{shaped:?}");
         assert!(rx.try_recv().is_err(), "it said that the taskbar is not supported");
+    }
+
+    fn start(smooth: bool) -> Bars {
+        let (tx, _) = channel();
+        let w = Wanted { layout: Layout::Dock, adjust: Adjust::default(), smooth };
+        let bars = Bars::start(w, Outbox { tx, notify: Notify::new(HWND::default()) }).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        bars
+    }
+
+    /// Ends when the test does, also if it fails.
+    struct Program(std::process::Child);
+
+    impl Program {
+        fn open() -> Program {
+            Program(std::process::Command::new("charmap.exe").spawn().unwrap())
+        }
+    }
+
+    impl Drop for Program {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            // Its button goes, and the others slide back.
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    }
+
+    fn left() -> i32 {
+        visible_box(taskbars()[0]).left
+    }
+
+    fn wait_for_movement() {
+        let (at, start) = (left(), Instant::now());
+        while left() == at {
+            assert!(start.elapsed() < Duration::from_secs(5), "nothing moved");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn a_smooth_dock_passes_through_shapes_in_between() {
+        let _one = ONE_AT_A_TIME.lock();
+        aware();
+        let before = now();
+        let bars = start(true);
+        let mut lefts = vec![left()];
+        let program = Program::open();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(2500) {
+            if *lefts.last().unwrap() != left() {
+                lefts.push(left());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        bars.set(Wanted { layout: Layout::Dock, adjust: Adjust::default(), smooth: false });
+        std::thread::sleep(Duration::from_millis(500));
+        let at_once = left();
+        drop(program);
+        assert!(bars.stop());
+        assert_eq!(now(), before);
+        println!("{lefts:?}");
+        assert!(lefts.len() > 4 && lefts.is_sorted_by(|a, b| a > b), "{lefts:?}");
+        assert_eq!(lefts.last(), Some(&at_once));
+    }
+
+    #[test]
+    #[ignore]
+    fn stopping_in_the_middle_leaves_the_taskbar_as_it_was() {
+        let _one = ONE_AT_A_TIME.lock();
+        aware();
+        let before = now();
+        let bars = start(true);
+        let _program = Program::open();
+        wait_for_movement();
+        assert!(bars.stop());
+        assert_eq!(now(), before);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(now(), before);
+    }
+
+    #[test]
+    #[ignore]
+    fn a_crash_in_the_middle_leaves_the_taskbar_normal() {
+        let _one = ONE_AT_A_TIME.lock();
+        aware();
+        let before = now();
+        let bars = start(true);
+        let _program = Program::open();
+        wait_for_movement();
+        crashed();
+        let after = now();
+        std::thread::sleep(Duration::from_millis(300));
+        let later = now();
+        assert!(bars.stop());
+        ENDED.store(false, Ordering::Relaxed);
+        assert_eq!((&after, &later), (&before, &before));
     }
 }

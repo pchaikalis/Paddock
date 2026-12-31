@@ -240,16 +240,39 @@ pub fn cut(layout: Layout, a: &Adjust, bar: (i32, i32), apps: &[Button], tray: &
     Cut::Shapes(spans.into_iter().map(|span| line.shape(span, MARGIN, 0)).collect())
 }
 
-/// A shape for each button that was there before, so that none is cut while the others move.
-/// `before`: the keys of the last reading.
-pub fn kept(layout: Layout, a: &Adjust, bar: (i32, i32), now: &[Button], before: &[u64], dpi: u32) -> Vec<Shape> {
-    let line = Line::of(bar, a, dpi);
-    let there = line.spans(now).into_iter().filter(|(_, key)| before.contains(key));
-    if layout == Layout::Clear {
-        there.filter_map(|b| line.tile(b)).collect()
-    } else {
-        there.map(|(span, _)| line.shape(span, MARGIN, 0)).collect()
-    }
+/// If Windows tells late that the buttons move, they are on their way already: the shapes start this
+/// many milliseconds ahead.
+pub const HEAD_START: u64 = 50;
+
+/// The buttons while they slide, each as long as its whole way since `before`. Windows tells the
+/// new places before the buttons go there, or late and only in part. So neighbours are joined,
+/// and an end that moves outward reaches as far as one new button pushes it.
+pub fn reach(before: &[Button], now: &[Button], upright: bool, dpi: u32) -> Vec<Button> {
+    let mut row: Vec<(Span, Button)> = now.iter().map(|b| (span(&b.rect, upright), *b)).collect();
+    row.sort_by_key(|b| b.0);
+    let near = |a: Span, b: Span| b.0 - a.1 <= scale(GAP, dpi);
+    let long = |(i, (at, b)): (usize, &(Span, Button))| {
+        let ((from, to), half) = (*at, (at.1 - at.0) / 2);
+        let old = before.iter().find(|o| o.key == b.key).map_or(*at, |o| span(&o.rect, upright));
+        let middle = |n: Span| (n.0 + n.1) / 2;
+        let left = i.checked_sub(1).map(|i| row[i].0).filter(|n| near(*n, *at));
+        let right = row.get(i + 1).map(|n| n.0).filter(|n| near(*at, *n));
+        let start = match left {
+            Some(n) => middle(n),
+            None if from < old.0 => old.0 - half,
+            None => from,
+        };
+        let end = match right {
+            Some(n) => middle(n),
+            None if to > old.1 => old.1 + half,
+            None => to,
+        };
+        let (start, end) = (start.min(from).min(old.0), end.max(to).max(old.1));
+        let r = b.rect;
+        let rect = if upright { Rect { y: start, h: end - start, ..r } } else { Rect { x: start, w: end - start, ..r } };
+        Button { rect, ..*b }
+    };
+    row.iter().enumerate().map(long).collect()
 }
 
 /// Which shape becomes which. One without a partner comes from its own middle, or goes there.
@@ -434,13 +457,47 @@ mod tests {
     }
 
     #[test]
-    fn only_buttons_that_were_there_are_kept_whole() {
-        let now = [Button { rect: r(674, 45), key: 1 }, Button { rect: r(719, 44), key: 2 }];
-        assert_eq!(kept(Dock, &std(Dock), BAR, &now, &[1], 96), [s(674, 45, 0)]);
-        let Cut::Shapes(tiles) = cut(Clear, &std(Clear), BAR, &now, &[], 96) else { panic!() };
-        assert_eq!(tiles.iter().map(|t| t.key).collect::<Vec<_>>(), [1, 2]);
-        assert_eq!(kept(Clear, &std(Clear), BAR, &now, &[2], 96), tiles[1..]);
-        assert_eq!(kept(Dock, &std(Dock), BAR, &now, &[], 96), []);
+    fn a_moving_button_reaches_from_where_it_was() {
+        let b = |x, key| Button { rect: r(x, 44), key };
+        let long = |x, w, key| Button { rect: r(x, w), key };
+        let one = reach(&[b(100, 1), b(144, 2)], &[b(78, 1), b(166, 3)], false, 96);
+        assert_eq!(one, [long(78, 66, 1), b(166, 3)]); // 2 is gone, 3 is new
+        // Windows takes it back at first, and then it slides.
+        assert_eq!(reach(&one, &[b(99, 1)], false, 96), [long(78, 66, 1)]);
+        // Neighbours are joined on the way. Whoever stands alone is not.
+        let row = reach(&[b(100, 1), b(144, 2), b(300, 3)], &[b(101, 1), b(144, 2), b(300, 3)], false, 96);
+        assert_eq!(row, [long(100, 66, 1), long(123, 65, 2), b(300, 3)]);
+        let up = |y, h| Button { rect: Rect { x: 0, y, w: 48, h }, key: 1 };
+        assert_eq!(reach(&[up(100, 44)], &[up(122, 44)], true, 96), [up(100, 66)]);
+    }
+
+    /// Milliseconds after the notice, and how far the buttons were on the screen, as measured.
+    const SLIDE: [(u64, i32); 11] = [(0, 0), (24, 1), (42, 2), (57, 4), (75, 8), (90, 13), (108, 16), (124, 17), (142, 19), (175, 20), (240, 22)];
+
+    #[test]
+    fn no_icon_is_cut_while_the_buttons_slide() {
+        use crate::motion::{SHAPE_MS, ease};
+        let row = |by: i32| -> Vec<Button> { (0..9).map(|i| Button { rect: r(696 + 44 * i + by, 44), key: i as u64 + 1 }).collect() };
+        for (layout, way) in [(Dock, -1), (Dock, 1), (Clear, -1), (Clear, 1)] {
+            let shapes = |b: &[Button]| match cut(layout, &std(layout), BAR, b, &[], 96) {
+                Cut::Shapes(s) => s,
+                other => panic!("{other:?}"),
+            };
+            // Windows tells the end at once, or its first answer comes late, on the way: then the
+            // buttons further inside have not moved yet.
+            let mut first = row(0);
+            first[if way < 0 { 0 } else { 8 }].rect.x += 2 * way;
+            let answers = [(0, row(22 * way)), (24, first.clone()), (60, first), (108, row(16 * way)), (240, row(22 * way))];
+            for ((late, answer), (ms, by)) in answers.iter().flat_map(|a| SLIDE.map(|s| (a, s))).filter(|(a, s)| s.0 >= a.0) {
+                let pairs = pair(&shapes(&row(0)), &shapes(&reach(&row(0), answer, false, 96)), false);
+                let shown = between(&pairs, ease(ms - late + HEAD_START.min(*late), SHAPE_MS));
+                for b in row(by * way) {
+                    // The icon is 24 wide, in the middle.
+                    let covered = (b.rect.x + 10..b.rect.x + 34).all(|x| shown.iter().any(|s| s.rect.contains(x, 24)));
+                    assert!(covered, "{layout:?}, {way}, after {ms} ms, told after {late}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -574,7 +574,12 @@ pub fn apply(change: Change) {
             worked(registry::set_autostart(on));
         }
         Change::Animations(on) => {
-            with(|a| a.set(|s| s.animations = on));
+            with(|a| {
+                a.set(|s| s.animations = on);
+                if let Some(b) = &a.bars {
+                    b.set(a.wanted_taskbar());
+                }
+            });
         }
         Change::ReplaceIcons(on) => {
             with(|a| if a.state.replace != on { a.toggle_replace() });
@@ -1434,20 +1439,25 @@ impl App {
             }
         }
         if let Some(b) = &self.bars {
-            b.look_again();
+            // Windows' own animations may have been switched off or on, too.
+            b.set(self.wanted_taskbar());
         }
     }
 
     // ---- The taskbar ----
 
+    fn wanted_taskbar(&self) -> Wanted {
+        let t = &self.settings.taskbar;
+        Wanted { layout: t.layout, adjust: t.now(), smooth: self.settings.animations && steps::windows_animates() }
+    }
+
     /// Makes it look as the settings say.
     fn update_taskbar(&mut self) {
-        let t = &self.settings.taskbar;
-        if !t.on {
+        if !self.settings.taskbar.on {
             self.release_taskbar();
             return;
         }
-        let w = Wanted { layout: t.layout, adjust: t.now() };
+        let w = self.wanted_taskbar();
         self.align_taskbar(w.layout == Layout::Classic);
         if let Some(b) = &self.bars {
             b.set(w);

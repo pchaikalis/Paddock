@@ -57,11 +57,20 @@ pub fn theme_menus() {
     }
 }
 
+pub fn high_contrast() -> bool {
+    let mut hc = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    let asked = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, Some(&mut hc as *mut _ as *mut _), Default::default()) };
+    asked.is_ok() && hc.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+
+/// Windows shows see-through surfaces. Never in high contrast.
+pub fn transparency() -> bool {
+    !high_contrast() && setting(w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("EnableTransparency")) != Some(0)
+}
+
 impl Look {
     pub fn now() -> Look {
-        let mut hc = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
-        let asked = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, Some(&mut hc as *mut _ as *mut _), Default::default()) };
-        if asked.is_ok() && hc.dwFlags.contains(HCF_HIGHCONTRASTON) {
+        if high_contrast() {
             let c = |i| bytes(unsafe { GetSysColor(i) });
             let (back, text) = (c(COLOR_WINDOW), c(COLOR_WINDOWTEXT));
             return Look { dark: false, back, card: back, hot: back, line: text, text, faint: text, accent: c(COLOR_HIGHLIGHT), on_accent: c(COLOR_HIGHLIGHTTEXT) };

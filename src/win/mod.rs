@@ -16,6 +16,7 @@ pub mod relocate;
 pub mod settings_window;
 pub mod steps;
 pub mod taskbar;
+pub mod taskbar_theme;
 pub mod tray;
 pub mod ui;
 pub mod uninstall;

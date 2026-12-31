@@ -163,7 +163,7 @@ pub fn crashed() {
 }
 
 /// For the thread's changes: does nothing after a crash.
-fn change(f: impl FnOnce()) {
+pub(super) fn change(f: impl FnOnce()) {
     let _held = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
     if !ENDED.load(Ordering::Relaxed) {
         f();
@@ -184,7 +184,7 @@ fn taskbars() -> Vec<HWND> {
     all
 }
 
-fn place(h: HWND) -> RECT {
+pub(super) fn place(h: HWND) -> RECT {
     let mut r = RECT::default();
     unsafe {
         let _ = GetWindowRect(h, &mut r);
@@ -225,7 +225,7 @@ fn show(h: HWND, shapes: &[Shape]) {
     }
 }
 
-fn screen_of(h: HWND) -> RECT {
+pub(super) fn screen_of(h: HWND) -> RECT {
     let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe {
         let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m);
@@ -233,7 +233,7 @@ fn screen_of(h: HWND) -> RECT {
     m.rcMonitor
 }
 
-fn rect(r: RECT) -> Rect {
+pub(super) fn rect(r: RECT) -> Rect {
     Rect { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top }
 }
 

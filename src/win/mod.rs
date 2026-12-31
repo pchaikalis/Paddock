@@ -15,6 +15,7 @@ pub mod paint;
 pub mod registry;
 pub mod relocate;
 pub mod settings_window;
+pub mod start_menu;
 pub mod steps;
 pub mod taskbar;
 pub mod taskbar_theme;

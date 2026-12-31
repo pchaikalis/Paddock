@@ -4,7 +4,7 @@
 //! It fades the taskbar too. It exists only while there is something for it to do.
 //! See docs/superpowers/specs/2026-12-31-taskbar-themes-design.md.
 
-use super::overlay::{MORE, STAY, corners, make, program_of, set_blur, strength};
+use super::overlay::{Hook, MORE, STAY, corners, make, program_of, set_blur, strength};
 use super::paint::{self, Layer};
 use super::steps::next_frame;
 use super::taskbar::{THREAD, place, rect, screen_of, try_change};
@@ -346,22 +346,6 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, h: HWND, object
     }
 }
 
-struct Hook(HWINEVENTHOOK);
-
-impl Hook {
-    fn new(event: u32, pid: u32, thread: u32) -> Hook {
-        Hook(unsafe { SetWinEventHook(event, event, None, Some(on_event), pid, thread, WINEVENT_OUTOFCONTEXT) })
-    }
-}
-
-impl Drop for Hook {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = UnhookWinEvent(self.0);
-        }
-    }
-}
-
 /// Gets to know when a program asks for attention.
 struct Ear(HWND);
 
@@ -421,7 +405,7 @@ impl Stage {
                 self.bars.push(Over { bar: window(h), shapes, line: None, drawn: None, blurs: Vec::new(), used: Use::default(), fade: Fade::new(now), now: 100, late: false });
                 let mut pid = 0;
                 let thread = unsafe { GetWindowThreadProcessId(window(h), Some(&mut pid)) };
-                self.moves = Some((Hook::new(EVENT_OBJECT_LOCATIONCHANGE, pid, thread), Hook::new(EVENT_OBJECT_REORDER, pid, 0)));
+                self.moves = Some((Hook::new(on_event, EVENT_OBJECT_LOCATIONCHANGE, pid, thread), Hook::new(on_event, EVENT_OBJECT_REORDER, pid, 0)));
                 self.look_who_is_open();
             }
         }
@@ -507,7 +491,7 @@ impl Stage {
 }
 
 fn run(style: Style, says: Receiver<Say>, wake: &OwnedHandle, ended: Arc<AtomicBool>) {
-    let _front = Hook::new(EVENT_SYSTEM_FOREGROUND, 0, 0);
+    let _front = Hook::new(on_event, EVENT_SYSTEM_FOREGROUND, 0, 0);
     let mut stage = Stage { style, bars: Vec::new(), mouse: None, open: None, ear: None, moves: None, ended, start: Instant::now() };
     stage.listen();
     let mut again: Option<Instant> = None;

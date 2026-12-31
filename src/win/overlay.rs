@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREF
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, Result, s, w};
 
@@ -129,6 +130,24 @@ pub fn program_of(h: HWND) -> String {
         }
     }
     from_wide(&name).rsplit('\\').next().unwrap_or_default().to_owned()
+}
+
+/// Notices from Windows, on the thread that asked for them.
+pub struct Hook(HWINEVENTHOOK);
+
+impl Hook {
+    /// 0: from all programs, or all threads of one.
+    pub fn new(to: unsafe extern "system" fn(HWINEVENTHOOK, u32, HWND, i32, i32, u32, u32), event: u32, pid: u32, thread: u32) -> Hook {
+        Hook(unsafe { SetWinEventHook(event, event, None, Some(to), pid, thread, WINEVENT_OUTOFCONTEXT) })
+    }
+}
+
+impl Drop for Hook {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnhookWinEvent(self.0);
+        }
+    }
 }
 
 /// All such windows of this program.

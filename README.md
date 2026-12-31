@@ -28,13 +28,14 @@ showing a folder.*
 - **New fence and New portal** in the desktop's own right-click menu.
 - **Smooth movements** when fences open, close, fade and scroll, and when Dock and Clear follow the buttons.
 - **Taskbar layouts:** Classic, Clear or Dock, with your own opacity, corners and spacing.
+- **Taskbar themes:** Plain, Outline, Floating or Frosted, and a taskbar that fades while you do not use it.
 - **Folder windows** in Glass or Mica, and one button that gives all your folders the same view and can put it back.
 - **Classic right-click menu** switches back to the menu from before Windows 11.
 - **Replace desktop icons** hides the normal icons, so only the fences are left.
 
 | | Measured with five fences |
 |---|---|
-| Memory | about 3 MB (private), 1.4 MB more with a taskbar layout |
+| Memory | about 3 MB (private), 1.4 MB more with a taskbar layout, and up to 0.5 MB more with a theme |
 | Processor, idle | close to zero |
 | Program size | about 1 MB, one file |
 
@@ -91,12 +92,18 @@ and the accent color of Windows.
 | Classic | Full width, with the buttons at the left |
 | Clear | Only a small tile around each button. The desktop shows between them |
 | Dock | A rounded bar around the buttons and one around the tray |
-| Opacity | 40 to 100 %. It fades the icons as well |
-| Corners | How round they are, in Clear and Dock |
+| Plain | No theme |
+| Outline | A line in your accent color around each part |
+| Floating | A soft shadow and a thin light edge |
+| Frosted | What is behind the taskbar shows through blurred. Only in Classic and Dock, and it needs "Transparency effects" in Windows |
+| Fade when not in use | The taskbar fades to a third. It is back when the mouse is on it, Start or another part of it is open, or a program asks for attention |
+| Opacity | 40 to 100 %, with Frosted 40 to 90 %. It fades the icons as well |
+| Corners | How round they are, in Clear and Dock. With Frosted 0, 4 or 8 |
 | Space around the buttons | In Dock |
 | Full width | In Dock: one bar from edge to edge |
 
-Paddock only cuts the shape of the Windows taskbar, on every monitor. Nothing runs inside Explorer. The color
+Paddock only cuts the shape of the Windows taskbar, on every monitor, and draws a theme in windows of its own that
+let every click through. Nothing runs inside Explorer. The color
 stays the one set in Windows, under Settings > Personalization > Colors.
 
 | Folders | What it does |
@@ -206,7 +213,7 @@ Paddock moves such copies to the desktop when it starts or closes.
 **The desktop icons stay hidden.** Start Paddock again: it restores them. Or right-click the
 desktop and choose View > Show desktop icons.
 
-**The taskbar keeps its shape, or its buttons stay at the left.** This can happen if Paddock was ended by
+**The taskbar keeps its shape, stays faded, or its buttons stay at the left.** This can happen if Paddock was ended by
 force. Start Paddock again and choose Exit. Or restart Explorer, and choose the alignment in Windows Settings >
 Personalization > Taskbar.
 
@@ -240,7 +247,10 @@ reg delete "HKCU\Software\Classes\DesktopBackground\Shell\Paddock.NewPortal" /f
 - When everything is hidden, the desktop icons disappear at once while the fences fade.
 - In Clear, the tiles join into one while the buttons slide, and separate about a second later. If Windows reports the
   buttons late, an icon at the end of the row can be cut for a moment.
-- The edges of a taskbar layout are cut hard, without smoothing, and there is no blur or shadow.
+- The edges of a taskbar layout are cut hard, without smoothing. Outline and Floating cover them.
+- Frosted uses a function of Windows that Microsoft does not document. If a version of Windows refuses it, Plain is shown
+  and the settings say so. In high contrast there are no themes and the taskbar does not fade.
+- When a program goes full screen, the line of a theme can stay for about a tenth of a second.
 - In Clear, and in Dock without Full width, the empty parts of the taskbar belong to what is behind them. The
   "Show desktop" strip in the corner is cut away in Clear and with Full width.
 - A taskbar layout follows a change of the tray icons within 15 seconds, other changes at once.

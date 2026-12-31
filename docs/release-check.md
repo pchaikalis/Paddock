@@ -59,6 +59,12 @@ there may land in a private copy.
     gives every folder the view, Put back returns each one, also after ending Paddock in the middle. A view changed by
     hand in between stays. File dialogs and the desktop keep theirs. Tighter rows: open windows follow at once, both ways, and
     the switch shows what is chosen in Explorer's View menu when the settings are opened again.
+24. Taskbar themes, each with each layout, on every monitor: the line fits, and clicks go through. Start, the tray, the
+    clock and jump lists open. A full screen program covers it, and it returns. Open and close programs: the line follows.
+    Repeat in light mode, with a taskbar that hides itself, and after restarting Explorer. "Transparency effects" off
+    while Frosted is on: Plain shows, the note says why, and Frosted returns. Fade: rest the mouse on the taskbar, leave
+    it, open Start, let a program ask for attention. Turn it off, exit, end Paddock by force and start it again: each
+    time the taskbar is normal.
 
 ## Results, 30 December 2026
 
@@ -210,6 +216,21 @@ and the accent color. Note them first, or use a PC for testing.
 
 Private memory with no fences: 1.96 MB with Glass and 1.98 MB without. In 60 s of rest: no processor time in either. Opening and closing
 ten folder windows: 625 ms with Glass, 31 ms without. Handles and drawing objects did not grow.
+
+### Taskbar themes, 31 December 2026
+
+| Check | Result |
+|---|---|
+| 24, themes | Pass for Outline, Floating and Frosted with Classic, Clear (Frosted: Plain) and Dock, at 100 % and 125 % |
+| 24, full screen | Pass on the main monitor. The line was still there after 80 ms, gone at the next look, and returned |
+| 24, light mode, transparency | Pass, both switched while Paddock was running and undone |
+| 24, fade | Pass after a fix: the last movement of the mouse was not noticed. Full after about 0.2 s, only on the monitor in use |
+| 24, undoing | Pass: shape, style and opacity of all three taskbars were as before after exit |
+| 24, Start, tray, clock | Pass with test windows before the build; Start also with the finished app |
+| Not checked | With the finished app: a taskbar that hides itself, restarting Explorer, another edge, high contrast, ending by force while faded, a program that asks for attention |
+
+Private memory without fences in Dock: 3.3 MB with Plain, 3.6 to 3.75 MB with a theme. At rest no processor time in 5 s. While
+the mouse moves for 4 s: 47 ms with Plain, 78 ms with Frosted and fading.
 
 ### Installer
 

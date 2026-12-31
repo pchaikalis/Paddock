@@ -68,6 +68,12 @@ pub fn stand(p: &Placement, rolled_up: bool, at_bottom: bool, monitors: &[Monito
     }
 }
 
+/// Where a fence is while it opens or closes and is `h` high.
+pub fn on_the_way(closed: Rect, open: Rect, h: i32) -> Rect {
+    let y = closed.y + (open.y - closed.y) * (h - closed.h) / (open.h - closed.h).max(1);
+    Rect { y, h, ..open }
+}
+
 /// Whether a fence let go here belongs to the bottom of the screen.
 pub fn reaches_bottom(r: Rect, monitors: &[Monitor]) -> bool {
     nearest(r, monitors).is_some_and(|m| r.y + r.h >= m.work.y + m.work.h - scale(SNAP, m.dpi))
@@ -223,6 +229,12 @@ impl Grid {
         self.metrics().2
     }
 
+    /// Where a turn of the wheel leads, from the goal of the one before, and whether to glide
+    /// there: a touchpad's small steps are smooth already.
+    pub fn turned(&self, goal: i32, delta: i32) -> (i32, bool) {
+        ((goal - delta * self.row() / 120).clamp(0, self.max_scroll()), delta.abs() >= 120)
+    }
+
     pub fn cell(&self, index: usize) -> Rect {
         let (cols, w, h) = self.metrics();
         let i = index as i32;
@@ -261,6 +273,29 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wheel_adds_to_where_it_is_going() {
+        let g = Grid { width: 320, height: 200, count: 40, scroll: 0, dpi: 96, icon: 48 };
+        let (row, end) = (g.row(), g.max_scroll());
+        assert_eq!(g.turned(0, -120), (row, true));
+        assert_eq!(g.turned(row, -120), (2 * row, true));
+        assert_eq!(g.turned(row, 240), (0, true));
+        assert_eq!(g.turned(end, -120), (end, true));
+        // A touchpad's small steps are smooth already.
+        assert_eq!(g.turned(100, -30), (100 + row / 4, false));
+    }
+
+    #[test]
+    fn an_opening_fence_keeps_the_edge_that_stays() {
+        let r = |y, h| Rect { x: 10, y, w: 300, h };
+        assert_eq!(on_the_way(r(100, 28), r(100, 228), 128), r(100, 128));
+        // At the bottom of the screen the lower edge stays, at every height.
+        assert!((28..=228).all(|h| on_the_way(r(1012, 28), r(812, 228), h) == r(1040 - h, h)));
+        // One that has to move up to have room arrives together with its height.
+        assert_eq!(on_the_way(r(1000, 28), r(900, 228), 128), r(950, 128));
+        assert_eq!(on_the_way(r(100, 28), r(100, 28), 28), r(100, 28));
+    }
 
     fn mon(id: &str, x: i32, y: i32, w: i32, h: i32, dpi: u32, primary: bool) -> Monitor {
         Monitor { id: id.into(), work: Rect { x, y, w, h }, dpi, primary }

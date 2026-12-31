@@ -32,6 +32,8 @@ pub struct Settings {
     /// The user was asked once about items that were in fences before they could leave the desktop.
     pub asked_to_hide: bool,
     pub taskbar: TaskbarSettings,
+    /// Fences and the taskbar move and fade smoothly.
+    pub animations: bool,
 }
 
 pub const HIDE_SECS: (u32, u32) = (1, 600);
@@ -54,6 +56,7 @@ impl Default for Settings {
             move_items: true,
             asked_to_hide: false,
             taskbar: TaskbarSettings::default(),
+            animations: true,
         }
     }
 }
@@ -206,6 +209,7 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"version":1,"fences":[],"replace_desktop_icons":true}"#).unwrap();
         assert!(s.replace_desktop_icons && s.double_click_hides && s.desktop_menu && s.move_items);
         assert!(!s.auto_hide && !s.auto_collapse);
+        assert!(s.animations);
         assert_eq!((s.auto_hide_secs, s.auto_hide_percent), (5, 30));
         assert!(!s.taskbar.on && s.taskbar.layout == Layout::Dock && s.taskbar.alignment_before.is_none());
         assert_eq!(s.taskbar.dock, Adjust { opacity: 100, corners: 14, space: 6, full: false });

@@ -1,19 +1,21 @@
 //! Owns all state and routes events. Anything that runs its own message loop (menus, message
 //! boxes) must happen while the state is not borrowed: those are the free functions.
 
-use super::fence_window::{self as fw, Drag, FenceWin, PortalView, Rename, cursor, message_cursor, rect_of};
-use super::paint::{self, FenceView, ItemView};
+use super::fence_window::{self as fw, Drag, FenceWin, Moving, PortalView, Rename, cursor, message_cursor, rect_of};
+use super::paint::{self, FenceView, ItemView, Picture};
 use super::settings_window::{Change, Values};
+use super::steps::{self, Steps};
 use super::tray::{self, Command, Tray};
 use super::watcher::Watcher;
 use super::worker::{self, Done, IconJob, Outbox};
-use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, helper, mouse, registry, relocate, settings_window, taskbar::{self, Bars, Wanted}, veil::{self, Veil}, wide};
+use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_STEP, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, helper, mouse, registry, relocate, settings_window, taskbar::{self, Bars, Wanted}, veil::{self, Veil}, wide};
 use crate::classic_menu;
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
 use crate::items::{MenuMode, MenuResult};
 use crate::layout::{self, Edges, Grid, Monitor, Rect, TITLE_H, Zone, scale};
 use crate::model::{Fence, FenceKind, ItemRef, Placement, Settings};
+use crate::motion::{DIM_MS, HIDE_MS, Motion, OPEN_MS, SCROLL_MS, WAKE_MS};
 use crate::portal::display_name;
 use crate::presence::{self, Look, Presence, Rules};
 use crate::shelf::{self, Failed, Shelf};
@@ -134,6 +136,12 @@ pub struct App {
     clock: u64,
     missing: HashSet<String>,
     save_failed: bool,
+    /// What the times of movements count from.
+    born: Instant,
+    /// Only while a fence moves.
+    steps: Option<Steps>,
+    /// When the steps were asked for, until the first one comes.
+    first_step: Option<u64>,
 }
 
 /// Another copy is running: it does the work. It may still be starting, so wait a little for it.
@@ -213,6 +221,9 @@ pub fn run(first: Option<Action>) -> Result<()> {
             clock: 0,
             missing: HashSet::new(),
             save_failed: false,
+            born: Instant::now(),
+            steps: None,
+            first_step: None,
             settings,
             shelf: relocate::shelf(),
             shared_desktop: relocate::shared_desktop(),
@@ -360,6 +371,12 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     a.attach();
                 });
                 recheck_order();
+                return LRESULT(0);
+            }
+            WM_STEP => {
+                // First, or a state that is in use would end the steps.
+                steps::handled();
+                with(App::step);
                 return LRESULT(0);
             }
             WM_ASK => {
@@ -556,6 +573,14 @@ pub fn apply(change: Change) {
         Change::Autostart(on) => {
             worked(registry::set_autostart(on));
         }
+        Change::Animations(on) => {
+            with(|a| {
+                a.set(|s| s.animations = on);
+                if let Some(b) = &a.bars {
+                    b.set(a.wanted_taskbar());
+                }
+            });
+        }
         Change::ReplaceIcons(on) => {
             with(|a| if a.state.replace != on { a.toggle_replace() });
         }
@@ -750,7 +775,7 @@ fn fence_menu(id: u64) {
 fn customize(id: u64) {
     let Some(Some((title, style, r))) = with(|a| {
         let (f, win) = (a.fence(id)?, a.win(id)?);
-        Some((f.title.clone(), f.style, rect_of(win.hwnd)))
+        Some((f.title.clone(), f.style, a.place_of(win)))
     }) else {
         return;
     };
@@ -844,6 +869,10 @@ impl App {
         self.fences.iter_mut().find(|f| f.id == id)
     }
 
+    fn ids(&self) -> Vec<u64> {
+        self.fences.iter().map(|f| f.id).collect()
+    }
+
     fn at_bottom(&self, id: u64) -> bool {
         self.fence(id).is_some_and(|f| f.at_bottom)
     }
@@ -858,7 +887,7 @@ impl App {
         self.save_now();
         self.update_presence();
         // The share or the rule itself may have changed, not only who is dimmed or open.
-        for id in self.fences.iter().map(|f| f.id).collect::<Vec<_>>() {
+        for id in self.ids() {
             self.place(id);
         }
     }
@@ -892,14 +921,195 @@ impl App {
             Some(ms) => timer(T_PRESENCE, ms as u32),
             None => stop_timer(T_PRESENCE),
         }
+        let smooth = self.moves();
         for id in dim {
-            self.paint(id);
+            if smooth { self.dim(id) } else { self.paint(id) }
         }
         for (id, hwnd, open) in turn {
             if open {
                 desktop::raise(hwnd, &self.fences.iter().map(|f| f.hwnd).collect::<Vec<_>>());
             }
+            self.roll(id);
+        }
+    }
+
+    // ---- Movements ----
+
+    fn now(&self) -> u64 {
+        self.born.elapsed().as_millis() as u64
+    }
+
+    /// Whether changes are shown as movements, or at once.
+    fn moves(&self) -> bool {
+        self.state.fences_visible() && self.animates()
+    }
+
+    fn animates(&self) -> bool {
+        self.settings.animations && self.attached && steps::windows_animates()
+    }
+
+    /// Where the fence is, or will be when it has finished moving.
+    fn place_of(&self, win: &FenceWin) -> Rect {
+        win.moving.as_ref().map_or_else(|| rect_of(win.hwnd), Moving::end)
+    }
+
+    /// Of 255, when nothing fades.
+    fn wanted_strength(&self, win: &FenceWin) -> i32 {
+        if win.leaving {
+            return 0;
+        }
+        let percent = if win.look.dimmed { self.settings.auto_hide_percent } else { 100 };
+        (255 * percent / 100) as i32
+    }
+
+    fn dim(&mut self, id: u64) {
+        let now = self.now();
+        let Some(to) = self.win(id).map(|w| self.wanted_strength(w)) else { return };
+        if let Some(w) = self.win_mut(id) {
+            w.strength.go(to, if w.look.dimmed { DIM_MS } else { WAKE_MS }, now);
+        }
+        self.start_steps();
+    }
+
+    /// Opens or closes the fence, as the settings and `rolled` say.
+    fn roll(&mut self, id: u64) {
+        let (Some(f), Some(win)) = (self.fence(id), self.win(id)) else { return };
+        if win.drag.is_some() {
+            return;
+        }
+        let stand = |rolled_up| layout::stand(&f.placement, rolled_up, f.at_bottom, &self.monitors);
+        let (open, closed) = (stand(false), stand(true));
+        let to = if self.rolled(id) { closed.h } else { open.h };
+        let at = rect_of(win.hwnd).h;
+        if !self.moves() || (win.moving.is_none() && at == to) {
             self.place(id);
+            return;
+        }
+        let now = self.now();
+        if self.win(id).and_then(|w| w.moving.as_ref()).is_none_or(|m| (m.open, m.closed) != (open, closed)) {
+            let Some(picture) = self.picture(id, open, false) else { return self.place(id) };
+            if let Some(w) = self.win_mut(id) {
+                w.moving = Some(Moving { picture, open, closed, height: Motion::still(at) });
+            }
+        }
+        if let Some(m) = self.win_mut(id).and_then(|w| w.moving.as_mut()) {
+            m.height.go(to, OPEN_MS, now);
+        }
+        self.start_steps();
+    }
+
+    /// Shows a fence that opens or closes as high as it is now.
+    fn put_part(&mut self, id: u64) {
+        let (now, from_top) = (self.now(), !self.at_bottom(id));
+        if let Some(w) = self.win_mut(id)
+            && let Some(m) = &mut w.moving
+        {
+            w.shown = w.strength.at(now);
+            m.picture.put(w.hwnd, layout::on_the_way(m.closed, m.open, m.height.at(now)), from_top, w.shown as u8);
+        }
+    }
+
+    /// Ends every movement of the fence where it was going.
+    fn settle(&mut self, id: u64) {
+        let Some(w) = self.win_mut(id) else { return };
+        let changed = w.scroll != w.glide.goal() || w.shown != w.strength.goal();
+        let end = w.arrive();
+        if let Some(r) = end.or_else(|| changed.then(|| rect_of(w.hwnd))) {
+            self.paint_at(id, r);
+        }
+        self.hide_if_left(id);
+    }
+
+    /// A fence that has faded out is hidden, and ready to be shown again.
+    fn hide_if_left(&mut self, id: u64) {
+        let now = self.now();
+        let Some(w) = self.win_mut(id).filter(|w| w.leaving && w.strength.arrived(now)) else { return };
+        unsafe {
+            let _ = ShowWindow(w.hwnd, SW_HIDE);
+        }
+        w.leaving = false;
+        fw::let_through(w.hwnd, false);
+        let Some(to) = self.win(id).map(|w| self.wanted_strength(w)) else { return };
+        if let Some(w) = self.win_mut(id) {
+            w.strength = Motion::still(to);
+            w.shown = to;
+            paint::fade(w.hwnd, to as u8);
+        }
+    }
+
+    /// Fades the fence out, or in again.
+    fn leave(&mut self, id: u64, leaving: bool) {
+        let now = self.now();
+        let Some(w) = self.win_mut(id) else { return };
+        let hidden = unsafe { !IsWindowVisible(w.hwnd).as_bool() };
+        if leaving == (w.leaving || hidden) {
+            return;
+        }
+        w.leaving = leaving;
+        fw::let_through(w.hwnd, leaving);
+        if hidden {
+            w.strength = Motion::still(0);
+            w.shown = 0;
+            paint::fade(w.hwnd, 0);
+            unsafe {
+                let _ = ShowWindow(w.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        let Some(to) = self.win(id).map(|w| self.wanted_strength(w)) else { return };
+        if let Some(w) = self.win_mut(id) {
+            w.strength.go(to, HIDE_MS, now);
+        }
+        self.start_steps();
+    }
+
+    fn settle_all(&mut self) {
+        self.ids().into_iter().for_each(|id| self.settle(id));
+    }
+
+    fn start_steps(&mut self) {
+        if self.steps.is_none() {
+            self.first_step = Some(self.now());
+            self.steps = Steps::start(self.out.notify);
+            if self.steps.is_none() {
+                self.settle_all();
+            }
+        }
+    }
+
+    /// Everything that moves, a little further. Late steps skip ahead, as the clock decides.
+    fn step(&mut self) {
+        // Hiding the desktop icons can take longer than half a fade. Without this, only the rest
+        // of it would be seen.
+        if let Some(asked) = self.first_step.take() {
+            self.born += Duration::from_millis((self.now() - asked).saturating_sub(16));
+        }
+        let now = self.now();
+        let mut more = false;
+        for id in self.ids() {
+            let Some(w) = self.win_mut(id) else { continue };
+            more |= !w.strength.arrived(now) || !w.glide.arrived(now);
+            let scrolled = std::mem::replace(&mut w.scroll, w.glide.at(now)) != w.glide.at(now);
+            match &w.moving {
+                Some(m) if m.height.arrived(now) => {
+                    let end = m.end();
+                    w.moving = None;
+                    self.paint_at(id, end);
+                }
+                Some(_) => {
+                    more = true;
+                    if scrolled { self.paint(id) } else { self.put_part(id) }
+                }
+                None if scrolled => self.paint(id),
+                None if w.shown != w.strength.at(now) => {
+                    w.shown = w.strength.at(now);
+                    paint::fade(w.hwnd, w.shown as u8);
+                }
+                None => {}
+            }
+            self.hide_if_left(id);
+        }
+        if !more {
+            self.steps = None;
         }
     }
 
@@ -952,6 +1162,7 @@ impl App {
             desktop_menu: s.desktop_menu,
             replace_icons: self.state.replace,
             autostart: registry::autostart(),
+            animations: s.animations,
             auto_hide: s.auto_hide,
             seconds: s.auto_hide_secs,
             percent: s.auto_hide_percent,
@@ -1008,14 +1219,15 @@ impl App {
         } else {
             self.look_at_icons();
         }
+        self.settle_all();
         for f in &self.fences {
             desktop::attach(f.hwnd, &d);
         }
-        self.apply_visibility();
+        self.apply_visibility(false);
     }
 
-    /// Makes the desktop look as `state` says.
-    fn apply_visibility(&mut self) {
+    /// Makes the desktop look as `state` says. The fences may fade, the icons cannot.
+    fn apply_visibility(&mut self, smooth: bool) {
         if !self.attached {
             return;
         }
@@ -1035,9 +1247,14 @@ impl App {
             }
         }
         let show = self.state.fences_visible();
-        for f in &self.fences {
-            unsafe {
-                let _ = ShowWindow(f.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        if smooth && self.animates() {
+            self.ids().into_iter().for_each(|id| self.leave(id, !show));
+        } else {
+            self.settle_all();
+            for f in &self.fences {
+                unsafe {
+                    let _ = ShowWindow(f.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                }
             }
         }
         if show {
@@ -1076,14 +1293,14 @@ impl App {
     fn toggle_hidden(&mut self) {
         self.look_at_icons();
         self.state.hidden = !self.state.hidden;
-        self.apply_visibility();
+        self.apply_visibility(true);
     }
 
     fn toggle_replace(&mut self) {
         self.look_at_icons();
         self.state.replace = !self.state.replace;
         self.settings.replace_desktop_icons = self.state.replace;
-        self.apply_visibility();
+        self.apply_visibility(false);
         self.save_now();
     }
 
@@ -1092,6 +1309,7 @@ impl App {
     fn wind_down(&mut self) -> bool {
         // First, because Windows allows only a few seconds at sign-out.
         self.save_now();
+        self.settle_all();
         self.put_back();
         self.release_taskbar();
         let start = Instant::now();
@@ -1128,9 +1346,9 @@ impl App {
         };
         let _ = drop_target::register(hwnd, portal.is_none(), id, dropped, over);
         let is_portal = portal.is_some();
-        self.fences.push(FenceWin { id, hwnd, scroll: 0, hover: None, marker: None, drag: None, portal,
+        self.fences.push(FenceWin { id, hwnd, scroll: 0, glide: Motion::still(0), hover: None, marker: None, drag: None, portal,
             presence: Presence::new(unsafe { GetTickCount64() }), look: Look { dimmed: false, open: false },
-            pointer: false, drag_over: false, turned: 0, busy: 0,
+            strength: Motion::still(255), shown: 255, leaving: false, moving: None, pointer: false, drag_over: false, turned: 0, busy: 0,
         });
         if is_portal {
             self.open_folder(id);
@@ -1188,17 +1406,20 @@ impl App {
         }
         let Some(f) = self.fence_mut(id) else { return };
         f.rolled_up = !f.rolled_up;
-        self.place(id);
+        self.roll(id);
         self.save_soon();
     }
 
-    /// Moves the window to where the settings say it belongs.
+    /// Moves the window to where the settings say it belongs, at once.
     fn place(&mut self, id: u64) {
         let (Some(f), Some(win)) = (self.fence(id), self.win(id)) else { return };
         if win.drag.is_some() {
             return;
         }
         let r = self.placed(f);
+        if let Some(w) = self.win_mut(id) {
+            w.arrive();
+        }
         self.paint_at(id, r);
     }
 
@@ -1208,25 +1429,35 @@ impl App {
         if monitors.is_empty() {
             return;
         }
-        self.monitors = monitors;
-        for id in self.fences.iter().map(|f| f.id).collect::<Vec<_>>() {
-            self.place(id);
+        // Also when it is another setting that changed, such as the desktop icons being hidden.
+        // Fences on their way are then going to the right place already.
+        let same = std::mem::replace(&mut self.monitors, monitors) == self.monitors;
+        let now = self.now();
+        for id in self.ids() {
+            if !(same && self.win(id).is_some_and(|w| w.on_its_way(now))) {
+                self.place(id);
+            }
         }
         if let Some(b) = &self.bars {
-            b.look_again();
+            // Windows' own animations may have been switched off or on, too.
+            b.set(self.wanted_taskbar());
         }
     }
 
     // ---- The taskbar ----
 
+    fn wanted_taskbar(&self) -> Wanted {
+        let t = &self.settings.taskbar;
+        Wanted { layout: t.layout, adjust: t.now(), smooth: self.settings.animations && steps::windows_animates() }
+    }
+
     /// Makes it look as the settings say.
     fn update_taskbar(&mut self) {
-        let t = &self.settings.taskbar;
-        if !t.on {
+        if !self.settings.taskbar.on {
             self.release_taskbar();
             return;
         }
-        let w = Wanted { layout: t.layout, adjust: t.now() };
+        let w = self.wanted_taskbar();
         self.align_taskbar(w.layout == Layout::Classic);
         if let Some(b) = &self.bars {
             b.set(w);
@@ -1323,13 +1554,13 @@ impl App {
 
     fn title_box(&self, id: u64) -> Option<(Rect, u32, String)> {
         let (f, win) = (self.fence(id)?, self.win(id)?);
-        let (r, dpi) = (rect_of(win.hwnd), self.dpi(win));
+        let (r, dpi) = (self.place_of(win), self.dpi(win));
         Some((Rect { y: r.y + layout::title_top(r.h, dpi, f.at_bottom), h: scale(TITLE_H, dpi), ..r }, dpi, f.title.clone()))
     }
 
     fn label_box(&self, id: u64, target: &str) -> Option<(Rect, u32)> {
         let win = self.win(id)?;
-        let (r, dpi) = (rect_of(win.hwnd), self.dpi(win));
+        let (r, dpi) = (self.place_of(win), self.dpi(win));
         let grid = self.grid(id)?;
         let index = (0..grid.count).find(|i| self.target(id, *i).is_some_and(|t| t == target))?;
         let c = grid.cell(index);
@@ -1345,7 +1576,7 @@ impl App {
     }
 
     fn grid(&self, id: u64) -> Option<Grid> {
-        self.grid_in(id, rect_of(self.win(id)?.hwnd))
+        self.grid_in(id, self.place_of(self.win(id)?))
     }
 
     /// The grid if the window were at `r`.
@@ -1374,6 +1605,7 @@ impl App {
             return None;
         }
         let grid = self.grid(id)?;
+        let y = self.in_place(self.win(id)?, y)?;
         grid.hit(x, y - layout::body_top(grid.dpi, self.at_bottom(id)))
     }
 
@@ -1520,19 +1752,40 @@ impl App {
 
     /// Draws the fence where it is.
     pub fn paint(&mut self, id: u64) {
-        if let Some(r) = self.win(id).map(|w| rect_of(w.hwnd)) {
-            self.paint_at(id, r);
+        let Some(w) = self.win(id) else { return };
+        if let Some(open) = w.moving.as_ref().map(|m| m.open) {
+            let new = self.picture(id, open, false);
+            if let (Some(new), Some(m)) = (new, self.win_mut(id).and_then(|w| w.moving.as_mut())) {
+                m.picture = new;
+                self.put_part(id);
+            }
+            return;
         }
+        let r = rect_of(w.hwnd);
+        self.paint_at(id, r);
     }
 
     /// Moves the fence to `r` and draws it, in one step, so nothing flashes in the wrong place.
     fn paint_at(&mut self, id: u64, r: Rect) {
+        let Some(mut picture) = self.picture(id, r, self.rolled(id)) else { return };
+        let now = self.now();
+        let Some(to) = self.win(id).map(|w| self.wanted_strength(w)) else { return };
+        if let Some(w) = self.win_mut(id) {
+            if w.strength.goal() != to {
+                w.strength = Motion::still(to);
+            }
+            w.shown = w.strength.at(now);
+            picture.put(w.hwnd, r, true, w.shown as u8);
+        }
+    }
+
+    /// The fence as it looks at `r`.
+    fn picture(&mut self, id: u64, r: Rect, rolled_up: bool) -> Option<Picture> {
         self.clamp_scroll_in(id, r);
-        let Some(grid) = self.grid_in(id, r) else { return };
+        let grid = self.grid_in(id, r)?;
         let px = scale(grid.icon, grid.dpi);
         self.clock += 1;
         let clock = self.clock;
-        let rolled_up = self.rolled(id);
         let visible = if rolled_up { 0..0 } else { grid.visible() };
         let keys: Vec<(String, i32)> = visible.clone().filter_map(|i| Some((self.target(id, i)?, px))).collect();
         let mut wanted = Vec::new();
@@ -1546,7 +1799,7 @@ impl App {
         if !wanted.is_empty() {
             let _ = self.icon_jobs.send(IconJob { targets: wanted, px });
         }
-        let (Some(f), Some(win)) = (self.fence(id), self.win(id)) else { return };
+        let (f, win) = (self.fence(id)?, self.win(id)?);
         let label = |i: usize| match (&win.portal, &f.kind) {
             (Some(p), _) => display_name(&p.entries[i].name),
             (None, FenceKind::Shortcuts { items }) => items[i].label.as_str(),
@@ -1591,8 +1844,7 @@ impl App {
             title_top: layout::title_top(r.h, grid.dpi, f.at_bottom),
             body_top: layout::body_top(grid.dpi, f.at_bottom),
         };
-        let percent = if win.look.dimmed { self.settings.auto_hide_percent } else { 100 };
-        paint::show(win.hwnd, r, &view, (255 * percent / 100) as u8);
+        paint::draw_fence(r.w, r.h, &view)
     }
 
     /// The same icon in another size, until the right one is loaded.
@@ -1667,9 +1919,20 @@ impl App {
 
     // ---- Mouse ----
 
+    /// From a height in the window to one in the fence as it will be. None if that has no such
+    /// place: the part of a closing fence that is about to go.
+    fn in_place(&self, win: &FenceWin, y: i32) -> Option<i32> {
+        if win.moving.is_none() {
+            return Some(y);
+        }
+        let end = self.place_of(win).h;
+        let y = if self.at_bottom(win.id) { y + end - rect_of(win.hwnd).h } else { y };
+        (0..end).contains(&y).then_some(y)
+    }
+
     pub fn zone_at(&self, id: u64, x: i32, y: i32) -> Option<Zone> {
         let win = self.win(id)?;
-        let r = rect_of(win.hwnd);
+        let (r, y) = (self.place_of(win), self.in_place(win, y)?);
         let back = win.portal.as_ref().is_some_and(|p| !p.nav.at_root());
         Some(layout::zone(x, y, r.w, r.h, self.dpi(win), back, self.rolled(id), !self.settings.auto_collapse, self.at_bottom(id)))
     }
@@ -1679,6 +1942,9 @@ impl App {
         let index = self.index_at(id, x, y);
         let is_portal = self.is_portal(id);
         let start = message_cursor();
+        if matches!(zone, Zone::Edge(_) | Zone::Title) {
+            self.settle(id);
+        }
         let Some(win) = self.win_mut(id) else { return };
         let from = rect_of(win.hwnd);
         win.drag = match zone {
@@ -1847,11 +2113,20 @@ impl App {
             return;
         }
         let Some(grid) = self.grid(id) else { return };
+        let (now, smooth) = (self.now(), self.moves());
         let Some(win) = self.win_mut(id) else { return };
-        win.scroll -= delta * grid.row() / 120;
+        let (to, glides) = grid.turned(win.glide.goal(), delta);
+        if to == win.glide.goal() {
+            return;
+        }
         win.hover = None;
-        self.clamp_scroll(id);
-        self.redraw(id);
+        if glides && smooth {
+            win.glide.go(to, SCROLL_MS, now);
+            self.start_steps();
+        } else {
+            win.scroll_to(to);
+            self.redraw(id);
+        }
     }
 
     /// Ctrl + wheel: larger or smaller icons in this fence.
@@ -1866,7 +2141,7 @@ impl App {
         if icon == grid.icon {
             return;
         }
-        win.scroll = grid.resized(icon).scroll;
+        win.scroll_to(grid.resized(icon).scroll);
         win.hover = None;
         if let Some(f) = self.fence_mut(id) {
             f.icon = icon;
@@ -1878,7 +2153,7 @@ impl App {
     }
 
     fn clamp_scroll(&mut self, id: u64) {
-        if let Some(r) = self.win(id).map(|w| rect_of(w.hwnd)) {
+        if let Some(r) = self.win(id).map(|w| self.place_of(w)) {
             self.clamp_scroll_in(id, r);
         }
     }
@@ -1888,8 +2163,8 @@ impl App {
             return;
         }
         let Some(max) = self.grid_in(id, r).map(|g| g.max_scroll()) else { return };
-        if let Some(win) = self.win_mut(id) {
-            win.scroll = win.scroll.clamp(0, max);
+        if let Some(win) = self.win_mut(id).filter(|w| w.scroll.max(w.glide.goal()) > max) {
+            win.scroll_to(win.scroll.min(max));
         }
     }
 
@@ -1940,9 +2215,9 @@ impl App {
         if !p.nav.accepts(generation) {
             return;
         }
-        if p.dir != p.nav.current() {
+        let other = p.dir != p.nav.current();
+        if other {
             p.dir = p.nav.current().to_path_buf();
-            win.scroll = 0;
         }
         p.listing = false;
         p.waiting = false;
@@ -1953,7 +2228,11 @@ impl App {
         if p.unavailable {
             timer(T_RETRY, 30_000);
         }
-        if std::mem::take(&mut p.dirty) {
+        let dirty = std::mem::take(&mut p.dirty);
+        if other {
+            win.scroll_to(0);
+        }
+        if dirty {
             self.folder_changed(id, false);
         }
         self.clamp_scroll(id);

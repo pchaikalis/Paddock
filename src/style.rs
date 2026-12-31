@@ -103,6 +103,18 @@ pub fn coverage(x: i32, y: i32, w: i32, h: i32, r: i32) -> u32 {
     ((r as f32 + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0) * 255.0).round() as u32
 }
 
+/// Rounds the corners of `rows`, the last rows of a picture `w` wide or, with `top`, its first ones.
+/// Four bytes for each pixel, with the opacity already worked into the colours.
+pub fn round_edge(rows: &mut [u8], w: i32, radius: i32, top: bool) {
+    for (i, pixel) in rows.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (i as i32 % w, i as i32 / w);
+        let inside = coverage(x, if top { y } else { radius + y }, w, 2 * radius, radius);
+        if inside < 255 {
+            pixel.iter_mut().for_each(|c| *c = (*c as u32 * inside / 255) as u8);
+        }
+    }
+}
+
 /// Windows smooths text with a different opacity for each colour. This gives such a pixel one
 /// opacity, so that it can go on any background. Others come back as they are.
 pub fn even_out(black: [u8; 4], white: [u8; 4], ink: Rgb) -> ([u8; 4], [u8; 4]) {
@@ -148,6 +160,23 @@ pub fn from_hex(s: &str) -> Option<Rgb> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_moving_edge_is_rounded_like_a_real_one() {
+        let (w, r) = (40, 8);
+        let new = || vec![200u8; (w * r * 4) as usize];
+        let (mut end, mut top) = (new(), new());
+        round_edge(&mut end, w, r, false);
+        round_edge(&mut top, w, r, true);
+        for y in 0..r {
+            for x in 0..w {
+                let want = 200 * coverage(x, 100 - r + y, w, 100, r) / 255;
+                assert!((end[((y * w + x) * 4) as usize] as u32).abs_diff(want) <= 1, "{x}, {y}");
+            }
+        }
+        let row = |v: &[u8], y: i32| v[(y * w * 4) as usize..((y + 1) * w * 4) as usize].to_vec();
+        assert!((0..r).all(|y| row(&top, y) == row(&end, r - 1 - y)));
+    }
 
     #[test]
     fn a_title_goes_where_it_is_asked_and_never_over_the_buttons() {

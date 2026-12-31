@@ -26,6 +26,7 @@ showing a folder.*
 - **Customize** each fence: colors, title alignment, background opacity and corner radius.
 - **Fences at the bottom of the screen** keep their title at the bottom edge and open upwards.
 - **New fence and New portal** in the desktop's own right-click menu.
+- **Smooth movements** when fences open, close, fade and scroll, and when Dock and Clear follow the buttons.
 - **Taskbar layouts:** Classic, Clear or Dock, with your own opacity, corners and spacing.
 - **Classic right-click menu** switches back to the menu from before Windows 11.
 - **Replace desktop icons** hides the normal icons, so only the fences are left.
@@ -74,6 +75,7 @@ and the accent color of Windows.
 | General | What it does |
 |---|---|
 | Start with Windows | Starts Paddock when you sign in |
+| Animations | Moves and fades fences and the taskbar smoothly. On by default. Off as well while "Animation effects" is off in Windows, or in a remote desktop session |
 
 | Desktop | What it does |
 |---|---|
@@ -215,6 +217,9 @@ reg delete "HKCU\Software\Classes\DesktopBackground\Shell\Paddock.NewPortal" /f
 - If your desktop folder moves to another drive while items are in fences, Paddock cannot bring them
   back by itself. It tells you where they are. Choose Exit before you move the desktop.
 - `paddock.exe`, its settings and the folders around them are never moved into a fence.
+- When everything is hidden, the desktop icons disappear at once while the fences fade.
+- In Clear, the tiles join into one while the buttons slide, and separate about a second later. If Windows reports the
+  buttons late, an icon at the end of the row can be cut for a moment.
 - The edges of a taskbar layout are cut hard, without smoothing, and there is no blur or shadow.
 - In Clear, and in Dock without Full width, the empty parts of the taskbar belong to what is behind them. The
   "Show desktop" strip in the corner is cut away in Clear and with Full width.

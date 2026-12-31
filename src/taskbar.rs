@@ -2,6 +2,8 @@
 
 use crate::layout::{Rect, scale};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Layout {
@@ -104,6 +106,27 @@ impl TaskbarSettings {
 pub struct Shape {
     pub rect: Rect,
     pub radius: i32,
+    /// Its button's, if it has only one, otherwise 0.
+    pub key: u64,
+}
+
+/// `key` tells it apart from the others, also the next time they are read. Never 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Button {
+    pub rect: Rect,
+    pub key: u64,
+}
+
+/// For the automation ids of all buttons, as they stand. Equal ones are told apart by their order.
+pub fn keys(ids: &[String]) -> Vec<u64> {
+    let mut counts = HashMap::new();
+    let key = |id: &String| {
+        let n = counts.entry(id.clone()).and_modify(|n| *n += 1).or_insert(0);
+        let mut h = DefaultHasher::new();
+        (id, *n).hash(&mut h);
+        h.finish().max(1)
+    };
+    ids.iter().map(key).collect()
 }
 
 /// What a button on the taskbar belongs to.
@@ -144,49 +167,185 @@ pub fn sliding(bar: Rect, screen: Rect, dpi: u32) -> Option<Shape> {
     } else {
         Rect { x: 0, y: 0, ..bar }
     };
-    Some(Shape { rect, radius: 0 })
+    Some(Shape { rect, radius: 0, key: 0 })
 }
 
 /// From and to, along the taskbar.
 type Span = (i32, i32);
 
+/// One direction for all: at the left or right of the screen the same holds from top to bottom.
+struct Line {
+    upright: bool,
+    length: i32,
+    depth: i32,
+    dpi: u32,
+    corners: i32,
+}
+
+impl Line {
+    fn of(bar: (i32, i32), a: &Adjust, dpi: u32) -> Line {
+        let upright = bar.1 > bar.0;
+        let (length, depth) = if upright { (bar.1, bar.0) } else { bar };
+        Line { upright, length, depth, dpi, corners: a.corners }
+    }
+
+    /// Those that are inside the taskbar.
+    fn spans(&self, of: &[Button]) -> Vec<(Span, u64)> {
+        let along = |b: &Button| (span(&b.rect, self.upright), b.key);
+        of.iter().map(along).filter(|((from, to), _)| *from >= 0 && *to <= self.length && from < to).collect()
+    }
+
+    fn shape(&self, (from, to): Span, margin: i32, key: u64) -> Shape {
+        let (y, h) = (scale(margin, self.dpi), self.depth - 2 * scale(margin, self.dpi));
+        let rect = if self.upright { Rect { x: y, y: from, w: h, h: to - from } } else { Rect { x: from, y, w: to - from, h } };
+        Shape { rect, radius: scale(self.corners, self.dpi), key }
+    }
+
+    /// For one button of a clear taskbar. None if it is too narrow to be one.
+    fn tile(&self, ((from, to), key): (Span, u64)) -> Option<Shape> {
+        let free = scale(MARGIN, self.dpi);
+        (to - from >= scale(BUTTON, self.dpi)).then(|| self.shape((from + free, to - free), TILE, key))
+    }
+}
+
+fn span(r: &Rect, upright: bool) -> Span {
+    if upright { (r.y, r.y + r.h) } else { (r.x, r.x + r.w) }
+}
+
 /// `bar` is the size of the taskbar; `apps` and `tray` are inside it, all in pixels.
-pub fn cut(layout: Layout, a: &Adjust, bar: (i32, i32), apps: &[Rect], tray: &[Rect], dpi: u32) -> Cut {
+pub fn cut(layout: Layout, a: &Adjust, bar: (i32, i32), apps: &[Button], tray: &[Button], dpi: u32) -> Cut {
     if layout == Layout::Classic {
         return Cut::Whole;
     }
     let s = |v| scale(v, dpi);
-    // At the left or right of the screen the same holds from top to bottom.
-    let upright = bar.1 > bar.0;
-    let (length, depth) = if upright { (bar.1, bar.0) } else { bar };
-    let spans = |of: &[Rect]| -> Vec<Span> {
-        let along = of.iter().map(|r| if upright { (r.y, r.y + r.h) } else { (r.x, r.x + r.w) });
-        along.filter(|(from, to)| *from >= 0 && *to <= length && from < to).collect()
-    };
-    let (apps, tray) = (spans(apps), spans(tray));
+    let line = Line::of(bar, a, dpi);
+    let (apps, tray) = (line.spans(apps), line.spans(tray));
     if apps.is_empty() {
         return Cut::Unknown;
     }
-    let is_button = |(from, to): &Span| to - from >= s(BUTTON);
-    let buttons = || apps.iter().chain(&tray).copied().filter(is_button);
-    let (margin, spans) = match layout {
-        Layout::Clear => (TILE, buttons().map(|(from, to)| (from + s(MARGIN), to - s(MARGIN))).collect()),
-        _ if a.full => {
-            let (first, last) = around(buttons()).unwrap_or((0, length));
-            (MARGIN, vec![(first.min(s(a.space)), last.max(length - s(a.space)))])
-        }
-        _ => {
-            let groups = join(apps, s(GAP)).into_iter().chain(around(tray.into_iter()));
-            let wide = |(from, to): Span| ((from - s(a.space)).max(s(MARGIN)), (to + s(a.space)).min(length - s(MARGIN)));
-            (MARGIN, join(groups.map(wide).collect(), 0))
-        }
+    if layout == Layout::Clear {
+        return Cut::Shapes(apps.into_iter().chain(tray).filter_map(|b| line.tile(b)).collect());
+    }
+    let only = |v: Vec<(Span, u64)>| v.into_iter().map(|(span, _)| span).collect::<Vec<_>>();
+    let (apps, tray, length) = (only(apps), only(tray), line.length);
+    let spans = if a.full {
+        let is_button = |(from, to): &Span| to - from >= s(BUTTON);
+        let (first, last) = around(apps.into_iter().chain(tray).filter(is_button)).unwrap_or((0, length));
+        vec![(first.min(s(a.space)), last.max(length - s(a.space)))]
+    } else {
+        let groups = join(apps, s(GAP)).into_iter().chain(around(tray.into_iter()));
+        let wide = |(from, to): Span| ((from - s(a.space)).max(s(MARGIN)), (to + s(a.space)).min(length - s(MARGIN)));
+        join(groups.map(wide).collect(), 0)
     };
-    let shape = |(from, to): Span| {
-        let (y, h) = (s(margin), depth - 2 * s(margin));
-        let rect = if upright { Rect { x: y, y: from, w: h, h: to - from } } else { Rect { x: from, y, w: to - from, h } };
-        Shape { rect, radius: s(a.corners) }
+    Cut::Shapes(spans.into_iter().map(|span| line.shape(span, MARGIN, 0)).collect())
+}
+
+/// If Windows tells late that the buttons move, they are on their way already: the shapes start this
+/// many milliseconds ahead.
+pub const HEAD_START: u64 = 50;
+
+/// The buttons of a taskbar that has not told yet that they move, although another one has: joined,
+/// and with room at the ends, whichever way they go.
+pub fn loose(now: &[Button], bar: (i32, i32), dpi: u32) -> Vec<Button> {
+    longer(now, now, true, bar, dpi)
+}
+
+/// The buttons while they slide, each as long as its whole way since `before`. Windows tells the
+/// new places before the buttons go there, or late and only in part. So neighbours are joined,
+/// and an end that moves outward reaches as far as one new button pushes it. The place of a button
+/// that is gone stays too: of several with equal ids, another one may still be sliding away from it.
+pub fn reach(before: &[Button], now: &[Button], bar: (i32, i32), dpi: u32) -> Vec<Button> {
+    longer(before, now, false, bar, dpi)
+}
+
+/// `room`: at the ends, whether something moves there or not.
+fn longer(before: &[Button], now: &[Button], room: bool, bar: (i32, i32), dpi: u32) -> Vec<Button> {
+    let upright = bar.1 > bar.0;
+    let length = bar.0.max(bar.1);
+    let middle = |n: Span| (n.0 + n.1) / 2;
+    // Longer by this, but not past the ends of the taskbar.
+    let with = |b: &Button, start: i32, end: i32| {
+        let (from, to) = span(&b.rect, upright);
+        let (start, end) = (start.max(0).min(from), end.min(length).max(to));
+        let r = b.rect;
+        let rect = if upright { Rect { y: start, h: end - start, ..r } } else { Rect { x: start, w: end - start, ..r } };
+        Button { rect, ..*b }
     };
-    Cut::Shapes(spans.into_iter().map(shape).collect())
+    let mut row: Vec<(Span, Button)> = now.iter().map(|b| (span(&b.rect, upright), *b)).collect();
+    row.sort_by_key(|b| b.0);
+    let near = |a: Span, b: Span| b.0 - a.1 <= scale(GAP, dpi);
+    let long = |(i, (at, b)): (usize, &(Span, Button))| {
+        // So far one new button pushes the ends: at the side of the screen by all of its length.
+        let ((from, to), push) = (*at, (at.1 - at.0) / if upright { 1 } else { 2 });
+        let old = before.iter().find(|o| o.key == b.key).map_or(*at, |o| span(&o.rect, upright));
+        let left = i.checked_sub(1).map(|i| row[i].0).filter(|n| near(*n, *at));
+        let right = row.get(i + 1).map(|n| n.0).filter(|n| near(*at, *n));
+        let start = match left {
+            Some(n) => middle(n),
+            None if room || from < old.0 => old.0 - push,
+            None => from,
+        };
+        let end = match right {
+            Some(n) => middle(n),
+            None if room || to > old.1 => old.1 + push,
+            None => to,
+        };
+        with(b, start.min(old.0), end.max(old.1))
+    };
+    let mut all: Vec<Button> = row.iter().enumerate().map(long).collect();
+    // Where each one is, and how far it reaches.
+    let gone = before.iter().filter(|o| now.iter().all(|b| b.key != o.key));
+    let places: Vec<(Span, Span)> = row.iter().zip(&all).map(|(at, b)| (at.0, span(&b.rect, upright))).chain(gone.clone().map(|o| (span(&o.rect, upright), span(&o.rect, upright)))).collect();
+    all.extend(gone.map(|o| {
+        let at = span(&o.rect, upright);
+        let left = places.iter().filter(|p| p.1.0 < at.0 && near(p.1, at)).max_by_key(|p| p.1.0);
+        let right = places.iter().filter(|p| p.1.1 > at.1 && near(at, p.1)).min_by_key(|p| p.1.1);
+        with(o, left.map_or(at.0, |p| middle(p.0)), right.map_or(at.1, |p| middle(p.0)))
+    }));
+    all
+}
+
+/// Which shape becomes which. One without a partner comes from its own middle, or goes there.
+pub fn pair(from: &[Shape], to: &[Shape], upright: bool) -> Vec<(Shape, Shape)> {
+    let mut partner = vec![None; to.len()];
+    if from.iter().chain(to).any(|s| s.key != 0) {
+        for (p, t) in partner.iter_mut().zip(to) {
+            *p = from.iter().position(|f| f.key == t.key);
+        }
+    } else if from.len() == to.len() {
+        partner = (0..to.len()).map(Some).collect();
+    } else {
+        let overlap = |a: &Shape, b: &Shape| {
+            let (a, b) = (span(&a.rect, upright), span(&b.rect, upright));
+            a.1.min(b.1) - a.0.max(b.0)
+        };
+        let mut all: Vec<(i32, usize, usize)> = from.iter().enumerate().flat_map(|(i, f)| to.iter().enumerate().map(move |(j, t)| (overlap(f, t), i, j))).filter(|o| o.0 > 0).collect();
+        all.sort_by_key(|o| -o.0);
+        for (_, i, j) in all {
+            if partner[j].is_none() && !partner.contains(&Some(i)) {
+                partner[j] = Some(i);
+            }
+        }
+    }
+    let middle = |s: &Shape| {
+        let Rect { x, y, w, h } = s.rect;
+        let rect = if upright { Rect { x, y: y + h / 2, w, h: 0 } } else { Rect { x: x + w / 2, y, w: 0, h } };
+        Shape { rect, ..*s }
+    };
+    let stay = to.iter().zip(&partner).map(|(t, p)| (p.map_or_else(|| middle(t), |i| from[i]), *t));
+    let go = from.iter().enumerate().filter(|(i, _)| !partner.contains(&Some(*i))).map(|(_, f)| (*f, middle(f)));
+    stay.chain(go).collect()
+}
+
+/// The shapes at `part`, from 0 to 1, of the way.
+pub fn between(pairs: &[(Shape, Shape)], part: f64) -> Vec<Shape> {
+    let mid = |a: i32, b: i32| (a as f64 + (b - a) as f64 * part).round() as i32;
+    let shape = |(a, b): &(Shape, Shape)| {
+        let (p, q) = (a.rect, b.rect);
+        let rect = Rect { x: mid(p.x, q.x), y: mid(p.y, q.y), w: mid(p.w, q.w), h: mid(p.h, q.h) };
+        Shape { rect, radius: mid(a.radius, b.radius), key: b.key }
+    };
+    pairs.iter().map(shape).filter(|s| s.rect.w > 0 && s.rect.h > 0).collect()
 }
 
 /// Makes one of those with no larger gap than this between them.
@@ -258,15 +417,196 @@ mod tests {
         TaskbarSettings { layout, ..Default::default() }.now()
     }
 
+    fn buttons(all: &[Rect]) -> Vec<Button> {
+        all.iter().map(|rect| Button { rect: *rect, key: 5 }).collect()
+    }
+
+    /// Without the keys.
     fn shapes(layout: Layout, a: Adjust, bar: (i32, i32), apps: &[Rect], tray: &[Rect], dpi: u32) -> Vec<Shape> {
-        match cut(layout, &a, bar, apps, tray, dpi) {
-            Cut::Shapes(s) => s,
+        match cut(layout, &a, bar, &buttons(apps), &buttons(tray), dpi) {
+            Cut::Shapes(s) => s.into_iter().map(|s| Shape { key: 0, ..s }).collect(),
             other => panic!("{other:?}"),
         }
     }
 
     fn shape(x: i32, y: i32, w: i32, h: i32, radius: i32) -> Shape {
-        Shape { rect: Rect { x, y, w, h }, radius }
+        Shape { rect: Rect { x, y, w, h }, radius, key: 0 }
+    }
+
+    fn s(x: i32, w: i32, key: u64) -> Shape {
+        Shape { key, ..shape(x, 2, w, 44, 14) }
+    }
+
+    #[test]
+    fn bars_of_a_dock_move_to_their_new_place() {
+        let (old, new) = ([s(668, 101, 0), s(1603, 315, 0)], [s(646, 145, 0), s(1603, 315, 0)]);
+        let p = pair(&old, &new, false);
+        assert_eq!(between(&p, 0.0), old);
+        assert_eq!(between(&p, 0.5), [s(657, 123, 0), s(1603, 315, 0)]);
+        assert_eq!(between(&p, 1.0), new);
+    }
+
+    #[test]
+    fn bars_that_join_follow_the_one_they_overlap_most() {
+        let p = pair(&[s(4, 160, 0), s(668, 101, 0), s(1603, 315, 0)], &[s(646, 145, 0), s(1603, 315, 0)], false);
+        assert_eq!(between(&p, 0.0).len(), 3);
+        // The first one goes, into its own middle.
+        assert_eq!(between(&p, 0.5), [s(657, 123, 0), s(1603, 315, 0), s(44, 80, 0)]);
+        assert_eq!(between(&p, 1.0), [s(646, 145, 0), s(1603, 315, 0)]);
+    }
+
+    #[test]
+    fn tiles_belong_to_their_button() {
+        // The first button goes, the second takes half of its place, a third one comes.
+        let new = [s(699, 40, 8), s(742, 40, 9)];
+        let p = pair(&[s(676, 41, 7), s(721, 40, 8)], &new, false);
+        assert_eq!(between(&p, 1.0), new);
+        let half = between(&p, 0.5);
+        assert!(half.contains(&s(710, 40, 8)) && half.contains(&s(752, 20, 9)), "{half:?}");
+        // As many as before, but not the same ones.
+        let p = pair(&[s(100, 40, 1), s(200, 40, 2)], &[s(100, 40, 2), s(200, 40, 3)], false);
+        assert!(between(&p, 0.5).contains(&s(150, 40, 2)));
+    }
+
+    #[test]
+    fn at_the_side_a_new_shape_grows_along_the_taskbar() {
+        let p = pair(&[], &[shape(2, 300, 44, 40, 14)], true);
+        assert_eq!(between(&p, 0.0), []);
+        assert_eq!(between(&p, 0.5), [shape(2, 310, 44, 20, 14)]);
+    }
+
+    #[test]
+    fn equal_ids_are_told_apart() {
+        let ids = ["Appid: a", "Appid: a", "Appid: b", ""].map(String::from);
+        let k = keys(&ids);
+        let mut all = k.clone();
+        all.sort();
+        all.dedup();
+        assert!(all.len() == 4 && !all.contains(&0), "{k:?}");
+        assert_eq!(keys(&ids[..3]), k[..3]);
+    }
+
+    #[test]
+    fn a_moving_button_reaches_from_where_it_was() {
+        let b = |x, key| Button { rect: r(x, 44), key };
+        let long = |x, w, key| Button { rect: r(x, w), key };
+        let one = reach(&[b(100, 1), b(144, 2)], &[b(78, 1), b(266, 3)], BAR, 96);
+        // 3 is new. 2 is gone, but its place stays, joined to its neighbour.
+        assert_eq!(one, [long(78, 66, 1), b(266, 3), long(100, 88, 2)]);
+        // Windows takes it back at first, and then it slides.
+        assert_eq!(reach(&one, &[b(99, 1), b(266, 3)], BAR, 96), one);
+        // Neighbours are joined on the way. Whoever stands alone is not.
+        let row = reach(&[b(100, 1), b(144, 2), b(300, 3)], &[b(101, 1), b(144, 2), b(300, 3)], BAR, 96);
+        assert_eq!(row, [long(100, 66, 1), long(123, 65, 2), b(300, 3)]);
+        let up = |y, h| Button { rect: Rect { x: 0, y, w: 48, h }, key: 1 };
+        assert_eq!(reach(&[up(100, 44)], &[up(122, 44)], (48, 1080), 96), [up(100, 88)]);
+        // Not past the ends of the taskbar.
+        assert_eq!(reach(&[b(20, 1)], &[b(2, 1)], BAR, 96), [long(0, 64, 1)]);
+        assert_eq!(reach(&[b(1860, 1)], &[b(1876, 1)], BAR, 96), [long(1860, 60, 1)]);
+        assert_eq!(reach(&[up(20, 44)], &[up(2, 44)], (48, 1080), 96), [up(0, 64)]);
+    }
+
+    #[test]
+    fn no_icon_is_cut_before_the_other_taskbars_tell() {
+        use crate::motion::{SHAPE_MS, ease};
+        for (dpi, size, bar) in [(96, 44, BAR), (120, 55, (1920, 60))] {
+            let row = |by: i32| -> Vec<Button> { (0..9).map(|i| Button { rect: Rect { x: 600 + size * i + by, y: 0, w: size, h: bar.1 }, key: i as u64 + 1 }).collect() };
+            for (layout, way) in [(Dock, -1), (Dock, 1), (Clear, -1), (Clear, 1)] {
+                let shapes = |b: &[Button]| match cut(layout, &std(layout), bar, b, &[], dpi) {
+                    Cut::Shapes(s) => s,
+                    other => panic!("{other:?}"),
+                };
+                let pairs = pair(&shapes(&row(0)), &shapes(&loose(&row(0), bar, dpi)), false);
+                for (ms, by) in SLIDE {
+                    let shown = between(&pairs, ease(ms, SHAPE_MS));
+                    let icon = size * 24 / 44;
+                    for b in row(by * way * size / 44) {
+                        let from = b.rect.x + (size - icon) / 2;
+                        let covered = (from..from + icon).all(|x| shown.iter().any(|s| s.rect.contains(x, 24)));
+                        assert!(covered, "{layout:?}, {way}, after {ms} ms at {dpi}");
+                    }
+                }
+            }
+        }
+        // Never past the ends of the taskbar.
+        assert_eq!(loose(&[Button { rect: r(0, 1920), key: 1 }], BAR, 96), [Button { rect: r(0, 1920), key: 1 }]);
+    }
+
+    #[test]
+    fn at_the_side_the_first_icon_is_not_cut_either() {
+        use crate::motion::{SHAPE_MS, ease};
+        // There they slide by a whole button. The first answer comes late, on the way.
+        let bar = (48, 1080);
+        let row = |by: i32| -> Vec<Button> { (0..9).map(|i| Button { rect: Rect { x: 0, y: 200 + 44 * i + by, w: 48, h: 44 }, key: i as u64 + 1 }).collect() };
+        for (layout, way) in [(Dock, -1), (Dock, 1), (Clear, -1), (Clear, 1)] {
+            let shapes = |b: &[Button]| match cut(layout, &std(layout), bar, b, &[], 96) {
+                Cut::Shapes(s) => s,
+                other => panic!("{other:?}"),
+            };
+            for told in [reach(&row(0), &row(4 * way), bar, 96), loose(&row(0), bar, 96)] {
+                let pairs = pair(&shapes(&row(0)), &shapes(&told), true);
+                for (ms, by) in SLIDE {
+                    let shown = between(&pairs, ease(ms, SHAPE_MS));
+                    for b in row(2 * by * way) {
+                        let covered = (b.rect.y + 10..b.rect.y + 34).all(|y| shown.iter().any(|s| s.rect.contains(24, y)));
+                        assert!(covered, "{layout:?}, {way}, after {ms} ms");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_icon_is_cut_when_one_of_equal_ids_goes() {
+        use crate::motion::{SHAPE_MS, ease};
+        let b = |i: i32, key| Button { rect: r(100 + 44 * i, 44), key };
+        let before: Vec<Button> = (0..4).map(|i| b(i, i as u64 + 1)).collect();
+        // The second goes, and the ones after it take each other's keys.
+        let now: Vec<Button> = before[..3].to_vec();
+        for layout in [Dock, Clear] {
+            let shapes = |b: &[Button]| match cut(layout, &std(layout), BAR, b, &[], 96) {
+                Cut::Shapes(s) => s,
+                other => panic!("{other:?}"),
+            };
+            let pairs = pair(&shapes(&before), &shapes(&reach(&before, &now, BAR, 96)), false);
+            for ms in (0..=500).step_by(10) {
+                let shown = between(&pairs, ease(ms, SHAPE_MS));
+                let by = 44 * ms.min(250) as i32 / 250;
+                for x in [100, 188 - by, 232 - by] {
+                    let covered = (x + 10..x + 34).all(|x| shown.iter().any(|s| s.rect.contains(x, 24)));
+                    assert!(covered, "{layout:?}, button at {x} after {ms} ms");
+                }
+            }
+        }
+    }
+
+    /// Milliseconds after the notice, and how far the buttons were on the screen, as measured.
+    const SLIDE: [(u64, i32); 11] = [(0, 0), (24, 1), (42, 2), (57, 4), (75, 8), (90, 13), (108, 16), (124, 17), (142, 19), (175, 20), (240, 22)];
+
+    #[test]
+    fn no_icon_is_cut_while_the_buttons_slide() {
+        use crate::motion::{SHAPE_MS, ease};
+        let row = |by: i32| -> Vec<Button> { (0..9).map(|i| Button { rect: r(696 + 44 * i + by, 44), key: i as u64 + 1 }).collect() };
+        for (layout, way) in [(Dock, -1), (Dock, 1), (Clear, -1), (Clear, 1)] {
+            let shapes = |b: &[Button]| match cut(layout, &std(layout), BAR, b, &[], 96) {
+                Cut::Shapes(s) => s,
+                other => panic!("{other:?}"),
+            };
+            // Windows tells the end at once, or its first answer comes late, on the way: then the
+            // buttons further inside have not moved yet.
+            let mut first = row(0);
+            first[if way < 0 { 0 } else { 8 }].rect.x += 2 * way;
+            let answers = [(0, row(22 * way)), (24, first.clone()), (60, first), (108, row(16 * way)), (240, row(22 * way))];
+            for ((late, answer), (ms, by)) in answers.iter().flat_map(|a| SLIDE.map(|s| (a, s))).filter(|(a, s)| s.0 >= a.0) {
+                let pairs = pair(&shapes(&row(0)), &shapes(&reach(&row(0), answer, BAR, 96)), false);
+                let shown = between(&pairs, ease(ms - late + HEAD_START.min(*late), SHAPE_MS));
+                for b in row(by * way) {
+                    // The icon is 24 wide, in the middle.
+                    let covered = (b.rect.x + 10..b.rect.x + 34).all(|x| shown.iter().any(|s| s.rect.contains(x, 24)));
+                    assert!(covered, "{layout:?}, {way}, after {ms} ms, told after {late}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -328,9 +668,9 @@ mod tests {
 
     #[test]
     fn a_taskbar_without_known_buttons_is_left_alone() {
-        assert_eq!(cut(Dock, &std(Dock), BAR, &[], &[r(1609, 32)], 96), Cut::Unknown);
-        assert_eq!(cut(Clear, &std(Clear), BAR, &[r(5000, 44)], &[], 96), Cut::Unknown);
-        assert_eq!(cut(Classic, &std(Classic), BAR, &[], &[], 96), Cut::Whole);
+        assert_eq!(cut(Dock, &std(Dock), BAR, &buttons(&[]), &buttons(&[r(1609, 32)]), 96), Cut::Unknown);
+        assert_eq!(cut(Clear, &std(Clear), BAR, &buttons(&[r(5000, 44)]), &buttons(&[]), 96), Cut::Unknown);
+        assert_eq!(cut(Classic, &std(Classic), BAR, &buttons(&[]), &buttons(&[]), 96), Cut::Whole);
     }
 
     #[test]

@@ -53,6 +53,17 @@ Start menu
   what is behind well. Text and icons fade as well: at 70 % small text was faint, so 80 is the start value and 60 the lowest.
 - Afterwards style and look of both windows were as before.
 
+Added the same day, before building:
+
+- **The panel can be narrower than "Search".** On the monitor with 125 % it is 803 px wide while "Search" is 1000. As soon as the
+  user types, "Start" is cloaked and the panel fills "Search" less 12 on each side. So while "Start" is there, left and right
+  come from Start's own search box (UI Automation, `SearchBoxToggleButton`, 33 inside the panel); top and bottom always come
+  from "Search". The user chose this on 31 December. The answer takes 1 to 17 ms, and follows the panel while it slides.
+- Opened on another monitor, "Search" is moved and sized up to 45 ms after it is uncloaked, "Start" before.
+- Win + S: "Search" alone, same margins. "Show all": the panel stays as it is. Quick presses: the last notice of "Search" tells the state;
+  "Start" can stay uncloaked between two of them.
+- Buttons at the left, a taskbar that hides itself, transparency off: the same rules fit. Light mode: Start was not seen, to be checked at the end.
+
 ## Approaches
 
 1. **Draw around it, and change Start's opacity only for Frosted, only while it is open.** Chosen. Outline and Floating never
@@ -68,8 +79,8 @@ Start menu
   notices above from these two programs, and has no timer while Start is closed.
 - The drawing (`taskbar_theme::paint`, `room`) and the blur window are shared with the taskbar's themes. What both need moves
   to a place of its own. The taskbar's behavior does not change.
-- The panel's place is read every time it opens. If "Search" is not there, has no size, is not on one monitor, or the panel
-  would be larger than the monitor's work area, nothing is drawn.
+- The panel's place is read every time it opens, and when "Start" comes or goes meanwhile. If "Search" is not there, has no size, is not on one monitor, or the panel
+  would be larger than the monitor's work area, or Start does not tell where its search box is, nothing is drawn.
 - Frosted: Start opens solid. When the panel stands, the blur appears below and the opacity goes down in the same steps. At the
   first notice of closing the opacity is 100 % again and the blur is gone.
 - The programs of Start can end and start again. Then the windows are looked for again.

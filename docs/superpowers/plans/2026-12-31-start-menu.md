@@ -52,7 +52,7 @@
 
 Throwaway scripts in the scratchpad (`sm/look.ps1`, `sm/ring.ps1`, `sm/frost.ps1`). Nothing is committed but the result. Everything is undone and compared. For each case: place of the `SearchHost` window, the panel's edge on a picture, and the order of notices.
 
-- [ ] **Step 1: Monitors.** Start on the 125 % monitor and on the third, one after another, opened by a click on their Start buttons. Expected: panel = window less 12 px at 96 DPI (15 at 120) on each side, and "Search" moves before it is uncloaked.
+- [ ] **Step 1: Monitors.** Start on the 125 % monitor and on the third, one after another, opened by a click on their Start buttons. Expected: panel = window less 12 px at 96 DPI (15 at 120) on each side (found: not so at 125 %, see the spec), and "Search" moves before it is uncloaked.
 - [ ] **Step 2: Search alone** (Win + S). Expected: the same window and margin; note which notices come without "Start".
 - [ ] **Step 3: Inside Start.** "Show all" of Recommended, scrolling, the account menu, the power menu. Expected: the panel keeps its place.
 - [ ] **Step 4: Quick presses.** Win five times, 80 ms apart. Expected: the last notice tells the state at the end.
@@ -69,7 +69,7 @@ If one fails, stop and tell the user; no silent workaround.
 - Consumes: `taskbar::{Theme, Shape}`, `taskbar_theme::{Drawing, room}`, `layout::{Rect, scale}`, `motion::ease`.
 - Produces:
   - `struct StartSettings { on: bool, theme: Theme, opacity: u32 }`, serde default, `Settings.start_menu: StartSettings`; `const OPACITY: (u32, u32) = (60, 90)`; `fn clamp(&mut self)`; `fn theme_now(&self, blur: bool) -> Theme`.
-  - `fn panel_of(search: Rect, work: Rect, dpi: u32) -> Option<Rect>`
+  - `fn panel_of(search: Rect, start: Option<Rect>, work: Rect, dpi: u32) -> Option<Rect>`; `start` is Start's search box while "Start" is there
   - `fn drawing_of(theme: Theme, panel: Rect, work: Rect, accent: [u8; 3], dpi: u32) -> (Drawing, Rect, Rect)`: the drawing, the box its parts are in (the panel, larger by the line), and the window's place.
   - `enum Which { Start, Search }`, `enum Notice { Shown(Which), Hidden(Which), Moved(Which) }`
   - `struct Seen` with `new()`, `note(&mut self, Notice, now: u64)`, `is_open(&self) -> bool`, `strength(&self, now: u64, smooth: bool) -> u32` (percent), `next(&self, now: u64, smooth: bool) -> Option<u64>`
@@ -92,11 +92,16 @@ fn frosted_is_plain_without_blur() { /* theme_now(false) == Plain; Outline and F
 fn the_panel_is_inside_the_search_window() {
     let work = Rect { x: 0, y: 0, w: 1920, h: 1032 };
     let search = Rect { x: 531, y: 142, w: 858, h: 890 };
-    assert_eq!(panel_of(search, work, 96), Some(Rect { x: 543, y: 154, w: 834, h: 866 }));
+    assert_eq!(panel_of(search, None, work, 96), Some(Rect { x: 543, y: 154, w: 834, h: 866 }));
     // Not there yet, or something else than Start.
-    assert_eq!(panel_of(Rect { w: 0, h: 0, ..search }, work, 96), None);
-    assert_eq!(panel_of(Rect { x: 1900, ..search }, work, 96), None);
-    assert_eq!(panel_of(Rect { x: 0, y: 0, w: 1920, h: 1080 }, work, 96), None);
+    assert_eq!(panel_of(Rect { w: 0, h: 0, ..search }, None, work, 96), None);
+    assert_eq!(panel_of(Rect { x: 1900, ..search }, None, work, 96), None);
+    assert_eq!(panel_of(Rect { x: 0, y: 0, w: 1920, h: 1080 }, None, work, 96), None);
+}
+#[test]
+fn start_can_be_narrower_than_search() {
+    // 125 %: search -1460,82 1000x938, box -1321,117 721x40, work -1920,0 1920x1020 -> -1362,97 803x908; without the box -1445,97 970x908.
+    // A box that is not at the top of it (the panel still slides), or has no size: None.
 }
 #[test]
 fn the_line_is_right_outside_the_panel() {
@@ -152,7 +157,7 @@ fn after_quick_presses_the_last_one_counts() { /* Shown, Hidden, Shown, Hidden w
 
 - [ ] **Step 1: Write the failing test** (ignored, on the real screen): `a_line_is_around_the_real_start_menu`. Start with Outline, press Win, wait 900 ms: one visible window of `overlay::CLASS` without an owner, its box is `drawing_of(..).2` for the place of the search window now, and the foreground window is still that of `SearchHost.exe`. Press Win, wait 100 ms: none is visible. Stop: none is left.
 - [ ] **Step 2: Run** `cargo test --lib -- --ignored a_line_is_around`. Expected: does not compile.
-- [ ] **Step 3: Implement.** Hooks out of context on this thread: `EVENT_OBJECT_CLOAKED` and `EVENT_OBJECT_UNCLOAKED` of all programs, filtered by object 0, class and program; `EVENT_OBJECT_LOCATIONCHANGE` only for the program of `Start`, set when its window is first seen. The names of programs are asked once per window. On start the thread looks for itself whether Start is open. The place is read again at each opening and at `Moved(Search)`. The drawing is made while the panel slides, and shown by its strength. Its picture is released after use. `MsgWaitForMultipleObjects` without end while `next` is None.
+- [ ] **Step 3: Implement.** Hooks out of context on this thread: `EVENT_OBJECT_CLOAKED` and `EVENT_OBJECT_UNCLOAKED` of all programs, filtered by object 0, class and program; `EVENT_OBJECT_LOCATIONCHANGE` only for the program of `Start`, set when its window is first seen. The names of programs are asked once per window. On start the thread looks for itself whether Start is open. The place is read again at each opening, at `Moved(Search)`, and when `Start` comes or goes. While `Start` is uncloaked its search box is asked through UI Automation, with short timeouts as in `win/taskbar.rs`; without an answer nothing shows, tried again every 50 ms for 1 s. The drawing is made while the panel slides, and shown by its strength. Its picture is released after use. `MsgWaitForMultipleObjects` without end while `next` is None.
 - [ ] **Step 4: Run** the test. Expected: PASS. Film opening and closing at 100 % and 125 %: no line without a panel for more than one frame.
 - [ ] **Step 5: Commit** `feat: Outline and Floating around the Start menu`
 

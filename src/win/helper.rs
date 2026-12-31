@@ -9,7 +9,9 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::*;
@@ -104,7 +106,34 @@ pub fn show_menu(mode: MenuMode, x: i32, y: i32, target: &str, closed: impl FnOn
 pub struct IconHelper {
     child: Child,
     ask: ChildStdin,
-    answer: BufReader<ChildStdout>,
+    answers: Answers,
+}
+
+/// Icons from a helper, read on a thread of its own: a pipe cannot be read with a time limit.
+struct Answers(Receiver<io::Result<Icon>>);
+
+impl Answers {
+    fn read(from: impl Read + Send + 'static) -> Answers {
+        let (tx, rx) = channel();
+        let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+            let mut from = BufReader::new(from);
+            loop {
+                let icon = items::read_icon(&mut from);
+                let ended = icon.is_err();
+                if tx.send(icon).is_err() || ended {
+                    break;
+                }
+            }
+        });
+        Answers(rx)
+    }
+
+    fn next(&self, limit: Duration) -> io::Result<Icon> {
+        self.0.recv_timeout(limit).map_err(|e| match e {
+            RecvTimeoutError::Timeout => io::Error::from(io::ErrorKind::TimedOut),
+            RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe.into(),
+        })?
+    }
 }
 
 impl IconHelper {
@@ -113,19 +142,21 @@ impl IconHelper {
         let (Some(ask), Some(answer)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(io::ErrorKind::BrokenPipe.into());
         };
-        Ok(IconHelper { child, ask, answer: BufReader::new(answer) })
+        Ok(IconHelper { child, ask, answers: Answers::read(answer) })
     }
 
-    pub fn load(&mut self, target: &str, px: i32) -> io::Result<Icon> {
-        writeln!(self.ask, "{px}\t{target}")?;
-        items::read_icon(&mut self.answer)
+    /// `own`: the item's own icon, not only that of its kind of file. After an error this helper is
+    /// of no more use: the answer may still come.
+    pub fn load(&mut self, target: &str, px: i32, own: bool, limit: Duration) -> io::Result<Icon> {
+        writeln!(self.ask, "{px}\t{}\t{target}", own as u8)?;
+        self.answers.next(limit)
     }
 }
 
 impl Drop for IconHelper {
     fn drop(&mut self) {
+        // Not waited for: one that hangs on a server may take long to go.
         let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -174,8 +205,10 @@ fn serve_icons() -> u32 {
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else { break };
-        let Some((px, target)) = line.split_once('\t') else { break };
-        let icon = load_icon(target, px.parse().unwrap_or(48));
+        let mut parts = line.splitn(3, '\t');
+        let (Some(px), Some(own), Some(target)) = (parts.next(), parts.next(), parts.next()) else { break };
+        let px = px.parse().unwrap_or(48);
+        let icon = if own == "1" { load_icon(target, px) } else { kind_icon(target, px) };
         if items::write_icon(&mut out, icon.as_ref().map(|(px, b)| (*px, b.as_slice()))).is_err() {
             break;
         }
@@ -195,6 +228,12 @@ fn load_icon(target: &str, px: i32) -> Icon {
         IconSource::Item => item_icon(target, px).or_else(|| extension_icon(target, attributes, px)),
         IconSource::ExtensionOnly => extension_icon(target, attributes, px),
     }
+}
+
+/// Without looking at the item at all. One without an ending is taken for a folder.
+fn kind_icon(target: &str, px: i32) -> Icon {
+    let folder = is_file_path(target) && Path::new(target).extension().is_none();
+    extension_icon(target, if folder { FILE_ATTRIBUTE_DIRECTORY.0 } else { 0 }, px)
 }
 
 fn item_icon(target: &str, px: i32) -> Icon {
@@ -343,5 +382,23 @@ fn shell_pick() -> Result<()> {
         let path = drop_target::name(&dialog.GetResult()?, SIGDN_FILESYSPATH)?;
         print(&path);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_that_does_not_come_is_not_waited_for() {
+        let (from, mut to) = io::pipe().unwrap();
+        let answers = Answers::read(from);
+        items::write_icon(&mut to, Some((1, &[1, 2, 3, 4]))).unwrap();
+        assert_eq!(answers.next(Duration::from_secs(10)).unwrap(), Some((1, vec![1, 2, 3, 4])));
+        // Still running, but silent: one item hangs.
+        assert_eq!(answers.next(Duration::from_millis(30)).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        drop(to);
+        // It has crashed.
+        assert_ne!(answers.next(Duration::from_secs(10)).unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 }

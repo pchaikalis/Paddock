@@ -24,8 +24,10 @@ pub struct Style {
     pub title: Rgb,
     pub text: Rgb,
     /// Of the background, in percent. Icons and text are always solid.
+    #[serde(deserialize_with = "crate::model::whole")]
     pub opacity: u32,
     /// In 96-DPI units.
+    #[serde(deserialize_with = "crate::model::whole")]
     pub radius: u32,
     /// Of the title.
     pub align: Align,

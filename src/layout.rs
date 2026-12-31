@@ -210,23 +210,30 @@ pub struct Grid {
 }
 
 impl Grid {
-    /// Columns, cell width, cell height.
-    fn metrics(&self) -> (i32, i32, i32) {
+    /// Columns and cell height. The columns share the whole width.
+    fn metrics(&self) -> (i32, i32) {
         // Below small icons there is still room for a name.
-        let w = scale((self.icon + 40).max(72), self.dpi);
-        ((self.width / w).max(1), w.min(self.width.max(1)), scale(self.icon + 44, self.dpi))
+        let least = scale((self.icon + 40).max(72), self.dpi);
+        ((self.width / least).max(1), scale(self.icon + 44, self.dpi))
+    }
+
+    /// The room above the first row.
+    fn above(&self) -> i32 {
+        scale(4, self.dpi)
     }
 
     /// The same items with icons of another size, scrolled so that the first one in view stays.
     pub fn resized(&self, icon: i32) -> Grid {
+        let (cols, h) = self.metrics();
+        let first = (self.scroll / h * cols) as usize;
         let mut g = Grid { icon, scroll: 0, ..*self };
-        g.scroll = g.cell(self.visible().start).y.min(g.max_scroll());
+        g.scroll = (g.cell(first.min(self.count)).y - g.above()).min(g.max_scroll());
         g
     }
 
     /// How far one notch of the wheel scrolls.
     pub fn row(&self) -> i32 {
-        self.metrics().2
+        self.metrics().1
     }
 
     /// Where a turn of the wheel leads, from the goal of the one before, and whether to glide
@@ -236,9 +243,10 @@ impl Grid {
     }
 
     pub fn cell(&self, index: usize) -> Rect {
-        let (cols, w, h) = self.metrics();
-        let i = index as i32;
-        Rect { x: i % cols * w, y: i / cols * h - self.scroll, w, h }
+        let (cols, h) = self.metrics();
+        let (col, row) = (index as i32 % cols, index as i32 / cols);
+        let x = col * self.width / cols;
+        Rect { x, y: self.above() + row * h - self.scroll, w: ((col + 1) * self.width / cols - x).max(1), h }
     }
 
     pub fn hit(&self, x: i32, y: i32) -> Option<usize> {
@@ -250,22 +258,24 @@ impl Grid {
 
     /// Where an item dropped at this point should be inserted, from 0 to `count`.
     pub fn insert_index(&self, x: i32, y: i32) -> usize {
-        let (cols, w, h) = self.metrics();
-        let row = ((y + self.scroll) / h).max(0);
-        let col = ((x + w / 2) / w).clamp(0, cols);
+        let (cols, h) = self.metrics();
+        let row = ((y + self.scroll - self.above()) / h).max(0);
+        // Between which two middles of cells it is.
+        let col = (0..cols).filter(|c| x >= (2 * c + 1) * self.width / (2 * cols)).count() as i32;
         ((row * cols + col) as usize).min(self.count)
     }
 
     pub fn max_scroll(&self) -> i32 {
-        let (cols, _, h) = self.metrics();
+        let (cols, h) = self.metrics();
         let rows = (self.count as i32 + cols - 1) / cols;
-        (rows * h - self.height).max(0)
+        if rows == 0 { 0 } else { (self.above() + rows * h - self.height).max(0) }
     }
 
     pub fn visible(&self) -> Range<usize> {
-        let (cols, _, h) = self.metrics();
-        let first = (self.scroll / h * cols) as usize;
-        let last = ((self.scroll + self.height + h - 1) / h * cols) as usize;
+        let (cols, h) = self.metrics();
+        let scrolled = self.scroll - self.above();
+        let first = (scrolled.max(0) / h * cols) as usize;
+        let last = ((scrolled + self.height + h - 1).max(0) / h * cols) as usize;
         first.min(self.count)..last.min(self.count)
     }
 }
@@ -350,7 +360,7 @@ mod tests {
     #[test]
     fn grid_wraps_and_hits() {
         let g = grid(264, 200, 4, 0);
-        assert_eq!(g.cell(3), Rect { x: 0, y: 92, w: 88, h: 92 });
+        assert_eq!(g.cell(3), Rect { x: 0, y: 96, w: 88, h: 92 });
         assert_eq!(g.hit(10, 100), Some(3));
         assert_eq!(g.hit(200, 100), None);
         assert_eq!(g.hit(-1, 10), None);
@@ -358,17 +368,39 @@ mod tests {
 
     #[test]
     fn grid_narrower_than_one_cell_has_one_column() {
-        assert_eq!(grid(50, 200, 2, 0).cell(1).y, 92);
+        assert_eq!(grid(50, 200, 2, 0).cell(1).y, 96);
     }
 
     #[test]
     fn scrolling_limits_and_visible_range() {
-        let g = grid(88, 92, 10, 92);
-        assert_eq!(g.max_scroll(), 828);
+        let g = grid(88, 92, 10, 96);
+        assert_eq!(g.max_scroll(), 832);
         assert_eq!(g.visible(), 1..2);
         assert_eq!(grid(88, 92, 10, 100).visible(), 1..3);
         assert_eq!(grid(88, 920, 3, 0).max_scroll(), 0);
         assert_eq!(grid(88, 920, 0, 0).visible(), 0..0);
+    }
+
+    #[test]
+    fn columns_share_the_whole_width() {
+        // Three columns of 88 would leave 56 empty at the right.
+        let g = grid(320, 200, 7, 0);
+        let cells: Vec<Rect> = (0..3).map(|i| g.cell(i)).collect();
+        assert_eq!((cells[0].x, cells[2].x + cells[2].w), (0, 320));
+        assert!(cells.windows(2).all(|c| c[0].x + c[0].w == c[1].x && (c[0].w - c[1].w).abs() <= 1));
+        assert_eq!(g.cell(3).x, 0);
+        // Every place in the row belongs to an item, and a drop there goes next to it.
+        assert!((0..320).all(|x| g.hit(x, 50).is_some_and(|i| [i, i + 1].contains(&g.insert_index(x, 50)))));
+    }
+
+    #[test]
+    fn there_is_some_room_above_the_first_row() {
+        let g = grid(264, 92, 30, 0);
+        assert_eq!(g.cell(0).y, 4);
+        assert_eq!(g.hit(10, 2), None);
+        let end = Grid { scroll: g.max_scroll(), ..g };
+        assert_eq!(end.cell(29).y + end.cell(29).h, 92);
+        assert!(end.visible().contains(&29));
     }
 
     #[test]
@@ -391,11 +423,11 @@ mod tests {
     #[test]
     fn cells_follow_the_icon_size() {
         let g = grid(320, 200, 12, 0);
-        assert_eq!(g.resized(96).cell(1), Rect { x: 136, y: 0, w: 136, h: 140 });
-        assert_eq!(g.resized(24).cell(4), Rect { x: 0, y: 68, w: 72, h: 68 });
+        assert_eq!(g.resized(96).cell(1), Rect { x: 160, y: 4, w: 160, h: 140 });
+        assert_eq!(g.resized(24).cell(4), Rect { x: 0, y: 72, w: 80, h: 68 });
         assert_eq!(g.resized(ICON), g);
         // The narrowest fence: the largest icon is in the middle of it.
-        assert_eq!(grid(MIN_W, 92, 2, 0).resized(96).cell(1), Rect { x: 0, y: 140, w: 120, h: 140 });
+        assert_eq!(grid(MIN_W, 92, 2, 0).resized(96).cell(1), Rect { x: 0, y: 144, w: 120, h: 140 });
     }
 
     #[test]

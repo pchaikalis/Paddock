@@ -4,6 +4,7 @@ use super::{Notify, WM_WATCH};
 use std::path::Path;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
 use windows::core::HSTRING;
 
@@ -65,18 +66,44 @@ pub fn verbatim(dir: &str) -> String {
     }
 }
 
+/// A file that is being written changes all the time. Its folder is listed this often at most.
+const WRITES_MS: u64 = if cfg!(test) { 50 } else { 2000 };
+
 /// True when told to stop, false when the folder cannot be watched.
 fn watch(dir: &Path, stop: HANDLE, changed: impl Fn()) -> bool {
     let Ok(dir) = std::path::absolute(dir) else { return false };
-    let dir = verbatim(&dir.to_string_lossy());
+    let dir = HSTRING::from(verbatim(&dir.to_string_lossy()));
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES;
     unsafe {
-        let Ok(change) = FindFirstChangeNotificationW(&HSTRING::from(dir), false, filter) else { return false };
+        let Ok(change) = FindFirstChangeNotificationW(&dir, false, filter) else { return false };
+        let Ok(written) = FindFirstChangeNotificationW(&dir, false, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE) else {
+            let _ = FindCloseChangeNotification(change);
+            return false;
+        };
         changed();
+        // When to report what was written.
+        let mut due = None::<u64>;
         let stopped = loop {
-            let woke = WaitForMultipleObjects(&[stop, change], false, INFINITE);
+            let all = [stop, change, written];
+            let (handles, wait) = match due {
+                None => (&all[..], INFINITE),
+                Some(at) => (&all[..2], at.saturating_sub(GetTickCount64()) as u32),
+            };
+            let woke = WaitForMultipleObjects(handles, false, wait);
             if woke == WAIT_OBJECT_0 {
                 break true;
+            }
+            if woke.0 == WAIT_OBJECT_0.0 + 2 {
+                due = Some(GetTickCount64() + WRITES_MS);
+                continue;
+            }
+            if woke == WAIT_TIMEOUT {
+                due = None;
+                if FindNextChangeNotification(written).is_err() {
+                    break false;
+                }
+                changed();
+                continue;
             }
             // Many changes often come together: wait a little and report them once.
             if WaitForSingleObject(stop, 200) == WAIT_OBJECT_0 {
@@ -88,6 +115,7 @@ fn watch(dir: &Path, stop: HANDLE, changed: impl Fn()) -> bool {
             changed();
         };
         let _ = FindCloseChangeNotification(change);
+        let _ = FindCloseChangeNotification(written);
         stopped
     }
 }
@@ -114,6 +142,26 @@ mod tests {
         assert!(dir.as_os_str().len() > 260);
         assert!(can_watch(&dir));
         assert!(!can_watch(&t.path().join("gone")));
+    }
+
+    #[test]
+    fn reports_that_a_file_was_written() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("tool.exe");
+        std::fs::write(&file, "").unwrap();
+        let stop = unsafe { CreateEventW(None, true, false, None) }.unwrap();
+        let count = Cell::new(0);
+        // The first report says that it is ready. The second must come from the file.
+        let stopped = watch(t.path(), stop, || {
+            count.set(count.get() + 1);
+            if count.get() == 1 {
+                std::fs::write(&file, vec![1; 5000]).unwrap();
+            } else {
+                unsafe { SetEvent(stop) }.unwrap();
+            }
+        });
+        unsafe { CloseHandle(stop) }.unwrap();
+        assert_eq!((stopped, count.get()), (true, 2));
     }
 
     #[test]

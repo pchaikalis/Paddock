@@ -21,6 +21,7 @@ pub enum Layout {
 #[serde(default)]
 pub struct Adjust {
     /// Percent, of the icons too.
+    #[serde(deserialize_with = "crate::model::whole")]
     pub opacity: u32,
     pub corners: i32,
     pub space: i32,

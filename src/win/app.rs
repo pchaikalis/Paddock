@@ -15,9 +15,9 @@ use crate::desktop_state::DesktopState;
 use crate::folders::{self as rules, Fit, FolderSettings, Support, View};
 use crate::items::{MenuMode, MenuResult};
 use crate::layout::{self, Edges, Grid, Monitor, Rect, TITLE_H, Zone, scale};
-use crate::model::{Fence, FenceKind, ItemRef, Placement, Settings};
+use crate::model::{Fence, FenceKind, ItemRef, Placement, Settings, to_front};
 use crate::motion::{DIM_MS, HIDE_MS, Motion, OPEN_MS, SCROLL_MS, WAKE_MS};
-use crate::portal::display_name;
+use crate::portal::{display_name, rewritten};
 use crate::presence::{self, Look, Presence, Rules};
 use crate::shelf::{self, Failed, Shelf};
 use crate::store::{self, Loaded};
@@ -106,6 +106,8 @@ fn message(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
 struct Icon {
     bitmap: Option<Bitmap>,
     used: u64,
+    /// The file was written since. Shown until the new one is here.
+    old: bool,
 }
 
 pub struct App {
@@ -142,6 +144,12 @@ pub struct App {
     icons: HashMap<(String, i32), Icon>,
     /// Icons asked for and not yet here.
     asked: HashSet<(String, i32)>,
+    /// Those of them whose file was written meanwhile.
+    ask_again: HashSet<(String, i32)>,
+    /// How the files in shortcut fences were when last looked at. See `portal::stamp`.
+    stamps: HashMap<String, u64>,
+    /// Until the answer to `check_items` is here.
+    checking: bool,
     /// Ctrl + wheel is turning: sizes only passed through are not worth loading icons for.
     zooming: bool,
     clock: u64,
@@ -229,6 +237,9 @@ pub fn run(first: Option<Action>) -> Result<()> {
             out,
             icons: HashMap::new(),
             asked: HashSet::new(),
+            ask_again: HashSet::new(),
+            stamps: HashMap::new(),
+            checking: false,
             zooming: false,
             clock: 0,
             missing: HashSet::new(),
@@ -1502,7 +1513,19 @@ impl App {
         self.state.hidden = false;
         self.open_window(id);
         self.attach();
+        self.bring_forward(id);
         self.save_soon();
+    }
+
+    /// Shows a fence above the others, also after the next start: the first is on top.
+    fn bring_forward(&mut self, id: u64) {
+        to_front(&mut self.fences, |f| f.id == id);
+        if to_front(&mut self.settings.fences, |f| f.id == id) {
+            self.save_soon();
+        }
+        if let Some(w) = self.win(id) {
+            desktop::raise(w.hwnd, &self.fences.iter().map(|f| f.hwnd).collect::<Vec<_>>());
+        }
     }
 
     fn new_fence(&mut self) {
@@ -1985,14 +2008,31 @@ impl App {
     fn check_missing(&self, only: Option<String>) {
         let targets: Vec<String> = match only {
             Some(t) => vec![t],
-            None => self.settings.fences.iter().flat_map(|f| match &f.kind {
-                FenceKind::Shortcuts { items } => items.iter().map(|i| i.target.clone()).collect(),
-                FenceKind::Portal { .. } => Vec::new(),
-            }).collect(),
+            None => self.settings.items().map(|i| i.target.clone()).collect(),
         };
+        self.check_items(targets);
+    }
+
+    fn check_items(&self, targets: Vec<String>) {
         if !targets.is_empty() {
-            self.out.run(|| Done::Missing { targets: targets.into_iter().map(|t| { let m = worker::is_missing(&t); (t, m) }).collect() });
+            self.out.run(|| Done::Checked { targets: targets.into_iter().map(|t| { let c = worker::check(&t); (t, c) }).collect() });
         }
+    }
+
+    /// The mouse has come to a fence: its files may have changed since. One look at a time, because
+    /// a server that is switched off can take minutes.
+    fn look_again(&mut self, id: u64) {
+        let targets: Vec<String> = self.fence(id).map_or(&[][..], |f| f.kind.items()).iter().map(|i| i.target.clone()).collect();
+        if !targets.is_empty() && !std::mem::replace(&mut self.checking, true) {
+            self.check_items(targets);
+        }
+    }
+
+    /// Its icon is loaded again when it shows next.
+    fn outdate(&mut self, target: &str) {
+        self.icons.iter_mut().filter(|(k, _)| k.0 == target).for_each(|(_, i)| i.old = true);
+        let waiting: Vec<_> = self.asked.iter().filter(|k| k.0 == target).cloned().collect();
+        self.ask_again.extend(waiting);
     }
 
     /// Draws the fence where it is.
@@ -2035,8 +2075,13 @@ impl App {
         let keys: Vec<(String, i32)> = visible.clone().filter_map(|i| Some((self.target(id, i)?, px))).collect();
         let mut wanted = Vec::new();
         for k in &keys {
-            if let Some(icon) = self.icons.get_mut(k) {
+            let found = self.icons.get_mut(k);
+            let old = found.as_ref().is_some_and(|i| i.old);
+            if let Some(icon) = found {
                 icon.used = clock;
+                if old && self.asked.insert(k.clone()) {
+                    wanted.push(k.0.clone());
+                }
             } else if !(self.zooming && self.stand_in(&k.0).is_some()) && self.asked.insert(k.clone()) {
                 wanted.push(k.0.clone());
             }
@@ -2121,16 +2166,30 @@ impl App {
                 // Sizes no fence shows any more only cost memory.
                 let sizes: Vec<i32> = self.fences.iter().filter_map(|w| Some(scale(self.fence(w.id)?.icon, self.dpi(w)))).collect();
                 self.icons.retain(|k, _| k.0 != key.0 || sizes.contains(&k.1));
-                self.icons.insert(key, Icon { bitmap, used: self.clock });
+                let old = self.ask_again.remove(&key);
+                self.icons.insert(key, Icon { bitmap, used: self.clock, old });
                 self.trim_icons();
                 self.redraw_all();
             }
-            Done::Missing { targets } => {
-                for (t, missing) in targets {
+            Done::Checked { targets } => {
+                self.checking = false;
+                let mut changed = false;
+                for (t, c) in targets {
+                    if c.missing {
+                        changed |= self.missing.insert(t);
+                        continue;
+                    }
                     // A file that is back needs its real icon again.
-                    if missing { self.missing.insert(t) } else { self.missing.remove(&t) && { self.icons.retain(|k, _| k.0 != t); true } };
+                    let back = self.missing.remove(&t);
+                    let written = c.stamp != 0 && self.stamps.insert(t.clone(), c.stamp).is_some_and(|s| s != c.stamp);
+                    if back || written {
+                        self.outdate(&t);
+                        changed = true;
+                    }
                 }
-                self.redraw_all();
+                if changed {
+                    self.redraw_all();
+                }
             }
             Done::Listed { fence, generation, result } => self.listed(fence, generation, result),
             Done::Opened { target, ok } => {
@@ -2184,6 +2243,7 @@ impl App {
 
     pub fn mouse_down(&mut self, id: u64, (x, y): (i32, i32)) {
         let Some(zone) = self.zone_at(id, x, y) else { return };
+        self.bring_forward(id);
         let index = self.index_at(id, x, y);
         let is_portal = self.is_portal(id);
         let start = message_cursor();
@@ -2210,6 +2270,7 @@ impl App {
             w.pointer = true;
             fw::track_leave(w.hwnd);
             self.update_presence();
+            self.look_again(id);
         }
         let hover = self.index_at(id, x, y);
         let Some(grid) = self.grid(id) else { return };
@@ -2461,6 +2522,12 @@ impl App {
             return;
         }
         let other = p.dir != p.nav.current();
+        // Often a file was only written, and nothing looks different.
+        let same = !other && !p.waiting && !p.unavailable && result.as_ref().is_ok_and(|now| *now == p.entries);
+        let new_icons: Vec<String> = match &result {
+            Ok(now) if !other => rewritten(&p.entries, now).iter().map(|n| p.dir.join(n).to_string_lossy().into_owned()).collect(),
+            _ => Vec::new(),
+        };
         if other {
             p.dir = p.nav.current().to_path_buf();
         }
@@ -2469,7 +2536,9 @@ impl App {
         p.slow = false;
         p.unavailable = result.is_err();
         p.entries = result.unwrap_or_default();
-        win.hover = None;
+        if !same {
+            win.hover = None;
+        }
         if p.unavailable {
             timer(T_RETRY, 30_000);
         }
@@ -2480,6 +2549,10 @@ impl App {
         if dirty {
             self.folder_changed(id, false);
         }
+        if same {
+            return;
+        }
+        new_icons.iter().for_each(|t| self.outdate(t));
         self.clamp_scroll(id);
         self.redraw(id);
     }

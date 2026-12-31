@@ -301,7 +301,7 @@ pub fn draw(d: &NMCUSTOMDRAW, look: &Look, fonts: &Fonts, dpi: u32, under: Rgb, 
             c.text(fonts.body, &name(h), Rect { x: 0, y: s(74), w: cx, h: s(28) }, pale, DT_CENTER);
         }
         Kind::Choice(_) | Kind::Push => {
-            let (line, inside, ink) = if on { (look.accent, look.accent, look.on_accent) } else { (look.line, if hot || down { look.hot } else { look.card }, ink) };
+            let (line, inside, ink) = if on && off { (look.faint, look.card, look.faint) } else if on { (look.accent, look.accent, look.on_accent) } else { (look.line, if hot || down { look.hot } else { look.card }, ink) };
             c.framed(whole, s(5), s(1), line, inside);
             let own = name(h);
             let label = if let Kind::Choice(l) = kind { l } else { &own };

@@ -12,7 +12,7 @@ use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_FOLDER, WM_S
 use crate::classic_menu;
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
-use crate::folders::Fit;
+use crate::folders::{Fit, FolderSettings};
 use crate::items::{MenuMode, MenuResult};
 use crate::layout::{self, Edges, Grid, Monitor, Rect, TITLE_H, Zone, scale};
 use crate::model::{Fence, FenceKind, ItemRef, Placement, Settings};
@@ -645,6 +645,10 @@ pub fn apply(change: Change) {
         Change::TaskbarCorners(n) => change_taskbar(|t| t.now_mut().corners = n as i32),
         Change::TaskbarSpace(n) => change_taskbar(|t| t.now_mut().space = n as i32),
         Change::TaskbarFull(on) => change_taskbar(|t| t.now_mut().full = on),
+        Change::Folders(on) => change_folders(|f| f.on = on),
+        Change::FolderLook(l) => change_folders(|f| f.look = l),
+        Change::FolderView(v) => change_folders(|f| f.view = v),
+        Change::Tidy | Change::PutBack => {}
     }
     if let Some(v) = with(|a| a.values()) {
         settings_window::show(&v);
@@ -657,6 +661,16 @@ fn change_taskbar(change: impl FnOnce(&mut TaskbarSettings)) {
         a.settings.clamp();
         a.save_now();
         a.update_taskbar();
+    });
+}
+
+fn change_folders(change: impl FnOnce(&mut FolderSettings)) {
+    with(|a| {
+        change(&mut a.settings.folders);
+        a.save_now();
+        // Worth another try: it may have been one odd window.
+        a.folders_supported = true;
+        a.update_folders();
     });
 }
 
@@ -1206,6 +1220,12 @@ impl App {
             layout: s.taskbar.layout,
             adjust: s.taskbar.now(),
             taskbar_supported: self.taskbar_supported,
+            folders: s.folders.on,
+            folder_look: s.folders.look,
+            folder_view: s.folders.view,
+            folders_fit: self.folders_fit(),
+            tidied: false,
+            tidying: false,
         }
     }
 

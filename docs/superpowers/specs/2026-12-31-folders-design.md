@@ -84,7 +84,7 @@ A fifth category, **Folders**, between Taskbar and Fences:
 - "Put back" returns only values that are still the ones Paddock set. A view the user has changed since stays theirs.
 - It stays after Paddock closes, since these are Windows' own settings. The uninstaller puts it back.
 - **Limit:** folders without a saved view keep opening as Windows decides (mostly Details, pictures as large icons) until the button is pressed again after they were opened once. Folders open at that moment may save their old view when they close; the page says to close them first.
-- **Tighter rows:** Windows' "Compact view" works: rows of 21 instead of 28 pixels. A switch for it is proposed as an addition and not built.
+- **Tighter rows:** Windows' "Compact view" works: rows of 21 instead of 28 pixels. Added afterwards as a switch: it changes Windows' own setting, stays at exit, and is undone on uninstall only if Paddock turned it on (`rows_before`).
 
 ## Lightness
 

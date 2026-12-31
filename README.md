@@ -107,6 +107,7 @@ stays the one set in Windows, under Settings > Personalization > Colors.
 | Details, List, Tiles, Large icons | The view for Tidy all folders |
 | Tidy all folders | Gives every folder you have opened before this view. It says how many and asks first. This stays when you close Paddock |
 | Put back | Returns the views you had before. It leaves alone what you changed since. Shown only when there is something to put back |
+| Tighter rows | Less space between files, in every folder window. It is "Compact view" from File Explorer's View menu, and stays when you close Paddock |
 
 Tidy changes only the kind of view and the icon size. Sorting, grouping, columns, the desktop, This PC and the windows
 for opening and saving files stay as they are. Close your folder windows first: one that is open can save its old view again.
@@ -183,7 +184,7 @@ fences and return to the desktop. If one cannot, you are told which, and nothing
 
 This also removes "Start with Windows", the entries in the desktop's right-click menu and, if Paddock
 turned it on, the classic menu (from the next sign-in). The taskbar and folder windows return to normal, and
-folders get their earlier views back. You are asked whether to delete your fences and
+folders get their earlier views back. Tighter rows is turned off if Paddock turned it on. You are asked whether to delete your fences and
 settings as well.
 
 If you use `paddock.exe` without the installer, run `paddock.exe --uninstall` before you delete it. Add

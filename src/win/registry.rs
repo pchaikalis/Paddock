@@ -19,8 +19,9 @@ const CLSIDS: &str = r"Software\Classes\CLSID";
 const DESKTOP_MENU: &str = r"Software\Classes\DesktopBackground\Shell";
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "Paddock";
-const TASKBAR: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+const ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
 const ALIGNMENT: &str = "TaskbarAl";
+const COMPACT: &str = "UseCompactMode";
 const BAGS: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags";
 /// Which folder has which number in `Bags`.
 const PLACES: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\BagMRU";
@@ -168,15 +169,25 @@ fn delete_value(path: &str, name: &str) -> io::Result<()> {
 
 /// Where Windows puts the taskbar buttons: 0 is left, 1 is centered. Often not there.
 pub fn taskbar_alignment() -> Option<u32> {
-    number(TASKBAR, ALIGNMENT)
+    number(ADVANCED, ALIGNMENT)
+}
+
+/// "Compact view" in Explorer's View menu: 1 is on. Often not there.
+pub fn compact_rows() -> Option<u32> {
+    number(ADVANCED, COMPACT)
+}
+
+/// Open folder windows follow at once: Explorer watches this key.
+pub fn set_compact_rows(to: Option<u32>) -> io::Result<()> {
+    set_number(ADVANCED, COMPACT, to)
 }
 
 /// The taskbar follows at once.
 pub fn align_taskbar(what: Alignment) -> io::Result<()> {
     match what {
         Alignment::Leave => return Ok(()),
-        Alignment::Write(v) => set_number(TASKBAR, ALIGNMENT, Some(v))?,
-        Alignment::Remove => set_number(TASKBAR, ALIGNMENT, None)?,
+        Alignment::Write(v) => set_number(ADVANCED, ALIGNMENT, Some(v))?,
+        Alignment::Remove => set_number(ADVANCED, ALIGNMENT, None)?,
     }
     unsafe {
         if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), None) {

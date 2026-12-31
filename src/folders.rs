@@ -1,5 +1,6 @@
 //! Rules for File Explorer's windows: giving all folders the same view, and the way back.
 
+use crate::taskbar::Before;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -35,6 +36,8 @@ pub struct FolderSettings {
     pub view: View,
     /// The backdrop folder windows had before, for as long as some may have ours.
     pub before: Option<i32>,
+    /// What Windows had for the distance between rows before Paddock made them tighter.
+    pub rows_before: Option<Before>,
 }
 
 /// Whether folder windows can have a look now.
@@ -66,6 +69,27 @@ impl Support {
     pub fn is_refused(self) -> bool {
         self == Support::Refused
     }
+}
+
+/// Whether rows are tighter. Windows calls it "Compact view", and it is often not there.
+pub fn is_tight(current: Option<u32>) -> bool {
+    current.is_some_and(|v| v != 0)
+}
+
+/// What to put into the registry, if anything: a value, or none at all. Rows that are tight
+/// already were made so by the user, so nothing is noted for them.
+pub fn switch_rows(current: Option<u32>, on: bool, before: &mut Option<Before>) -> Option<Option<u32>> {
+    if on {
+        return (!is_tight(current)).then(|| {
+            *before = Some(current.map_or(Before::Missing, Before::Value));
+            Some(1)
+        });
+    }
+    let was = before.take();
+    is_tight(current).then_some(match was {
+        Some(Before::Value(v)) => Some(v),
+        _ => None,
+    })
 }
 
 /// How a folder shows its files.
@@ -278,7 +302,7 @@ mod tests {
     #[test]
     fn folders_start_switched_off() {
         let old: crate::model::Settings = serde_json::from_str("{\"version\":1}").unwrap();
-        assert_eq!(old.folders, FolderSettings { on: false, look: FolderLook::Glass, view: View::Details, before: None });
+        assert_eq!(old.folders, FolderSettings { on: false, look: FolderLook::Glass, view: View::Details, before: None, rows_before: None });
     }
 
     #[test]
@@ -464,6 +488,37 @@ mod tests {
         }
         assert!(trouble(false, file, &damaged).contains("nothing was changed"));
         assert!(!trouble(true, file, &damaged).contains("nothing was changed"));
+    }
+
+    #[test]
+    fn tighter_rows_and_back() {
+        // What Windows has, and what it has again afterwards.
+        for (was, back) in [(None, None), (Some(0), Some(0))] {
+            let mut before = None;
+            assert_eq!(switch_rows(was, true, &mut before), Some(Some(1)));
+            // On already: what was there first is still known.
+            assert_eq!(switch_rows(Some(1), true, &mut before), None);
+            assert_eq!(switch_rows(Some(1), false, &mut before), Some(back));
+            assert_eq!(before, None);
+        }
+    }
+
+    #[test]
+    fn rows_the_user_made_tighter_are_not_ours() {
+        let mut before = None;
+        assert_eq!(switch_rows(Some(1), true, &mut before), None);
+        assert_eq!(before, None);
+        // The switch still turns them off.
+        assert_eq!(switch_rows(Some(1), false, &mut before), Some(None));
+    }
+
+    #[test]
+    fn rows_the_user_has_put_back_are_left_alone() {
+        for now in [None, Some(0)] {
+            let mut before = Some(Before::Missing);
+            assert_eq!(switch_rows(now, false, &mut before), None);
+            assert_eq!(before, None);
+        }
     }
 
     #[test]

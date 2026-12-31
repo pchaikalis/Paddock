@@ -5,7 +5,7 @@
 use super::registry;
 use super::worker::{Done, Outbox};
 use crate::layout::Rect;
-use crate::taskbar::{Adjust, Before, Cut, Layout, Part, Shape, cut, during, leave_classic, part_of, sliding};
+use crate::taskbar::{Adjust, Before, Button, Cut, keys, Layout, Part, Shape, cut, during, leave_classic, part_of, sliding};
 use std::cell::Cell;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
@@ -199,7 +199,7 @@ fn show(h: HWND, shapes: &[Shape]) {
             CreateRectRgn(0, 0, r.right - r.left, r.bottom - r.top)
         } else {
             let all = CreateRectRgn(0, 0, 0, 0);
-            for Shape { rect: r, radius } in shapes {
+            for Shape { rect: r, radius, .. } in shapes {
                 // Windows leaves out the last row and column.
                 let one = CreateRoundRectRgn(r.x, r.y, r.x + r.w + 1, r.y + r.h + 1, radius * 2, radius * 2);
                 CombineRgn(Some(all), Some(all), Some(one), RGN_OR);
@@ -298,8 +298,8 @@ impl Reader {
     }
 
     /// The program buttons and the tray of a taskbar at `at`, inside its window.
-    fn buttons(&self, h: HWND, at: &RECT) -> Result<(Vec<Rect>, Vec<Rect>)> {
-        let (mut apps, mut tray) = (Vec::new(), Vec::new());
+    fn buttons(&self, h: HWND, at: &RECT) -> Result<(Vec<Button>, Vec<Button>)> {
+        let (mut ids, mut found_at) = (Vec::new(), Vec::new());
         unsafe {
             let found = self.ui.ElementFromHandle(h)?.FindAllBuildCache(TreeScope_Descendants, &self.all, &self.fields)?;
             for i in 0..found.Length()? {
@@ -307,15 +307,16 @@ impl Reader {
                 let r = e.CachedBoundingRectangle()?;
                 let id = String::from_utf16_lossy(&e.CachedAutomationId()?);
                 let class = String::from_utf16_lossy(&e.CachedClassName()?);
-                let list = match part_of(e.CachedControlType()? == UIA_ButtonControlTypeId, &id, &class) {
-                    Some(Part::Program) => &mut apps,
-                    Some(Part::Tray) => &mut tray,
-                    None => continue,
-                };
+                let Some(part) = part_of(e.CachedControlType()? == UIA_ButtonControlTypeId, &id, &class) else { continue };
                 if r.right > r.left {
-                    list.push(Rect { x: r.left - at.left, y: r.top - at.top, w: r.right - r.left, h: r.bottom - r.top });
+                    ids.push(id);
+                    found_at.push((part, Rect { x: r.left - at.left, y: r.top - at.top, w: r.right - r.left, h: r.bottom - r.top }));
                 }
             }
+        }
+        let (mut apps, mut tray) = (Vec::new(), Vec::new());
+        for ((part, rect), key) in found_at.into_iter().zip(keys(&ids)) {
+            if part == Part::Program { &mut apps } else { &mut tray }.push(Button { rect, key });
         }
         Ok((apps, tray))
     }

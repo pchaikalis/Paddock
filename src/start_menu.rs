@@ -82,11 +82,13 @@ pub fn panel_of(search: Rect, field: Option<Rect>, work: Rect, dpi: u32) -> Opti
 }
 
 /// The drawing, the box its part is in, and where its window goes: the panel covers what is inside.
-pub fn drawing_of(theme: Theme, panel: Rect, work: Rect, accent: [u8; 3], dpi: u32) -> (Drawing, Rect, Rect) {
+/// `look` has no parts yet.
+pub fn drawing_of(look: Drawing, panel: Rect, work: Rect) -> (Drawing, Rect, Rect) {
+    let (theme, dpi) = (look.theme, look.dpi);
     let line = line_width(theme, dpi);
     let all = Rect { x: panel.x - line, y: panel.y - line, w: panel.w + 2 * line, h: panel.h + 2 * line };
     let part = Shape { rect: Rect { x: 0, y: 0, ..all }, radius: scale(RADIUS, dpi) + line, key: 0 };
-    (Drawing { theme, parts: vec![part], accent, dpi }, all, room(theme, all, work, dpi))
+    (Drawing { parts: vec![part], ..look }, all, room(theme, all, work, dpi))
 }
 
 /// Start is made of two windows. The one for the search is there all the time it is open, also
@@ -228,17 +230,38 @@ mod tests {
         assert_eq!(panel(Some(Rect { w: 0, h: 0, ..field })), None);
     }
 
+    fn look(theme: Theme, dpi: u32) -> Drawing {
+        Drawing { theme, parts: Vec::new(), accent: [1, 2, 3], dpi, dark: true, darkness: 100, turn: 0.0 }
+    }
+
+    #[test]
+    fn dark_and_liquid_have_their_line_outside_too() {
+        let (d, all, at) = drawing_of(look(Theme::Dark, 96), PANEL, WORK);
+        assert_eq!((all, at), (Rect { x: 542, y: 153, w: 836, h: 868 }, all));
+        assert_eq!(d.parts, [Shape { rect: Rect { x: 0, y: 0, ..all }, radius: 9, key: 0 }]);
+        let middle = |d: &Drawing, all: Rect| {
+            let mut pixels = vec![0; (all.w * all.h * 4) as usize];
+            crate::taskbar_theme::paint(d, all, all, &mut pixels);
+            pixels[((400 * all.w + 400) * 4 + 3) as usize]
+        };
+        // Black lies behind all of Start, but glass has no sheen there.
+        assert_eq!(middle(&d, all), 255);
+        let (d, all, _) = drawing_of(look(Theme::Liquid, 96), PANEL, WORK);
+        assert_eq!((all, d.parts[0].radius), (Rect { x: 541, y: 152, w: 838, h: 870 }, 10));
+        assert_eq!(middle(&d, all), 0);
+    }
+
     #[test]
     fn the_line_is_right_outside_the_panel() {
-        let (d, all, at) = drawing_of(Theme::Outline, PANEL, WORK, [1, 2, 3], 96);
+        let (d, all, at) = drawing_of(look(Theme::Outline, 96), PANEL, WORK);
         assert_eq!((all, at), (Rect { x: 541, y: 152, w: 838, h: 870 }, all));
         assert_eq!(d.parts, [Shape { rect: Rect { x: 0, y: 0, w: 838, h: 870 }, radius: 10, key: 0 }]);
-        let (d, all, _) = drawing_of(Theme::Outline, PANEL, WORK, [1, 2, 3], 120);
+        let (d, all, _) = drawing_of(look(Theme::Outline, 120), PANEL, WORK);
         assert_eq!((all.x, all.w, d.parts[0].radius), (540, 840, 13));
-        let (d, all, _) = drawing_of(Theme::Frosted, PANEL, WORK, [1, 2, 3], 96);
+        let (d, all, _) = drawing_of(look(Theme::Frosted, 96), PANEL, WORK);
         assert_eq!((all.x, all.w, d.parts[0].radius), (542, 836, 9));
         // Its pixels: the line is 2 wide, and nothing is where the panel is.
-        let (d, all, at) = drawing_of(Theme::Outline, PANEL, WORK, [1, 2, 3], 96);
+        let (d, all, at) = drawing_of(look(Theme::Outline, 96), PANEL, WORK);
         let mut pixels = vec![0; (at.w * at.h * 4) as usize];
         crate::taskbar_theme::paint(&d, all, at, &mut pixels);
         let row = |x: i32| pixels[((400 * at.w + x) * 4 + 3) as usize];
@@ -247,7 +270,7 @@ mod tests {
 
     #[test]
     fn nothing_reaches_over_the_taskbar() {
-        let (_, all, at) = drawing_of(Theme::Floating, PANEL, WORK, [0; 3], 96);
+        let (_, all, at) = drawing_of(look(Theme::Floating, 96), PANEL, WORK);
         assert_eq!((at.y + at.h, at.x < all.x, at.y < all.y), (1032, true, true));
     }
 

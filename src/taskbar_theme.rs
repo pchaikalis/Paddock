@@ -11,6 +11,18 @@ const DROP: i32 = 3;
 /// Of the shadow where it is strongest, and of the light edge, of 255.
 const SHADOW: f32 = 110.0;
 const EDGE: f32 = 70.0;
+/// Of Dark's white line.
+const DARK_LINE: f32 = 0.16;
+/// Liquid: how far inside the edge it fades into the glass, and how wide the bright edge is, in
+/// 96-DPI units; where the light comes from, in radians; the sheen at the top of a part.
+const RIM: i32 = 8;
+const BRIGHT: f32 = 1.2;
+const LIGHT: f32 = -2.2;
+const SHEEN: f32 = 0.05;
+/// How far a part reaches past an edge of the screen: more than the rim.
+const PAST: i32 = 12;
+/// Windows rounds a blurred window by this at most.
+const BLUR_RADIUS: i32 = 8;
 
 /// What the window over one taskbar shows, in pixels inside the taskbar.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,6 +31,12 @@ pub struct Drawing {
     pub parts: Vec<Shape>,
     pub accent: [u8; 3],
     pub dpi: u32,
+    /// Windows is in dark mode.
+    pub dark: bool,
+    /// Of the black in Dark, in percent.
+    pub darkness: u32,
+    /// Of Liquid's light, in radians. 0 is at rest.
+    pub turn: f32,
 }
 
 /// Where that window goes on the screen: over the taskbar, larger by the shadow, but only on its monitor.
@@ -38,13 +56,49 @@ pub fn parts_or_whole(shapes: &[Shape], bar: Rect) -> Vec<Shape> {
     if shapes.is_empty() { vec![Shape { rect: Rect { x: 0, y: 0, ..bar }, radius: 0, key: 0 }] } else { shapes.to_vec() }
 }
 
+/// Parts at an edge of the screen reach past it, so that no line shows there. For Dark and Liquid.
+pub fn beyond(theme: Theme, parts: &[Shape], bar: Rect, screen: Rect, dpi: u32) -> Vec<Shape> {
+    if !matches!(theme, Theme::Dark | Theme::Liquid) {
+        return parts.to_vec();
+    }
+    let by = |at_edge: bool| if at_edge { scale(PAST, dpi) } else { 0 };
+    let moved = |p: &Shape| {
+        let r = p.rect;
+        let left = by(r.x <= 0 && bar.x <= screen.x);
+        let top = by(r.y <= 0 && bar.y <= screen.y);
+        let right = by(r.x + r.w >= bar.w && bar.x + bar.w >= screen.x + screen.w);
+        let bottom = by(r.y + r.h >= bar.h && bar.y + bar.h >= screen.y + screen.h);
+        Shape { rect: Rect { x: r.x - left, y: r.y - top, w: r.w + left + right, h: r.h + top + bottom }, ..*p }
+    };
+    parts.iter().map(moved).collect()
+}
+
+/// How much smaller a blurred window has to be, whose corners Windows rounds by 8 at most.
+pub fn blur_inset(radius: i32, dpi: u32) -> i32 {
+    (0.293 * (radius - scale(BLUR_RADIUS, dpi)) as f64).ceil().max(0.0) as i32
+}
+
 /// From the edge of a part to a point: negative inside.
 fn distance(r: &Rect, radius: f32, x: f32, y: f32) -> f32 {
+    distance_and_normal(r, radius, x, y).0
+}
+
+/// The normal points outward.
+fn distance_and_normal(r: &Rect, radius: f32, x: f32, y: f32) -> (f32, (f32, f32)) {
     let (hw, hh) = (r.w as f32 / 2.0, r.h as f32 / 2.0);
     let radius = radius.min(hw).min(hh);
-    let qx = (x - r.x as f32 - hw).abs() - hw + radius;
-    let qy = (y - r.y as f32 - hh).abs() - hh + radius;
-    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
+    let (cx, cy) = (x - r.x as f32 - hw, y - r.y as f32 - hh);
+    let qx = cx.abs() - hw + radius;
+    let qy = cy.abs() - hh + radius;
+    let corner = qx.max(0.0).hypot(qy.max(0.0));
+    let normal = if qx > 0.0 && qy > 0.0 {
+        (qx / corner * cx.signum(), qy / corner * cy.signum())
+    } else if qx > qy {
+        (cx.signum(), 0.0)
+    } else {
+        (0.0, cy.signum())
+    };
+    (corner + qx.max(qy).min(0.0) - radius, normal)
 }
 
 /// Which part of a pixel is inside, at this distance.
@@ -73,15 +127,68 @@ impl Sheet<'_> {
             }
         }
     }
+
+    /// Puts whole pixels into `area`, one color from `same.0` to `same.1` in each row. Where parts
+    /// lie over each other, as while buttons move, the one with more alpha stays.
+    fn lay(&mut self, area: Rect, same: (i32, i32), color: impl Fn(f32, f32) -> [u8; 4]) {
+        let (left, right) = (area.x.max(0), (area.x + area.w).min(self.w));
+        if left >= right {
+            return;
+        }
+        let (from, to) = (same.0.clamp(left, right), same.1.clamp(left, right));
+        for y in area.y.max(0)..(area.y + area.h).min(self.h) {
+            let start = (y * self.w * 4) as usize;
+            let row = &mut self.pixels[start..start + (self.w * 4) as usize];
+            let mut put = |from: i32, to: i32, c: [u8; 4]| {
+                // Most of Start's picture is empty.
+                if c[3] > 0 {
+                    row[from as usize * 4..to as usize * 4].as_chunks_mut::<4>().0.iter_mut().filter(|px| px[3] < c[3]).for_each(|px| *px = c);
+                }
+            };
+            for x in (left..from).chain(to..right) {
+                put(x, x + 1, color(x as f32 + 0.5, y as f32 + 0.5));
+            }
+            if from < to {
+                put(from, to, color((same.0 + same.1) as f32 / 2.0, y as f32 + 0.5));
+            }
+        }
+    }
 }
 
-/// Of the line or the light edge, inside the edge of a part.
+/// White over black, each from 0 to 1, on a pixel of which `cover` is inside.
+fn white_on_black(white: f32, black: f32, cover: f32) -> [u8; 4] {
+    let byte = |v: f32| (v * cover * 255.0).round() as u8;
+    let c = byte(white);
+    [c, c, c, byte(white + black * (1.0 - white))]
+}
+
+/// Of the line or the light edge, inside the edge of a part. Liquid's is only room for its edge
+/// outside Start's panel.
 pub fn line_width(theme: Theme, dpi: u32) -> i32 {
     match theme {
-        // Dark and Liquid are not drawn yet.
-        Theme::Plain | Theme::Dark | Theme::Liquid => 0,
-        Theme::Outline => scale(2, dpi),
-        Theme::Floating | Theme::Frosted => scale(1, dpi),
+        Theme::Plain => 0,
+        Theme::Outline | Theme::Liquid => scale(2, dpi),
+        Theme::Floating | Theme::Frosted | Theme::Dark => scale(1, dpi),
+    }
+}
+
+/// The color of Liquid's glass at a point of this part: bright where the edge faces the light,
+/// and a little where it faces away.
+fn glass(d: &Drawing, r: Rect, radius: i32, sheen: f32) -> impl Fn(f32, f32) -> [u8; 4] + use<> {
+    let (rim, bright) = (scale(RIM, d.dpi) as f32, BRIGHT * d.dpi as f32 / 96.0);
+    let (ly, lx) = (LIGHT + d.turn).sin_cos();
+    let shade = if d.dark { 0.16 } else { 0.10 };
+    move |x, y| {
+        let (far, (nx, ny)) = distance_and_normal(&r, radius as f32, x, y);
+        let cover = inside(far);
+        let dot = nx * lx + ny * ly;
+        let glint = dot.max(0.0).powi(3) + 0.55 * (-dot).max(0.0).powi(3);
+        let t = (1.0 + far / rim).clamp(0.0, 1.0);
+        let edge = cover - inside(far + bright);
+        let sheen = sheen * (1.0 - (y - r.y as f32) / r.h as f32);
+        let white = (edge * (0.18 + 0.7 * glint) + 0.22 * t.powi(3) * glint + sheen).min(1.0);
+        let black = t * t * shade * (1.0 - 1.2 * dot.abs()).max(0.0);
+        white_on_black(white, black, cover)
     }
 }
 
@@ -103,7 +210,29 @@ pub fn paint(d: &Drawing, bar: Rect, at: Rect, pixels: &mut [u8]) {
     }
     let width = line_width(d.theme, d.dpi);
     let (color, strength) = match d.theme {
-        Theme::Plain | Theme::Dark | Theme::Liquid => return,
+        Theme::Plain => return,
+        Theme::Dark => {
+            let black = d.darkness as f32 / 100.0;
+            for p in &d.parts {
+                let (r, radius) = (moved(p), p.radius);
+                sheet.lay(r, straight(r, radius.max(width)), |x, y| {
+                    let far = distance(&r, radius as f32, x, y);
+                    let cover = inside(far);
+                    white_on_black(DARK_LINE * (cover - inside(far + width as f32)), black, cover)
+                });
+            }
+            return;
+        }
+        Theme::Liquid => {
+            for p in &d.parts {
+                let (r, radius) = (moved(p), p.radius);
+                // A round part over all of it is only Start's: the taskbar's have a margin. Its panel
+                // covers the middle, so no sheen is needed there.
+                let sheen = if radius > 0 && (r.w, r.h) == (bar.w, bar.h) { 0.0 } else { SHEEN };
+                sheet.lay(r, straight(r, radius.max(s(RIM))), glass(d, r, radius, sheen));
+            }
+            return;
+        }
         Theme::Outline => (d.accent, 255.0),
         Theme::Floating | Theme::Frosted => ([255; 3], EDGE),
     };
@@ -232,7 +361,7 @@ mod tests {
     const ACCENT: [u8; 3] = [200, 100, 50];
 
     fn drawing(theme: Theme, radius: i32) -> Drawing {
-        Drawing { theme, parts: vec![Shape { rect: Rect { x: 10, y: 2, w: 100, h: 44 }, radius, key: 0 }], accent: ACCENT, dpi: 96 }
+        Drawing { theme, parts: vec![Shape { rect: Rect { x: 10, y: 2, w: 100, h: 44 }, radius, key: 0 }], accent: ACCENT, dpi: 96, dark: true, darkness: 30, turn: 0.0 }
     }
 
     /// The pixels, by their place on the taskbar.
@@ -289,16 +418,91 @@ mod tests {
                 assert!(p[..3].iter().all(|c| *c <= p[3]), "{theme:?} {x} {y} {p:?}");
             }
         }
+        for theme in [Theme::Dark, Theme::Liquid] {
+            for (dark, turn) in [(true, 0.0), (true, 1.0), (false, 0.0), (false, 1.0)] {
+                let at = painted(&Drawing { dark, turn, ..drawing(theme, 8) }, BAR);
+                for (x, y) in (0..BAR.w).flat_map(|x| (0..BAR.h).map(move |y| (x, y))) {
+                    let p = at(x, y);
+                    assert!(p[..3].iter().all(|c| *c <= p[3]), "{theme:?} {dark} {turn} {x} {y} {p:?}");
+                }
+            }
+        }
     }
 
     #[test]
     fn a_long_part_looks_as_if_every_pixel_was_computed() {
         // The straight stretch is copied: the first pixels after it must not differ from the last in it.
-        let at = painted(&drawing(Theme::Floating, 8), BAR);
-        for y in 0..BAR.h {
-            assert_eq!(at(60, y), at(19, y), "{y}");
-            assert_eq!(at(60, y), at(100, y), "{y}");
+        for theme in [Theme::Floating, Theme::Liquid] {
+            let at = painted(&drawing(theme, 8), BAR);
+            for y in 0..BAR.h {
+                assert_eq!(at(60, y), at(19, y), "{theme:?} {y}");
+                assert_eq!(at(60, y), at(100, y), "{theme:?} {y}");
+                // These two are right beside it.
+                assert_eq!([at(18, y), at(101, y)], [at(60, y); 2], "{theme:?} {y}");
+            }
         }
+    }
+
+    #[test]
+    fn dark_covers_its_part_and_nothing_else() {
+        let at = painted(&drawing(Theme::Dark, 0), BAR);
+        assert!(at(60, 24)[..3] == [0; 3] && (76..=77).contains(&at(60, 24)[3]), "{:?}", at(60, 24));
+        assert_eq!(at(9, 24), [0; 4]);
+        assert!(at(60, 2)[0] > at(60, 24)[0] && at(60, 2)[3] > at(60, 24)[3]);
+        let alpha = |darkness| painted(&Drawing { darkness, ..drawing(Theme::Dark, 0) }, BAR)(60, 24)[3];
+        assert_eq!([0, 60, 100].map(alpha), [0, 153, 255]);
+        // Behind a see-through Start nothing may show through, also not at the line.
+        assert_eq!(painted(&Drawing { darkness: 100, ..drawing(Theme::Dark, 0) }, BAR)(60, 2)[3], 255);
+    }
+
+    #[test]
+    fn parts_that_lie_over_each_other_are_not_darker() {
+        // While buttons move, the old and the new shapes show together.
+        let mut d = drawing(Theme::Dark, 0);
+        d.parts.push(Shape { rect: Rect { x: 50, y: 2, w: 100, h: 44 }, radius: 20, key: 0 });
+        let at = painted(&d, BAR);
+        assert_eq!([at(80, 24), at(130, 24)], [at(30, 24); 2]);
+        // The corner of the second is empty, and the first shows there.
+        assert_eq!(at(51, 4), at(30, 4));
+    }
+
+    #[test]
+    fn the_light_comes_from_the_upper_left() {
+        let at = painted(&drawing(Theme::Liquid, 20), BAR);
+        let (top, bottom, middle) = (at(60, 2), at(60, 45), at(60, 24));
+        assert!(top[3] > bottom[3] && bottom[3] > middle[3], "{top:?} {bottom:?} {middle:?}");
+        assert!(at(10, 24)[0] > at(109, 24)[0]);
+    }
+
+    #[test]
+    fn half_a_turn_moves_the_light_to_the_other_side() {
+        let at = painted(&Drawing { turn: std::f32::consts::PI, ..drawing(Theme::Liquid, 20) }, BAR);
+        assert!(at(60, 45)[0] > at(60, 2)[0]);
+    }
+
+    #[test]
+    fn light_mode_has_a_fainter_shade() {
+        let sum = |dark| {
+            let at = painted(&Drawing { dark, ..drawing(Theme::Liquid, 20) }, BAR);
+            (0..BAR.w).flat_map(|x| (0..BAR.h).map(move |y| (x, y))).map(|(x, y)| at(x, y)[3] as u32).sum::<u32>()
+        };
+        assert!(sum(false) < sum(true));
+    }
+
+    #[test]
+    fn nothing_is_drawn_at_the_edge_of_the_screen() {
+        let (bar, screen) = (Rect { x: 0, y: 1032, w: 1920, h: 48 }, Rect { x: 0, y: 0, w: 1920, h: 1080 });
+        let whole = parts_or_whole(&[], bar);
+        assert_eq!(beyond(Theme::Liquid, &whole, bar, screen, 96)[0].rect, Rect { x: -12, y: 0, w: 1944, h: 60 });
+        assert_eq!(beyond(Theme::Outline, &whole, bar, screen, 96), whole);
+        let dock = drawing(Theme::Dark, 14).parts;
+        assert_eq!(beyond(Theme::Dark, &dock, bar, screen, 96), dock);
+    }
+
+    #[test]
+    fn blur_fits_into_round_corners() {
+        assert_eq!([0, 8, 14, 20].map(|r| blur_inset(r, 96)), [0, 0, 2, 4]);
+        assert_eq!(blur_inset(25, 120), 5);
     }
 
     #[test]

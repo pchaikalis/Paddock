@@ -230,7 +230,7 @@ impl Over {
             self.hide();
             return;
         };
-        let drawing = Drawing { theme: style.theme, parts: parts_or_whole(shapes, at), accent: style.accent, dpi };
+        let drawing = Drawing { theme: style.theme, parts: parts_or_whole(shapes, at), accent: style.accent, dpi, dark: style.dark, darkness: 30, turn: 0.0 };
         if self.drawn.as_ref().is_some_and(|d| d.0 == drawing && d.1 == at) {
             return;
         }

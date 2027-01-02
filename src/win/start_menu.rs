@@ -254,6 +254,11 @@ impl Finder {
 
 // ---- The thread ----
 
+/// What to draw, still without its part.
+fn look_of(style: &Style, dpi: u32) -> Drawing {
+    Drawing { theme: style.theme, parts: Vec::new(), accent: style.accent, dpi, dark: style.dark, darkness: 30, turn: 0.0 }
+}
+
 /// While the panel is not where it is expected, it is looked for this often, for so long.
 const AGAIN_MS: u64 = 50;
 const GIVE_UP_MS: u64 = 1000;
@@ -413,7 +418,7 @@ impl Stage {
         if cloaked(search) {
             return false;
         }
-        let (drawing, all, at) = drawing_of(self.style.theme, panel, work, self.style.accent, dpi);
+        let (drawing, all, at) = drawing_of(look_of(&self.style, dpi), panel, work);
         if self.drawn.as_ref().is_some_and(|d| d.0 == drawing && d.1 == at) {
             return true;
         }
@@ -707,7 +712,7 @@ mod tests {
         let all = shown();
         let front = program_of(unsafe { GetForegroundWindow() });
         let (panel, work, dpi) = Finder::default().panel(search, Some(host(Which::Start))).expect("no panel");
-        let at = drawing_of(Theme::Outline, panel, work, STYLE.accent, dpi).2;
+        let at = drawing_of(look_of(&STYLE, dpi), panel, work).2;
         let places: Vec<_> = all.iter().map(|h| rect(place(*h))).collect();
         press(100);
         let left = shown().len();

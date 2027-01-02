@@ -252,7 +252,8 @@ the mouse moves for 4 s: 47 ms with Plain, 78 ms with Frosted and fading.
 | 25, Start's programs ended | Pass: Frosted is back in the new ones |
 | 25, undoing | Pass on switching to Plain, on exit, and after a forced end with a Frosted Start open: solid again at the next start |
 | 25, the page | Pass at 100 % and 125 %, in light and dark |
-| Not checked | Windows + S with the finished app, quick presses that end with Start open, high contrast, exit while a Frosted Start is open (only a window test with the real Start), other versions of Windows 11 |
+| 25, again after the review, 2 January 2027 | Pass with Outline and Frosted on one monitor at 125 %: opening, typing at once, back from the results, seven presses (Start open at the end) and six (closed), Esc. Updated with the installer: fences and settings are the same |
+| Not checked | Windows + S with the finished app, high contrast, exit while a Frosted Start is open (only a window test with the real Start), other versions of Windows 11 |
 
 Private memory without fences: 1.98 MB without a theme; with one 2.0 MB until Start is opened, then 3.4 to 3.5 MB. The reason is
 UI Automation, through which Paddock asks Start where its panel is; Windows does not give that memory back. The limit in the

@@ -235,6 +235,12 @@ pub fn slider(h: HWND, name: &str, r: Rect, id: i32, (min, max): (u32, u32), pag
     Ok(c)
 }
 
+/// For a slider whose knob has moved, also by hand: Windows paints only the place of its own knob,
+/// which is narrower than ours.
+pub fn repaint(slider: HWND) {
+    let _ = unsafe { InvalidateRect(Some(slider), None, true) };
+}
+
 pub fn set_range(h: HWND, id: i32, (min, max): (u32, u32)) {
     if let Ok(c) = unsafe { GetDlgItem(Some(h), id) } {
         unsafe {
@@ -243,10 +249,10 @@ pub fn set_range(h: HWND, id: i32, (min, max): (u32, u32)) {
                 return;
             }
             SendMessageW(c, TBM_SETRANGEMIN, Some(WPARAM(0)), Some(LPARAM(min as isize)));
-            // Only with a redraw does the thumb move, and then a part of the old one stays.
+            // Only with a redraw does the thumb move.
             SendMessageW(c, TBM_SETRANGEMAX, Some(WPARAM(1)), Some(LPARAM(max as isize)));
-            let _ = InvalidateRect(Some(c), None, true);
         }
+        repaint(c);
     }
 }
 
@@ -260,6 +266,7 @@ pub fn set_position(h: HWND, id: i32, value: u32) {
         && let Ok(c) = unsafe { GetDlgItem(Some(h), id) }
     {
         unsafe { SendMessageW(c, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(value as isize))) };
+        repaint(c);
     }
 }
 
@@ -492,6 +499,87 @@ mod tests {
                 }
                 assert!(contrast(l.on_accent, l.accent) >= 4.5);
             }
+        }
+    }
+
+    unsafe extern "system" fn around_a_slider(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_NOTIFY if (*(lp.0 as *const NMHDR)).code == NM_CUSTOMDRAW => {
+                    draw(&*(lp.0 as *const NMCUSTOMDRAW), &Look::of(true, [255, 240, 0]), &Fonts::new(96), 96, [0; 3], Kind::Slider)
+                }
+                // As Paddock's windows do.
+                WM_HSCROLL => {
+                    repaint(HWND(lp.0 as *mut _));
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(h, msg, wp, lp),
+            }
+        }
+    }
+
+    /// What a slider at 14 of 20 shows after this, and what it shows when all of it is painted again.
+    /// Its window is on the screen, but cannot be seen or clicked: Windows paints no hidden one.
+    fn slider_after(act: impl Fn(HWND, HWND)) -> [Vec<u8>; 2] {
+        unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_BAR_CLASSES }).unwrap();
+            let inst = GetModuleHandleW(None).unwrap();
+            // The second test finds it registered.
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(around_a_slider), hInstance: inst.into(), lpszClassName: w!("PaddockSliderTest"), ..Default::default() });
+            let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let h = CreateWindowExW(ex, w!("PaddockSliderTest"), None, WS_POPUP, 0, 0, 200, 30, None, None, Some(inst.into()), None).unwrap();
+            SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA).unwrap();
+            let c = slider(h, "Corners", Rect { x: 0, y: 0, w: 200, h: 30 }, 7, (0, 20), 4).unwrap();
+            set_position(h, 7, 14);
+            let _ = ShowWindow(h, SW_SHOWNA);
+            let shown = || {
+                let _ = UpdateWindow(c);
+                let mut l = Layer::new(200, 30).unwrap();
+                let dc = GetDC(Some(c));
+                BitBlt(l.dc, 0, 0, 200, 30, Some(dc), 0, 0, SRCCOPY).unwrap();
+                ReleaseDC(Some(c), dc);
+                l.pixels().to_vec()
+            };
+            let whole = || {
+                let _ = InvalidateRect(Some(c), None, true);
+                shown()
+            };
+            let before = whole();
+            act(h, c);
+            let after = shown();
+            let right = whole();
+            assert!(before != right && before.iter().any(|v| *v > 0), "the knob has to move");
+            DestroyWindow(h).unwrap();
+            [after, right]
+        }
+    }
+
+    #[test]
+    fn a_slider_that_changed_leaves_nothing_of_its_old_knob() {
+        let changes: [fn(HWND, HWND); 3] = [|h, _| set_position(h, 7, 20), |h, _| set_position(h, 7, 2), |h, _| set_range(h, 7, (0, 40))];
+        for (i, change) in changes.into_iter().enumerate() {
+            let [after, right] = slider_after(change);
+            assert!(after == right, "{i}");
+        }
+    }
+
+    #[test]
+    fn a_slider_moved_by_hand_leaves_nothing_of_its_old_knob() {
+        let key: fn(HWND, HWND) = |_, c| unsafe {
+            SendMessageW(c, WM_KEYDOWN, Some(WPARAM(0x27)), None);
+        };
+        let drag: fn(HWND, HWND) = |_, c| unsafe {
+            let mut t = RECT::default();
+            SendMessageW(c, TBM_GETTHUMBRECT, None, Some(LPARAM(&mut t as *mut _ as isize)));
+            let at = |x: i32| Some(LPARAM((15 << 16 | x) as isize));
+            let x = (t.left + t.right) / 2;
+            SendMessageW(c, WM_LBUTTONDOWN, Some(WPARAM(1)), at(x));
+            SendMessageW(c, WM_MOUSEMOVE, Some(WPARAM(1)), at(x - 40));
+            SendMessageW(c, WM_LBUTTONUP, None, at(x - 40));
+        };
+        for (i, by_hand) in [key, drag].into_iter().enumerate() {
+            let [after, right] = slider_after(by_hand);
+            assert!(after == right, "{i}");
         }
     }
 }

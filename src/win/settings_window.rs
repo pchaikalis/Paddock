@@ -819,7 +819,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 return LRESULT(0);
             }
             WM_HSCROLL => {
-                slid(h, GetDlgCtrlID(HWND(lp.0 as *mut _)));
+                let c = HWND(lp.0 as *mut _);
+                ui::repaint(c);
+                slid(h, GetDlgCtrlID(c));
                 return LRESULT(0);
             }
             WM_NOTIFY if (*(lp.0 as *const NMHDR)).code == NM_CUSTOMDRAW => return draw(h, &*(lp.0 as *const NMCUSTOMDRAW)),

@@ -312,10 +312,11 @@ Windows 11 build 26300, two monitors, both at 100 %, 3440 and 2560 wide, 50 Hz. 
 | 26, Start | Pass with both: the panel, the results of typing, and closing while the light runs, after which Start is solid. The light runs once, from 0.24 to 0.6 s after the key |
 | 26, Start with a phone linked | Failed at first, in 1.1.1 too, with every theme: none while the phone's panel was open, and the right edge 30 pixels too far left while it was hidden. Pass after a fix: the theme is around both panels and follows when the phone's panel opens or closes. Start is solid meanwhile, and the theme is back after about 0.3 s |
 | 26, the two tests with the real Start that are ignored by default | Pass with the phone's panel open and hidden |
-| Undoing | Windows' settings and both taskbars were as before after each check |
+| Undoing | Windows' settings and both taskbars were as before after each check, with one exception: since the check switched high contrast on and off, Windows remembers "High Contrast Black" as its contrast theme, where nothing was set before. High contrast itself is off |
 | Not checked | 125 % with the two themes, and the phone's panel at 125 %; the uninstaller in Windows Sandbox with Dark; a taskbar that hides itself or is at another edge; the settings pages in light mode, and Tab through them; Dark on Start in light mode, and Liquid in light mode other than with Dock; going back from the search results while the light runs; turning a page off while Dark is on; ending by force while Start is open; a browser or game in full screen; other versions of Windows 11 |
 
-Measured without fences, with Dock. Processor time is for a program that opens and closes, both taskbars together:
+Measured without fences, with Dock. The program is 1,389,056 bytes, about 1.4 MB. A movement is one program that opens or closes, and its
+processor time is for both taskbars together:
 
 | | Plain | Frosted | Dark | Liquid |
 |---|---|---|---|---|
@@ -324,7 +325,11 @@ Measured without fences, with Dock. Processor time is for a program that opens a
 | Processor time of a movement | 72 ms | 129 ms | 107 ms | 127 ms |
 | Processor time of opening Start | | 18 ms | 10 ms | 45 ms |
 
-At rest, in 15 s: 109 ms with Liquid and 47 ms with Plain. It is not 0 because the taskbar itself changed meanwhile. After Start was
+**The limit for a movement is missed:** Liquid takes about 64 ms for each monitor, and the design allows 50. 36 of them are also needed with
+Plain, and Frosted takes about as much as Liquid.
+
+At rest, in 5 s each, in two turns: 63 and 63 ms with Plain, 109 and 32 ms with Liquid, and 32 ms with Frosted (one turn). That is no
+measurable difference between a theme and none. After Start was
 opened: 3.3 to 3.5 MB. With a phone linked, 60 to 190 ms in 5 s while Start is open, and none in 4 s once it is closed.
 
 ### Installer

@@ -184,9 +184,11 @@ is read as Plain, so this does not happen again.
 - More than that is reported to the user before anything is merged.
 - **Start with a phone linked** is looked at 5 times a second while it is open, see [Start menu themes](2026-12-31-start-menu-design.md).
 
-**Measured** on 2 January 2027: at rest 0.03 MB more than Frosted and 0.34 MB more than Plain. Opening Start with Liquid takes 45 ms. A
-program that opens and closes takes 127 ms on two taskbars together, and 72 ms with Plain. At rest it was not 0: 109 ms in 15 s, and 47 ms
-with Plain, because the taskbar itself changed meanwhile. All numbers are in `docs/release-check.md`.
+**Measured** on 2 January 2027: at rest 0.03 MB more than Frosted and 0.34 MB more than Plain. Opening Start with Liquid takes 45 ms.
+One program that opens or closes takes 127 ms with Liquid on two taskbars together, about 64 ms for each monitor. **So the limit of 50 ms is
+missed.** 36 of the 64 ms are also needed with Plain, and Frosted takes about as much as Liquid. At rest it was not 0, but there was no
+measurable difference between a theme and none: in 5 s, in two turns, 63 and 63 ms with Plain and 109 and 32 ms with Liquid, and 32 ms
+with Frosted (one turn). All numbers are in `docs/release-check.md`.
 
 ## Undoing
 

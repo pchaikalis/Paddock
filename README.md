@@ -38,7 +38,7 @@ showing a folder.*
 |---|---|
 | Memory | about 3 MB (private), 1.4 MB more with a taskbar layout, about 0.3 MB more with a theme for it and 0.5 MB once that has moved, and 1.5 MB more once Start was opened with a theme |
 | Processor, idle | close to zero |
-| Program size | about 1 MB, one file |
+| Program size | about 1.4 MB, one file |
 
 ## Install
 

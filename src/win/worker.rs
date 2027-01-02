@@ -5,9 +5,10 @@ use super::helper::IconHelper;
 use super::{Bitmap, Notify, WM_DONE};
 use crate::folders::View;
 use crate::items::{MenuResult, is_file_path};
-use crate::portal::{Entry, sort_entries};
+use crate::portal::{Entry, sort_entries, stamp};
 use crate::style::Rgb;
 use crate::veil::Spot;
+use std::collections::VecDeque;
 use std::io;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use std::time::Duration;
 
 pub enum Done {
     Icon { target: String, px: i32, bitmap: Option<Bitmap> },
-    Missing { targets: Vec<(String, bool)> },
+    Checked { targets: Vec<(String, Check)> },
     Listed { fence: u64, generation: u64, result: io::Result<Vec<Entry>> },
     Picked(Option<PathBuf>),
     Opened { target: String, ok: bool },
@@ -71,33 +72,76 @@ pub fn start_icons(out: Outbox) -> Sender<IconJob> {
     tx
 }
 
+const FULL: Duration = Duration::from_secs(10);
+
+/// How long to wait for an icon. An item on a server that is switched off can hang for minutes.
+#[derive(Default)]
+struct Patience {
+    /// The last item was waited for in vain, so the next may be on the same server.
+    lost: bool,
+}
+
+impl Patience {
+    fn limit(&self) -> Duration {
+        if self.lost { Duration::from_secs(2) } else { FULL }
+    }
+
+    /// True if this item was cut short and deserves its full time later.
+    fn learn(&mut self, late: bool) -> bool {
+        std::mem::replace(&mut self.lost, late) && late
+    }
+}
+
 fn icon_loop(rx: Receiver<IconJob>, out: Outbox) {
     let mut helper: Option<IconHelper> = None;
+    let mut patience = Patience::default();
+    let mut later = VecDeque::new();
+    let send = |target, px, icon: Option<(u32, Vec<u8>)>| {
+        let bitmap = icon.and_then(|(px, bgra)| Bitmap::from_bgra(px as i32, &bgra));
+        out.send(Done::Icon { target, px, bitmap });
+    };
     loop {
         // The helper stays a moment for more work (scrolling), then goes, with all it loaded.
-        let wait = if helper.is_some() { Duration::from_secs(3) } else { Duration::MAX };
+        let wait = if !later.is_empty() { Duration::ZERO } else if helper.is_some() { Duration::from_secs(3) } else { Duration::MAX };
         let job = match rx.recv_timeout(wait) {
             Ok(job) => job,
             Err(RecvTimeoutError::Timeout) => {
-                helper = None;
+                // Nothing else to do: a second try, one at a time.
+                let Some((target, px)): Option<(String, i32)> = later.pop_front() else {
+                    helper = None;
+                    continue;
+                };
+                if helper.is_none() {
+                    helper = IconHelper::start().ok();
+                }
+                match helper.as_mut().map(|h| h.load(&target, px, true, FULL)) {
+                    Some(Ok(icon)) => send(target, px, icon),
+                    // It keeps the icon it got the first time.
+                    _ => helper = None,
+                }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => return,
         };
         for target in job.targets {
-            if helper.is_none() {
-                helper = IconHelper::start().ok();
-            }
-            let icon = match helper.as_mut().map(|h| h.load(&target, job.px)) {
-                Some(Ok(icon)) => icon,
-                // It crashed on this item: go on without this icon, in a new helper.
-                _ => {
-                    helper = None;
-                    None
+            // If it hangs or crashes on this item, a new one gives the icon of all such files.
+            let icon = [true, false].into_iter().find_map(|own| {
+                if helper.is_none() {
+                    helper = IconHelper::start().ok();
                 }
-            };
-            let bitmap = icon.and_then(|(px, bgra)| Bitmap::from_bgra(px as i32, &bgra));
-            out.send(Done::Icon { target, px: job.px, bitmap });
+                let icon = helper.as_mut()?.load(&target, job.px, own, patience.limit());
+                if own {
+                    let late = icon.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::TimedOut);
+                    if patience.learn(late) {
+                        later.push_back((target.clone(), job.px));
+                    }
+                }
+                if icon.is_err() {
+                    helper = None;
+                }
+                icon.ok()
+            }).flatten();
+            send(target, job.px, icon);
         }
     }
 }
@@ -110,15 +154,33 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<Entry>> {
         let Ok(m) = e.metadata() else { continue };
         let attributes = m.file_attributes();
         let is_dir = attributes & 0x10 != 0;
-        entries.push(Entry { name: e.file_name().to_string_lossy().into_owned(), is_dir, attributes });
+        let name = e.file_name().to_string_lossy().into_owned();
+        let stamp = if is_dir { 0 } else { stamp(&name, m.last_write_time(), m.file_size()) };
+        entries.push(Entry { name, is_dir, attributes, stamp });
     }
     sort_entries(&mut entries);
     Ok(entries)
 }
 
+/// What `check` found out about an item of a fence.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Check {
+    pub missing: bool,
+    /// See `portal::stamp`.
+    pub stamp: u64,
+}
+
 /// Only a definite "not there" counts; shell names such as Store apps are never missing.
-pub fn is_missing(target: &str) -> bool {
-    is_file_path(target) && std::fs::symlink_metadata(target).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+pub fn check(target: &str) -> Check {
+    let mut c = Check { missing: false, stamp: 0 };
+    if is_file_path(target) {
+        match std::fs::symlink_metadata(target) {
+            Ok(m) if m.is_dir() => {}
+            Ok(m) => c.stamp = stamp(target, m.last_write_time(), m.file_size()),
+            Err(e) => c.missing = e.kind() == io::ErrorKind::NotFound,
+        }
+    }
+    c
 }
 
 #[cfg(test)]
@@ -139,6 +201,17 @@ mod tests {
     }
 
     #[test]
+    fn many_hanging_items_do_not_each_take_the_full_time() {
+        let mut p = Patience::default();
+        assert_eq!(p.limit(), Duration::from_secs(10));
+        assert!(!p.learn(true)); // it had its time
+        assert_eq!(p.limit(), Duration::from_secs(2));
+        assert!(p.learn(true)); // it may only have been slow
+        assert!(!p.learn(false));
+        assert_eq!(p.limit(), Duration::from_secs(10));
+    }
+
+    #[test]
     fn listing_a_missing_folder_is_an_error() {
         let d = tempfile::tempdir().unwrap();
         assert!(list_dir(&d.path().join("gone")).is_err());
@@ -149,9 +222,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("Τιμή.txt");
         fs::write(&f, "").unwrap();
-        assert!(!is_missing(f.to_str().unwrap()));
+        assert!(!check(f.to_str().unwrap()).missing);
         fs::remove_file(&f).unwrap();
-        assert!(is_missing(f.to_str().unwrap()));
-        assert!(!is_missing(r"::{4234D49B-0245-4DF3-B780-3893943456E1}\No.Such!App"));
+        assert!(check(f.to_str().unwrap()).missing);
+        assert!(!check(r"::{4234D49B-0245-4DF3-B780-3893943456E1}\No.Such!App").missing);
     }
 }

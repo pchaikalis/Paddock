@@ -5,16 +5,16 @@ use super::paint::{Layer, color};
 use super::{from_wide, wide};
 use crate::layout::{Rect, scale};
 use crate::style::{Rgb, coverage, ink_on, stand_out};
-use crate::taskbar::Layout;
+use crate::taskbar::{Layout, Theme};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, PCWSTR, Result, w};
+use windows::core::{BOOL, PCSTR, PCWSTR, Result, w};
 
 /// WM_USER, which the `windows` crate does not name.
 pub const TBM_GETPOS: u32 = WM_USER;
@@ -44,11 +44,38 @@ fn bytes(c: u32) -> Rgb {
     [b[0], b[1], b[2]]
 }
 
+/// Lets the menus of this process be dark when apps are. Windows has no documented way: these are
+/// SetPreferredAppMode (1: as the user chose) and FlushMenuThemes. Without them menus stay light.
+pub fn theme_menus() {
+    unsafe {
+        let Ok(lib) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+        let find = |n: usize| GetProcAddress(lib, PCSTR(n as *const u8));
+        if let (Some(mode), Some(flush)) = (find(135), find(136)) {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(i32) -> i32>(mode)(1);
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn()>(flush)();
+        }
+    }
+}
+
+pub fn high_contrast() -> bool {
+    let mut hc = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    let asked = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, Some(&mut hc as *mut _ as *mut _), Default::default()) };
+    asked.is_ok() && hc.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+
+/// Windows shows see-through surfaces. Never in high contrast.
+pub fn transparency() -> bool {
+    !high_contrast() && setting(w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("EnableTransparency")) != Some(0)
+}
+
+/// The taskbar is dark. Programs can have the other mode.
+pub fn dark_taskbar() -> bool {
+    setting(w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("SystemUsesLightTheme")) == Some(0)
+}
+
 impl Look {
     pub fn now() -> Look {
-        let mut hc = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
-        let asked = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, Some(&mut hc as *mut _ as *mut _), Default::default()) };
-        if asked.is_ok() && hc.dwFlags.contains(HCF_HIGHCONTRASTON) {
+        if high_contrast() {
             let c = |i| bytes(unsafe { GetSysColor(i) });
             let (back, text) = (c(COLOR_WINDOW), c(COLOR_WINDOWTEXT));
             return Look { dark: false, back, card: back, hot: back, line: text, text, faint: text, accent: c(COLOR_HIGHLIGHT), on_accent: c(COLOR_HIGHLIGHTTEXT) };
@@ -208,6 +235,21 @@ pub fn slider(h: HWND, name: &str, r: Rect, id: i32, (min, max): (u32, u32), pag
     Ok(c)
 }
 
+pub fn set_range(h: HWND, id: i32, (min, max): (u32, u32)) {
+    if let Ok(c) = unsafe { GetDlgItem(Some(h), id) } {
+        unsafe {
+            let get = |m| SendMessageW(c, m, None, None).0;
+            if (get(TBM_GETRANGEMIN), get(TBM_GETRANGEMAX)) == (min as isize, max as isize) {
+                return;
+            }
+            SendMessageW(c, TBM_SETRANGEMIN, Some(WPARAM(0)), Some(LPARAM(min as isize)));
+            // Only with a redraw does the thumb move, and then a part of the old one stays.
+            SendMessageW(c, TBM_SETRANGEMAX, Some(WPARAM(1)), Some(LPARAM(max as isize)));
+            let _ = InvalidateRect(Some(c), None, true);
+        }
+    }
+}
+
 pub fn position(h: HWND, id: i32) -> Option<u32> {
     let c = unsafe { GetDlgItem(Some(h), id) }.ok()?;
     Some(unsafe { SendMessageW(c, TBM_GETPOS, None, None) }.0 as u32)
@@ -230,6 +272,8 @@ pub enum Kind<'a> {
     Choice(&'a str),
     /// A taskbar layout, with a drawing of it above its name.
     Layout(Layout),
+    /// A theme for it and its name, the same way. True: for the Start menu.
+    Theme(Theme, &'a str, bool),
     Push,
     /// Shows a colour.
     Swatch(Rgb),
@@ -294,11 +338,20 @@ pub fn draw(d: &NMCUSTOMDRAW, look: &Look, fonts: &Fonts, dpi: u32, under: Rgb, 
         Kind::Layout(l) => {
             let line = if on && off { look.faint } else if on { look.accent } else if look.card == look.back { look.line } else { look.card };
             c.framed(whole, s(6), s(2), line, if hot || down { look.hot } else { look.card });
-            let screen = Rect { x: s(16), y: s(14), w: cx - 2 * s(16), h: s(56) };
+            let screen = Rect { x: s(16), y: s(8), w: cx - 2 * s(16), h: s(36) };
             c.framed(screen, s(4), s(1), look.line, look.back);
             let icons = if on && !off { look.accent } else { look.faint };
             draw_taskbar(&mut c, l, screen, dpi, look.line, icons);
-            c.text(fonts.body, &name(h), Rect { x: 0, y: s(74), w: cx, h: s(28) }, pale, DT_CENTER);
+            c.text(fonts.body, &name(h), Rect { x: 0, y: s(46), w: cx, h: s(22) }, pale, DT_CENTER);
+        }
+        Kind::Theme(t, label, panel) => {
+            let line = if on && off { look.faint } else if on { look.accent } else if look.card == look.back { look.line } else { look.card };
+            let inside = if hot || down { look.hot } else { look.card };
+            c.framed(whole, s(6), s(2), line, inside);
+            let ink = if on && !off { look.accent } else { look.faint };
+            let place = if panel { Rect { x: (cx - s(44)) / 2, y: s(12), w: s(44), h: s(44) } } else { Rect { x: s(20), y: s(11), w: cx - 2 * s(20), h: s(16) } };
+            draw_theme(&mut c, t, place, if panel { 2 } else { 1 }, dpi, look, inside, ink);
+            c.text(fonts.body, label, Rect { x: 0, y: cy - s(26), w: cx, h: s(22) }, pale, DT_CENTER);
         }
         Kind::Choice(_) | Kind::Push => {
             let (line, inside, ink) = if on && off { (look.faint, look.card, look.faint) } else if on { (look.accent, look.accent, look.on_accent) } else { (look.line, if hot || down { look.hot } else { look.card }, ink) };
@@ -353,6 +406,35 @@ fn draw_taskbar(c: &mut Canvas, l: Layout, screen: Rect, dpi: u32, bar: Rgb, ico
             }
             c.round(r, s(1), icons);
         }
+    }
+}
+
+/// A small bar or panel with rows of three buttons, in the theme.
+#[allow(clippy::too_many_arguments)]
+fn draw_theme(c: &mut Canvas, t: Theme, r: Rect, rows: i32, dpi: u32, look: &Look, back: Rgb, icons: Rgb) {
+    let s = |n| scale(n, dpi);
+    let mix = |a: Rgb, b: Rgb, of_b: u32| std::array::from_fn(|i| ((a[i] as u32 * (100 - of_b) + b[i] as u32 * of_b) / 100) as u8);
+    match t {
+        Theme::Plain => c.round(r, s(4), look.line),
+        Theme::Outline => c.framed(r, s(4), s(2), icons, look.line),
+        Theme::Floating => {
+            for (n, dark) in [(4, 15), (3, 30), (2, 45)] {
+                c.round(Rect { x: r.x - s(n - 1), y: r.y + s(1), w: r.w + 2 * s(n - 1), h: r.h + s(n - 1) }, s(3 + n), mix(back, [0; 3], dark));
+            }
+            c.framed(r, s(4), s(1), mix(look.line, look.text, 35), look.line);
+        }
+        Theme::Frosted => {
+            for i in 0..3 {
+                c.round(Rect { x: r.x + s(8) + i * r.w / 3, y: r.y - s(5), w: s(8), h: r.h + s(10) }, s(2), icons);
+            }
+            c.framed(r, s(4), s(1), mix(look.line, look.text, 45), mix(look.line, icons, 25));
+        }
+    }
+    let (dot, step) = (s(5), s(10));
+    let start = |room: i32, count: i32| (room - (count - 1) * step - dot) / 2;
+    for i in 0..3 * rows {
+        let (x, y) = (r.x + start(r.w, 3) + i % 3 * step, r.y + start(r.h, rows) + i / 3 * step);
+        c.round(Rect { x, y, w: dot, h: dot }, s(1), if t == Theme::Frosted { look.text } else { icons });
     }
 }
 

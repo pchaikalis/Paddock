@@ -1,5 +1,6 @@
 //! Portal fences: which folder is showing, and in what order its contents appear.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::UI::Shell::StrCmpLogicalW;
@@ -13,6 +14,24 @@ pub struct Entry {
     pub name: String,
     pub is_dir: bool,
     pub attributes: u32,
+    /// See `stamp`.
+    pub stamp: u64,
+}
+
+/// Changes when a file that brings its own icon is written. 0 for all others: they look the same
+/// whatever is in them.
+pub fn stamp(name: &str, written: u64, size: u64) -> u64 {
+    const OWN_ICON: [&str; 8] = ["exe", "lnk", "url", "ico", "scr", "cur", "ani", "com"];
+    match name.rsplit_once('.') {
+        Some((_, end)) if OWN_ICON.iter().any(|e| e.eq_ignore_ascii_case(end)) => (written.rotate_left(20) ^ size).max(1),
+        _ => 0,
+    }
+}
+
+/// The files that need a new icon.
+pub fn rewritten(before: &[Entry], now: &[Entry]) -> Vec<String> {
+    let known: HashMap<&str, u64> = before.iter().filter(|e| e.stamp != 0).map(|e| (e.name.as_str(), e.stamp)).collect();
+    now.iter().filter(|e| known.get(e.name.as_str()).is_some_and(|s| *s != e.stamp)).map(|e| e.name.clone()).collect()
 }
 
 /// Drops hidden and system items; folders first; "file2" before "file10", as in Explorer.
@@ -87,6 +106,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_file_with_an_icon_of_its_own_can_get_a_new_one() {
+        let e = |name: &str, stamp| Entry { name: name.into(), is_dir: false, attributes: 0, stamp };
+        let old = [e("a.exe", 1), e("b.exe", 2), e("c.exe", 3)];
+        assert_eq!(rewritten(&old, &[e("a.exe", 1), e("b.exe", 9), e("d.exe", 4)]), ["b.exe"]);
+        assert_ne!(stamp("Τιμή.EXE", 5, 10), stamp("Τιμή.EXE", 5, 11));
+        assert_ne!(stamp("a.lnk", 5, 10), stamp("a.lnk", 6, 10));
+        // A growing log file never looks different.
+        assert_eq!((stamp("a.log", 5, 10), stamp("exe", 5, 10)), (0, 0));
+    }
+
+    #[test]
     fn late_listing_is_ignored() {
         let mut n = PortalNav::new(r"D:\Τιμολόγια".into());
         let a = n.enter("2025");
@@ -124,7 +154,7 @@ mod tests {
 
     #[test]
     fn sorts_folders_then_natural_order() {
-        let e = |name: &str, is_dir, attributes| Entry { name: name.into(), is_dir, attributes };
+        let e = |name: &str, is_dir, attributes| Entry { name: name.into(), is_dir, attributes, stamp: 0 };
         let mut v = vec![
             e("file10.txt", false, 0x20),
             e("desktop.ini", false, 0x26),

@@ -35,7 +35,9 @@ pub fn load(dir: &Path) -> io::Result<Loaded> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Loaded::Fresh),
         Err(e) => return Err(e),
     };
-    if let Ok(mut s) = serde_json::from_slice::<Settings>(&bytes) {
+    // Notepad and PowerShell may put a mark in front.
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    if let Ok(mut s) = serde_json::from_slice::<Settings>(text) {
         s.clamp();
         return Ok(Loaded::Ok(s));
     }
@@ -217,6 +219,18 @@ mod tests {
         let Loaded::Ok(s) = load(d.path()).unwrap() else { panic!() };
         assert_eq!((s.fences[0].style, s.fences[0].at_bottom), (Default::default(), false));
         assert_eq!((s.fences[1].style.opacity, s.fences[1].style.radius), (20, 24));
+    }
+
+    #[test]
+    fn small_mistakes_of_a_hand_edited_file_are_corrected() {
+        let d = tempfile::tempdir().unwrap();
+        // With the mark that PowerShell and Notepad may put first.
+        let text = "\u{FEFF}{\"auto_hide_secs\":-1,\"auto_hide_percent\":40.7,\"fences\":[{\"id\":1,\"title\":\"T\",\"placement\":{\"monitor\":\"A\",\"x\":1,\"y\":2,\"w\":0,\"h\":-4},\"style\":{\"opacity\":-5},\"kind\":{\"Portal\":{\"root\":\"C:\"}}}]}";
+        fs::write(d.path().join(FILE), text).unwrap();
+        let Loaded::Ok(s) = load(d.path()).unwrap() else { panic!() };
+        assert_eq!((s.auto_hide_secs, s.auto_hide_percent), (1, 40));
+        assert_eq!((s.fences[0].placement.w, s.fences[0].placement.h), (120, 120));
+        assert_eq!((s.fences[0].style.opacity, s.fences[0].style.radius), (20, 8));
     }
 
     #[test]

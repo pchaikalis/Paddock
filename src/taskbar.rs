@@ -16,11 +16,40 @@ pub enum Layout {
     Dock,
 }
 
+/// The style of the taskbar. The layout decides its shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Theme {
+    #[default]
+    Plain,
+    /// A line in the accent color.
+    Outline,
+    /// A shadow and a fine light edge.
+    Floating,
+    /// What is behind shows through, blurred.
+    Frosted,
+}
+
+/// What Frosted has instead of the layout's own adjustments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Frost {
+    #[serde(deserialize_with = "crate::model::whole")]
+    pub opacity: u32,
+    pub corners: i32,
+}
+
+impl Default for Frost {
+    fn default() -> Self {
+        Frost { opacity: 70, corners: 8 }
+    }
+}
+
 /// What can be adjusted, in 96-DPI units. A layout ignores what it has no use for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Adjust {
     /// Percent, of the icons too.
+    #[serde(deserialize_with = "crate::model::whole")]
     pub opacity: u32,
     pub corners: i32,
     pub space: i32,
@@ -29,7 +58,10 @@ pub struct Adjust {
 }
 
 pub const OPACITY: (u32, u32) = (40, 100);
+/// When all is solid, nothing shows through.
+pub const FROST_OPACITY: (u32, u32) = (40, 90);
 pub const CORNERS: (i32, i32) = (0, 20);
+pub const FROST_CORNERS: (i32, i32) = (0, 8);
 pub const SPACE: (i32, i32) = (0, 12);
 /// Left free above and below a dock, and at the ends of the taskbar.
 const MARGIN: i32 = 2;
@@ -61,6 +93,10 @@ pub struct TaskbarSettings {
     pub classic: Adjust,
     pub clear: Adjust,
     pub dock: Adjust,
+    pub theme: Theme,
+    pub frost: Frost,
+    /// Fades while it is not in use.
+    pub fade: bool,
     /// The shape or opacity may not be normal. Saved before they are changed, and cleared when all is undone.
     pub changed: bool,
     /// Saved before the alignment is changed, so a crash can be undone.
@@ -70,7 +106,7 @@ pub struct TaskbarSettings {
 impl Default for TaskbarSettings {
     fn default() -> Self {
         let dock = Adjust::default();
-        TaskbarSettings { on: false, layout: Layout::Dock, classic: dock, clear: Adjust { corners: 8, ..dock }, dock, changed: false, alignment_before: None }
+        TaskbarSettings { on: false, layout: Layout::Dock, classic: dock, clear: Adjust { corners: 8, ..dock }, dock, theme: Theme::Plain, frost: Frost::default(), fade: false, changed: false, alignment_before: None }
     }
 }
 
@@ -92,12 +128,53 @@ impl TaskbarSettings {
         }
     }
 
+    /// What shows. In Clear, Frosted would need a window for every button. `blur`: Windows can do it.
+    pub fn theme_now(&self, blur: bool) -> Theme {
+        match self.theme {
+            Theme::Frosted if !blur || self.layout == Layout::Clear => Theme::Plain,
+            t => t,
+        }
+    }
+
+    /// The adjustments that count.
+    pub fn look_now(&self, blur: bool) -> Adjust {
+        match self.theme_now(blur) {
+            Theme::Frosted => Adjust { opacity: self.frost.opacity, corners: self.frost.corners, ..self.now() },
+            _ => self.now(),
+        }
+    }
+
+    pub fn set_opacity(&mut self, n: u32, blur: bool) {
+        match self.theme_now(blur) {
+            Theme::Frosted => self.frost.opacity = n,
+            _ => self.now_mut().opacity = n,
+        }
+    }
+
+    pub fn set_corners(&mut self, n: i32, blur: bool) {
+        match self.theme_now(blur) {
+            Theme::Frosted => self.frost.corners = frost_corners(n),
+            _ => self.now_mut().corners = n,
+        }
+    }
+
     pub fn clamp(&mut self) {
+        self.frost.opacity = self.frost.opacity.clamp(FROST_OPACITY.0, FROST_OPACITY.1);
+        self.frost.corners = frost_corners(self.frost.corners);
         for a in [&mut self.classic, &mut self.clear, &mut self.dock] {
             a.opacity = a.opacity.clamp(OPACITY.0, OPACITY.1);
             a.corners = a.corners.clamp(CORNERS.0, CORNERS.1);
             a.space = a.space.clamp(SPACE.0, SPACE.1);
         }
+    }
+}
+
+/// Windows rounds a blurred window only like this.
+pub fn frost_corners(n: i32) -> i32 {
+    match n {
+        ..=1 => 0,
+        2..=5 => 4,
+        _ => 8,
     }
 }
 
@@ -419,6 +496,42 @@ mod tests {
 
     fn buttons(all: &[Rect]) -> Vec<Button> {
         all.iter().map(|rect| Button { rect: *rect, key: 5 }).collect()
+    }
+
+    #[test]
+    fn frosted_keeps_the_adjustments_of_the_layouts() {
+        let mut t = TaskbarSettings { on: true, theme: Theme::Frosted, ..Default::default() };
+        t.dock = Adjust { opacity: 77, corners: 14, space: 3, full: true };
+        assert_eq!(t.look_now(true), Adjust { opacity: 70, corners: 8, space: 3, full: true });
+        t.set_opacity(55, true);
+        t.set_corners(5, true);
+        assert_eq!((t.frost, t.dock.opacity, t.dock.corners), (Frost { opacity: 55, corners: 4 }, 77, 14));
+        t.theme = Theme::Outline;
+        assert_eq!(t.look_now(true), t.dock);
+    }
+
+    #[test]
+    fn frosted_is_plain_where_it_is_not_possible() {
+        let mut t = TaskbarSettings { theme: Theme::Frosted, layout: Clear, ..Default::default() };
+        assert_eq!((t.theme_now(true), t.look_now(true)), (Theme::Plain, t.clear));
+        t.layout = Dock;
+        assert_eq!((t.theme_now(true), t.theme_now(false)), (Theme::Frosted, Theme::Plain));
+        t.set_opacity(60, false);
+        assert_eq!((t.dock.opacity, t.frost.opacity), (60, 70));
+    }
+
+    #[test]
+    fn settings_without_a_theme_are_plain_and_wrong_ones_are_brought_into_range() {
+        let t: TaskbarSettings = serde_json::from_str(r#"{"on":true}"#).unwrap();
+        assert_eq!((t.theme, t.frost, t.fade), (Theme::Plain, Frost { opacity: 70, corners: 8 }, false));
+        let mut t: TaskbarSettings = serde_json::from_str(r#"{"frost":{"opacity":100.0,"corners":7}}"#).unwrap();
+        t.clamp();
+        assert_eq!(t.frost, Frost { opacity: 90, corners: 8 });
+    }
+
+    #[test]
+    fn windows_rounds_a_blurred_window_only_in_three_ways() {
+        assert_eq!([-3, 1, 2, 5, 6, 20].map(frost_corners), [0, 0, 4, 4, 8, 8]);
     }
 
     /// Without the keys.

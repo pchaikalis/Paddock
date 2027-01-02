@@ -1,6 +1,7 @@
 //! Owns all state and routes events. Anything that runs its own message loop (menus, message
 //! boxes) must happen while the state is not borrowed: those are the free functions.
 
+use super::editor::Colors;
 use super::fence_window::{self as fw, Drag, FenceWin, Moving, PortalView, Rename, cursor, message_cursor, rect_of};
 use super::paint::{self, FenceView, ItemView, Picture};
 use super::settings_window::{Change, Values};
@@ -8,21 +9,22 @@ use super::steps::{self, Steps};
 use super::tray::{self, Command, Tray};
 use super::watcher::Watcher;
 use super::worker::{self, Done, IconJob, Outbox};
-use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_FOLDER, WM_STEP, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, folders, helper, mouse, registry, relocate, settings_window, taskbar::{self, Bars, Wanted}, veil::{self, Veil}, wide};
+use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_FOLDER, WM_STEP, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, folders, helper, mouse, overlay::{self, Blur}, registry, relocate, settings_window, start_menu::{self, StartMenu}, taskbar::{self, Bars, Wanted}, taskbar_theme, ui, veil::{self, Veil}, wide};
 use crate::classic_menu;
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
 use crate::folders::{self as rules, Fit, FolderSettings, Support, View};
 use crate::items::{MenuMode, MenuResult};
 use crate::layout::{self, Edges, Grid, Monitor, Rect, TITLE_H, Zone, scale};
-use crate::model::{Fence, FenceKind, ItemRef, Placement, Settings};
+use crate::model::{Fence, FenceKind, ItemRef, Placement, Settings, to_front};
 use crate::motion::{DIM_MS, HIDE_MS, Motion, OPEN_MS, SCROLL_MS, WAKE_MS};
-use crate::portal::display_name;
+use crate::portal::{display_name, rewritten};
 use crate::presence::{self, Look, Presence, Rules};
 use crate::shelf::{self, Failed, Shelf};
 use crate::store::{self, Loaded};
 use crate::style::Style;
-use crate::taskbar::{Layout, TaskbarSettings, enter_classic, leave_classic};
+use crate::start_menu::StartSettings;
+use crate::taskbar::{Layout, TaskbarSettings, Theme, enter_classic, leave_classic};
 use crate::veil as hiding;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -106,6 +108,8 @@ fn message(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
 struct Icon {
     bitmap: Option<Bitmap>,
     used: u64,
+    /// The file was written since. Shown until the new one is here.
+    old: bool,
 }
 
 pub struct App {
@@ -120,6 +124,8 @@ pub struct App {
     veiled: Vec<hiding::Veiled>,
     /// Only while the taskbar is customized.
     bars: Option<Bars>,
+    /// Only while the Start menu has a theme.
+    start_menu: Option<StartMenu>,
     /// The buttons of the taskbar were moved to the left, or were there already.
     aligned: bool,
     taskbar_supported: bool,
@@ -142,6 +148,12 @@ pub struct App {
     icons: HashMap<(String, i32), Icon>,
     /// Icons asked for and not yet here.
     asked: HashSet<(String, i32)>,
+    /// Those of them whose file was written meanwhile.
+    ask_again: HashSet<(String, i32)>,
+    /// How the files in shortcut fences were when last looked at. See `portal::stamp`.
+    stamps: HashMap<String, u64>,
+    /// Until the answer to `check_items` is here.
+    checking: bool,
     /// Ctrl + wheel is turning: sizes only passed through are not worth loading icons for.
     zooming: bool,
     clock: u64,
@@ -207,8 +219,11 @@ pub fn run(first: Option<Action>) -> Result<()> {
                 // The end of the program. After a panic in another thread it goes on.
                 taskbar::crashed();
                 folders::crashed();
+                start_menu::restore();
             } else if here.name() == Some(taskbar::THREAD) {
                 taskbar::restore(false);
+            } else if here.name() == Some(start_menu::THREAD) {
+                start_menu::restore();
             }
         }));
         let main = create_main()?;
@@ -229,6 +244,9 @@ pub fn run(first: Option<Action>) -> Result<()> {
             out,
             icons: HashMap::new(),
             asked: HashSet::new(),
+            ask_again: HashSet::new(),
+            stamps: HashMap::new(),
+            checking: false,
             zooming: false,
             clock: 0,
             missing: HashSet::new(),
@@ -242,6 +260,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
             veil: None,
             veiled: Vec::new(),
             bars: None,
+            start_menu: None,
             aligned: false,
             taskbar_supported: true,
             folders_support: Support::default(),
@@ -264,6 +283,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
         // The last run may have been killed.
         app.restore_taskbar();
         app.update_taskbar();
+        app.start_start_menu();
         app.release_folders();
         app.start_folders();
         if app.settings.move_items && !std::mem::replace(&mut app.settings.asked_to_hide, true) {
@@ -378,7 +398,7 @@ unsafe extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 return LRESULT(0);
             }
             // These can arrive while the state is in use, so they queue behind it.
-            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => refresh_later(),
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => refresh_later(),
             WM_REFRESH => {
                 refresh();
                 // Windows may still be moving things around.
@@ -656,6 +676,7 @@ pub fn apply(change: Change) {
                 if let Some(b) = &a.bars {
                     b.set(a.wanted_taskbar());
                 }
+                a.follow_start_menu();
             });
         }
         Change::ReplaceIcons(on) => {
@@ -684,10 +705,15 @@ pub fn apply(change: Change) {
         }
         Change::Taskbar(on) => change_taskbar(|t| t.on = on),
         Change::TaskbarLayout(l) => change_taskbar(|t| t.layout = l),
-        Change::TaskbarOpacity(n) => change_taskbar(|t| t.now_mut().opacity = n),
-        Change::TaskbarCorners(n) => change_taskbar(|t| t.now_mut().corners = n as i32),
+        Change::TaskbarOpacity(n) => change_taskbar(|t| t.set_opacity(n, overlay::blur_for(t.theme) == Blur::Yes)),
+        Change::TaskbarCorners(n) => change_taskbar(|t| t.set_corners(n as i32, overlay::blur_for(t.theme) == Blur::Yes)),
         Change::TaskbarSpace(n) => change_taskbar(|t| t.now_mut().space = n as i32),
+        Change::TaskbarTheme(n) => change_taskbar(|t| t.theme = n),
+        Change::TaskbarFade(on) => change_taskbar(|t| t.fade = on),
         Change::TaskbarFull(on) => change_taskbar(|t| t.now_mut().full = on),
+        Change::StartMenu(on) => change_start_menu(|t| t.on = on),
+        Change::StartTheme(n) => change_start_menu(|t| t.theme = n),
+        Change::StartOpacity(n) => change_start_menu(|t| t.opacity = n),
         Change::Folders(on) => change_folders(|f| f.on = on),
         Change::FolderLook(l) => change_folders(|f| f.look = l),
         Change::FolderView(v) => change_folders(|f| f.view = v),
@@ -738,6 +764,15 @@ fn change_taskbar(change: impl FnOnce(&mut TaskbarSettings)) {
         a.settings.clamp();
         a.save_now();
         a.update_taskbar();
+    });
+}
+
+fn change_start_menu(change: impl FnOnce(&mut StartSettings)) {
+    with(|a| {
+        change(&mut a.settings.start_menu);
+        a.settings.clamp();
+        a.save_now();
+        a.update_start_menu();
     });
 }
 
@@ -875,9 +910,9 @@ fn fence_menu(id: u64) {
     }
     match tray::popup(MAIN.get(), &entries) {
         RENAME => {
-            if let Some(Some((r, dpi, title))) = with(|a| a.title_box(id)) {
+            if let Some(Some((r, dpi, title, colors))) = with(|a| a.title_box(id)) {
                 let all = title.encode_utf16().count();
-                ask_name(id, r, dpi, title, all, Rename::Fence(id));
+                ask_name(id, r, dpi, colors, title, all, Rename::Fence(id));
             }
         }
         CUSTOMIZE => customize(id),
@@ -956,20 +991,20 @@ pub fn pick_color(fence: u64, button: i32, now: Style, owner: HWND) {
 }
 
 fn rename_file(id: u64, target: &str) {
-    let Some(Some((r, dpi))) = with(|a| a.label_box(id, target)) else { return };
+    let Some(Some((r, dpi, colors))) = with(|a| a.label_box(id, target)) else { return };
     let path = PathBuf::from(target);
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     // Like Explorer: select the name without its ending.
     let stem = if path.is_dir() { None } else { path.file_stem().map(|s| s.to_string_lossy().encode_utf16().count()) };
     let select = stem.unwrap_or(name.encode_utf16().count());
-    ask_name(id, r, dpi, name, select, Rename::File(path));
+    ask_name(id, r, dpi, colors, name, select, Rename::File(path));
 }
 
-fn ask_name(fence: u64, r: Rect, dpi: u32, name: String, select: usize, what: Rename) {
+fn ask_name(fence: u64, r: Rect, dpi: u32, colors: Colors, name: String, select: usize, what: Rename) {
     with(|a| {
         a.hold(fence);
         a.out.run(move || {
-            let text = helper::ask_name(r, dpi, &name, select);
+            let text = helper::ask_name(r, dpi, colors, &name, select);
             Done::Typed { fence, what, text }
         })
     });
@@ -1295,8 +1330,15 @@ impl App {
             move_items: s.move_items,
             taskbar: s.taskbar.on,
             layout: s.taskbar.layout,
-            adjust: s.taskbar.now(),
+            adjust: s.taskbar.look_now(overlay::blur_for(s.taskbar.theme) == Blur::Yes),
             taskbar_supported: self.taskbar_supported,
+            theme: s.taskbar.theme,
+            blur: overlay::blur_for(s.taskbar.theme),
+            fade: s.taskbar.fade,
+            start_on: s.start_menu.on,
+            start_theme: s.start_menu.theme,
+            start_opacity: s.start_menu.opacity,
+            start_blur: overlay::blur_for(s.start_menu.theme),
             folders: s.folders.on,
             folder_look: s.folders.look,
             folder_view: s.folders.view,
@@ -1444,6 +1486,7 @@ impl App {
         self.save_now();
         self.settle_all();
         self.put_back();
+        self.release_start_menu();
         self.release_taskbar();
         self.release_folders();
         let start = Instant::now();
@@ -1502,7 +1545,19 @@ impl App {
         self.state.hidden = false;
         self.open_window(id);
         self.attach();
+        self.bring_forward(id);
         self.save_soon();
+    }
+
+    /// Shows a fence above the others, also after the next start: the first is on top.
+    fn bring_forward(&mut self, id: u64) {
+        to_front(&mut self.fences, |f| f.id == id);
+        if to_front(&mut self.settings.fences, |f| f.id == id) {
+            self.save_soon();
+        }
+        if let Some(w) = self.win(id) {
+            desktop::raise(w.hwnd, &self.fences.iter().map(|f| f.hwnd).collect::<Vec<_>>());
+        }
     }
 
     fn new_fence(&mut self) {
@@ -1576,6 +1631,7 @@ impl App {
             // Windows' own animations may have been switched off or on, too.
             b.set(self.wanted_taskbar());
         }
+        self.follow_start_menu();
         self.start_folders();
     }
 
@@ -1689,11 +1745,63 @@ impl App {
         }
     }
 
+    // ---- The Start menu ----
+
+    /// None: as Windows shows it.
+    fn wanted_start_menu(&self) -> Option<start_menu::Style> {
+        let t = &self.settings.start_menu;
+        let theme = t.theme_now(overlay::blur_for(t.theme) == Blur::Yes);
+        let smooth = self.settings.animations && steps::windows_animates();
+        let wanted = t.on && theme != Theme::Plain && !ui::high_contrast();
+        wanted.then(|| start_menu::Style { theme, accent: ui::Look::now().accent, dark: ui::dark_taskbar(), opacity: t.opacity, smooth })
+    }
+
+    /// At the start of the program: the last run may have been killed.
+    fn start_start_menu(&mut self) {
+        self.update_start_menu();
+        if self.start_menu.is_none() {
+            // Its thread does so too. A Start menu that hangs must not hold this one up.
+            std::thread::spawn(start_menu::restore);
+        }
+    }
+
+    /// Makes it look as the settings say.
+    fn update_start_menu(&mut self) {
+        let Some(s) = self.wanted_start_menu() else {
+            self.release_start_menu();
+            return;
+        };
+        if !self.start_menu.as_ref().is_some_and(|m| m.set(s)) {
+            self.start_menu = StartMenu::start(s);
+        }
+    }
+
+    /// Something in Windows has changed. If its thread has crashed, it stays off until the user changes a setting.
+    fn follow_start_menu(&mut self) {
+        match (&self.start_menu, self.wanted_start_menu()) {
+            (Some(m), Some(s)) => _ = m.set(s),
+            _ => self.update_start_menu(),
+        }
+    }
+
+    fn release_start_menu(&mut self) {
+        if let Some(m) = self.start_menu.take()
+            && !m.stop()
+        {
+            // It undoes the rest when it can, or the next start does.
+            start_menu::make_solid();
+        }
+    }
+
     // ---- The taskbar ----
 
     fn wanted_taskbar(&self) -> Wanted {
         let t = &self.settings.taskbar;
-        Wanted { layout: t.layout, adjust: t.now(), smooth: self.settings.animations && steps::windows_animates() }
+        let smooth = self.settings.animations && steps::windows_animates();
+        let blur = overlay::blur_for(t.theme) == Blur::Yes;
+        let (theme, adjust, look) = (t.theme_now(blur), t.look_now(blur), ui::Look::now());
+        let style = taskbar_theme::Style { theme, accent: look.accent, dark: ui::dark_taskbar(), opacity: adjust.opacity, fade: t.fade, smooth };
+        Wanted { layout: t.layout, adjust, smooth, theme: ((theme != Theme::Plain || t.fade) && !ui::high_contrast()).then_some(style) }
     }
 
     /// Makes it look as the settings say.
@@ -1797,21 +1905,21 @@ impl App {
         }
     }
 
-    fn title_box(&self, id: u64) -> Option<(Rect, u32, String)> {
+    fn title_box(&self, id: u64) -> Option<(Rect, u32, String, Colors)> {
         let (f, win) = (self.fence(id)?, self.win(id)?);
         let (r, dpi) = (self.place_of(win), self.dpi(win));
-        Some((Rect { y: r.y + layout::title_top(r.h, dpi, f.at_bottom), h: scale(TITLE_H, dpi), ..r }, dpi, f.title.clone()))
+        Some((Rect { y: r.y + layout::title_top(r.h, dpi, f.at_bottom), h: scale(TITLE_H, dpi), ..r }, dpi, f.title.clone(), Colors { back: f.style.title, text: f.style.text }))
     }
 
-    fn label_box(&self, id: u64, target: &str) -> Option<(Rect, u32)> {
-        let win = self.win(id)?;
+    fn label_box(&self, id: u64, target: &str) -> Option<(Rect, u32, Colors)> {
+        let (win, style) = (self.win(id)?, self.fence(id)?.style);
         let (r, dpi) = (self.place_of(win), self.dpi(win));
         let grid = self.grid(id)?;
         let index = (0..grid.count).find(|i| self.target(id, *i).is_some_and(|t| t == target))?;
         let c = grid.cell(index);
         let w = scale(200, dpi).max(c.w);
         let y = r.y + layout::body_top(dpi, self.at_bottom(id)) + scale(grid.icon + 8, dpi) + c.y;
-        Some((Rect { x: r.x + c.x + (c.w - w) / 2, y, w, h: scale(24, dpi) }, dpi))
+        Some((Rect { x: r.x + c.x + (c.w - w) / 2, y, w, h: scale(24, dpi) }, dpi, Colors { back: style.back, text: style.text }))
     }
 
     // ---- Items ----
@@ -1985,14 +2093,31 @@ impl App {
     fn check_missing(&self, only: Option<String>) {
         let targets: Vec<String> = match only {
             Some(t) => vec![t],
-            None => self.settings.fences.iter().flat_map(|f| match &f.kind {
-                FenceKind::Shortcuts { items } => items.iter().map(|i| i.target.clone()).collect(),
-                FenceKind::Portal { .. } => Vec::new(),
-            }).collect(),
+            None => self.settings.items().map(|i| i.target.clone()).collect(),
         };
+        self.check_items(targets);
+    }
+
+    fn check_items(&self, targets: Vec<String>) {
         if !targets.is_empty() {
-            self.out.run(|| Done::Missing { targets: targets.into_iter().map(|t| { let m = worker::is_missing(&t); (t, m) }).collect() });
+            self.out.run(|| Done::Checked { targets: targets.into_iter().map(|t| { let c = worker::check(&t); (t, c) }).collect() });
         }
+    }
+
+    /// The mouse has come to a fence: its files may have changed since. One look at a time, because
+    /// a server that is switched off can take minutes.
+    fn look_again(&mut self, id: u64) {
+        let targets: Vec<String> = self.fence(id).map_or(&[][..], |f| f.kind.items()).iter().map(|i| i.target.clone()).collect();
+        if !targets.is_empty() && !std::mem::replace(&mut self.checking, true) {
+            self.check_items(targets);
+        }
+    }
+
+    /// Its icon is loaded again when it shows next.
+    fn outdate(&mut self, target: &str) {
+        self.icons.iter_mut().filter(|(k, _)| k.0 == target).for_each(|(_, i)| i.old = true);
+        let waiting: Vec<_> = self.asked.iter().filter(|k| k.0 == target).cloned().collect();
+        self.ask_again.extend(waiting);
     }
 
     /// Draws the fence where it is.
@@ -2035,8 +2160,13 @@ impl App {
         let keys: Vec<(String, i32)> = visible.clone().filter_map(|i| Some((self.target(id, i)?, px))).collect();
         let mut wanted = Vec::new();
         for k in &keys {
-            if let Some(icon) = self.icons.get_mut(k) {
+            let found = self.icons.get_mut(k);
+            let old = found.as_ref().is_some_and(|i| i.old);
+            if let Some(icon) = found {
                 icon.used = clock;
+                if old && self.asked.insert(k.clone()) {
+                    wanted.push(k.0.clone());
+                }
             } else if !(self.zooming && self.stand_in(&k.0).is_some()) && self.asked.insert(k.clone()) {
                 wanted.push(k.0.clone());
             }
@@ -2121,16 +2251,30 @@ impl App {
                 // Sizes no fence shows any more only cost memory.
                 let sizes: Vec<i32> = self.fences.iter().filter_map(|w| Some(scale(self.fence(w.id)?.icon, self.dpi(w)))).collect();
                 self.icons.retain(|k, _| k.0 != key.0 || sizes.contains(&k.1));
-                self.icons.insert(key, Icon { bitmap, used: self.clock });
+                let old = self.ask_again.remove(&key);
+                self.icons.insert(key, Icon { bitmap, used: self.clock, old });
                 self.trim_icons();
                 self.redraw_all();
             }
-            Done::Missing { targets } => {
-                for (t, missing) in targets {
+            Done::Checked { targets } => {
+                self.checking = false;
+                let mut changed = false;
+                for (t, c) in targets {
+                    if c.missing {
+                        changed |= self.missing.insert(t);
+                        continue;
+                    }
                     // A file that is back needs its real icon again.
-                    if missing { self.missing.insert(t) } else { self.missing.remove(&t) && { self.icons.retain(|k, _| k.0 != t); true } };
+                    let back = self.missing.remove(&t);
+                    let written = c.stamp != 0 && self.stamps.insert(t.clone(), c.stamp).is_some_and(|s| s != c.stamp);
+                    if back || written {
+                        self.outdate(&t);
+                        changed = true;
+                    }
                 }
-                self.redraw_all();
+                if changed {
+                    self.redraw_all();
+                }
             }
             Done::Listed { fence, generation, result } => self.listed(fence, generation, result),
             Done::Opened { target, ok } => {
@@ -2184,6 +2328,7 @@ impl App {
 
     pub fn mouse_down(&mut self, id: u64, (x, y): (i32, i32)) {
         let Some(zone) = self.zone_at(id, x, y) else { return };
+        self.bring_forward(id);
         let index = self.index_at(id, x, y);
         let is_portal = self.is_portal(id);
         let start = message_cursor();
@@ -2210,6 +2355,7 @@ impl App {
             w.pointer = true;
             fw::track_leave(w.hwnd);
             self.update_presence();
+            self.look_again(id);
         }
         let hover = self.index_at(id, x, y);
         let Some(grid) = self.grid(id) else { return };
@@ -2461,6 +2607,12 @@ impl App {
             return;
         }
         let other = p.dir != p.nav.current();
+        // Often a file was only written, and nothing looks different.
+        let same = !other && !p.waiting && !p.unavailable && result.as_ref().is_ok_and(|now| *now == p.entries);
+        let new_icons: Vec<String> = match &result {
+            Ok(now) if !other => rewritten(&p.entries, now).iter().map(|n| p.dir.join(n).to_string_lossy().into_owned()).collect(),
+            _ => Vec::new(),
+        };
         if other {
             p.dir = p.nav.current().to_path_buf();
         }
@@ -2469,7 +2621,9 @@ impl App {
         p.slow = false;
         p.unavailable = result.is_err();
         p.entries = result.unwrap_or_default();
-        win.hover = None;
+        if !same {
+            win.hover = None;
+        }
         if p.unavailable {
             timer(T_RETRY, 30_000);
         }
@@ -2480,6 +2634,10 @@ impl App {
         if dirty {
             self.folder_changed(id, false);
         }
+        if same {
+            return;
+        }
+        new_icons.iter().for_each(|t| self.outdate(t));
         self.clamp_scroll(id);
         self.redraw(id);
     }

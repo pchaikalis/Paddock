@@ -59,6 +59,17 @@ there may land in a private copy.
     gives every folder the view, Put back returns each one, also after ending Paddock in the middle. A view changed by
     hand in between stays. File dialogs and the desktop keep theirs. Tighter rows: open windows follow at once, both ways, and
     the switch shows what is chosen in Explorer's View menu when the settings are opened again.
+24. Taskbar themes, each with each layout, on every monitor: the line fits, and clicks go through. Start, the tray, the
+    clock and jump lists open. A full screen program covers it, and it returns. Open and close programs: the line follows.
+    Repeat in light mode, with a taskbar that hides itself, and after restarting Explorer. "Transparency effects" off
+    while Frosted is on: Plain shows, the note says why, and Frosted returns. Fade: rest the mouse on the taskbar, leave
+    it, open Start, let a program ask for attention. Turn it off, exit, end Paddock by force and start it again: each
+    time the taskbar is normal.
+25. Start menu themes, on every monitor: the theme fits the panel and the search results, appears when the panel stands and
+    goes before it closes. Type at once after opening, press the Windows key several times quickly, open with Windows + S,
+    close with Esc and with a click elsewhere. Repeat in light mode. "Transparency effects" off while Frosted is on: Plain
+    shows and the note says why. End StartMenuExperienceHost and SearchHost: the theme works with the new ones. Turn it off,
+    exit, end Paddock by force and start it again, each time with Start open: Start is normal.
 
 ## Results, 30 December 2026
 
@@ -202,7 +213,7 @@ Tried with a separate copy of the program, folder windows opened for the test, a
 | 23, Tighter rows | The page and the value pass with a registry key of its own: on, exit, start, off, a value of 0 before, and one the user had set. |
 | 23, Tighter rows with a real folder window | Pass from the page: an open window went from rows of 28 to 21 pixels and back at once, and a new one was normal again |
 | 23, a real folder | Pass with one: it opened in the new view, and in its own again after Put back |
-| 23, uninstall | Unit tests only |
+| 23, uninstall | Pass in Windows Sandbox, see "Installer" |
 | Not checked | Tidy on all folders of a real account |
 
 Switching high contrast on and off by program on a PC whose theme names missing files loses the wallpaper, the classic colors
@@ -210,6 +221,43 @@ and the accent color. Note them first, or use a PC for testing.
 
 Private memory with no fences: 1.96 MB with Glass and 1.98 MB without. In 60 s of rest: no processor time in either. Opening and closing
 ten folder windows: 625 ms with Glass, 31 ms without. Handles and drawing objects did not grow.
+
+### Taskbar themes, 31 December 2026
+
+| Check | Result |
+|---|---|
+| 24, themes | Pass for Outline, Floating and Frosted with Classic, Clear (Frosted: Plain) and Dock, at 100 % and 125 % |
+| 24, full screen | Failed at first for a program that was in front already (F11, a video in a browser): the line stayed over it. Pass after a fix on all three monitors, Outline and Frosted: nothing of them left after 60 ms, and back afterwards. Tested with a window made to do so, not with a browser |
+| 24, quick settings, attention | Quick settings was not known as a part of the taskbar on 26300. Pass after a fix. A program that asks for attention: all taskbars are back, and fade again |
+| 24, hides itself | Pass with Outline, and with Frosted and fading: nothing stays while it is hidden, and no processor time in 4 s |
+| 24, Explorer restarted | Pass: shape, line and fading are back on all monitors within 6 s |
+| 24, ended by force while faded | Pass: it stays faded until the next start, and is normal after exit |
+| 24, light mode, transparency | Pass, both switched while Paddock was running and undone |
+| 24, fade | Pass after a fix: the last movement of the mouse was not noticed. Full after about 0.2 s, only on the monitor in use |
+| 24, undoing | Pass: shape, style and opacity of all three taskbars were as before after exit |
+| 24, Start, tray, clock | Pass with test windows before the build; Start also with the finished app |
+| Not checked | Another edge, high contrast, a real game |
+
+Private memory without fences in Dock: 3.3 MB with Plain, 3.6 to 3.75 MB with a theme. At rest no processor time in 5 s. While
+the mouse moves for 4 s: 47 ms with Plain, 78 ms with Frosted and fading.
+
+### Start menu themes, 31 December 2026
+
+| Check | Result |
+|---|---|
+| 25, opening and closing | Pass for Outline, Floating and Frosted on two monitors, at 100 % and 125 %. The line comes 120 to 150 ms after the panel stands |
+| 25, searching | Pass: typing at once and after a while, the line goes around the results. Failed at first when Start went back from the results to its first page, or was closed by a click elsewhere: the line stayed. Pass after a fix. If Start moves to another monitor that way, about 0.1 s is left |
+| 25, quick presses | Pass with six and seven presses that ended with Start closed: nothing stays |
+| 25, light mode, transparency | Pass, both switched while Paddock was running and undone |
+| 25, Start's programs ended | Pass: Frosted is back in the new ones |
+| 25, undoing | Pass on switching to Plain, on exit, and after a forced end with a Frosted Start open: solid again at the next start |
+| 25, the page | Pass at 100 % and 125 %, in light and dark |
+| 25, again after the review, 2 January 2027 | Pass with Outline and Frosted on one monitor at 125 %: opening, typing at once, back from the results, seven presses (Start open at the end) and six (closed), Esc. Updated with the installer: fences and settings are the same |
+| Not checked | Windows + S with the finished app, high contrast, exit while a Frosted Start is open (only a window test with the real Start), other versions of Windows 11 |
+
+Private memory without fences: 1.98 MB without a theme; with one 2.0 MB until Start is opened, then 3.4 to 3.5 MB. The reason is
+UI Automation, through which Paddock asks Start where its panel is; Windows does not give that memory back. The limit in the
+design was 0.5 MB. At rest no processor time in 3 s. The time Start needs to open was not measured.
 
 ### Installer
 
@@ -220,3 +268,12 @@ ten folder windows: 625 ms with Glass, 31 ms without. Handles and drawing object
 | Check | Result |
 |---|---|
 | 20 | Pass with the installer in silent mode, also after ending Paddock by force. The entries of another copy stay. Not checked: a PC without Rust and Visual Studio, removing autostart and menu entries on the real registry (unit tests only), clicking through the whole wizard |
+| 20, uninstall in Windows Sandbox, 31 December 2026 | Pass, compared before and after: desktop files, taskbar, folder views, Compact view, menus, autostart, program files. In use were a fence with three items, Classic or Dock, Glass, Tidy, Tighter rows, the classic menu and autostart. Four times: keeping the settings, deleting them, after ending by force with a folder window open, and after changing things by hand, which stay |
+| 20, update from the published 1.0.0 | Pass: fences, items and settings are the same |
+| 16, a desktop that is not in OneDrive | Failed at first: the icons of items in a fence stayed on the desktop. Explorer is now told that they are gone, not renamed. Pass afterwards |
+| Not checked | An uninstall with several monitors, the icons again on a desktop held by OneDrive |
+| Fences on top of each other, 31 December 2026 | Pass in a test copy: a new fence can be reached everywhere, a pressed one comes to the front, also after a restart |
+| An icon of a program that is written later | Pass in a portal within 4 s, in a shortcut fence when the mouse comes to it. A file written 60 times costs no measurable processor time |
+| Items that hang, crash or are slow | Pass with a copy made to do so: standard icon after 10 s, then 2 s each, a second try for slow ones. No helper stays after closing |
+| Dark menus, box for renaming, spacing | Pass at 100 % and 125 %, dark mode. Not checked: light mode, high contrast |
+| "Start with Windows" switched off in Task Manager | Unit tests only |

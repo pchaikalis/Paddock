@@ -18,6 +18,8 @@ use windows::core::{HSTRING, Owned, PCWSTR, PWSTR, w};
 const CLSIDS: &str = r"Software\Classes\CLSID";
 const DESKTOP_MENU: &str = r"Software\Classes\DesktopBackground\Shell";
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// Where Task Manager and Windows' settings note which of those are switched off.
+const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const RUN_NAME: &str = "Paddock";
 const ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
 const ALIGNMENT: &str = "TaskbarAl";
@@ -109,15 +111,27 @@ impl ClsidStore for HkcuClsids {
 }
 
 pub fn autostart() -> bool {
-    runs_at_start(RUN)
+    runs_at_start(RUN, APPROVED)
 }
 
 pub fn set_autostart(on: bool) -> io::Result<()> {
-    set_run_at_start(RUN, on)
+    set_run_at_start(RUN, APPROVED, on)
+}
+
+fn runs_at_start(run: &str, approved: &str) -> bool {
+    starts_this(run) && !switched_off(approved)
+}
+
+/// An odd first number means off.
+fn switched_off(approved: &str) -> bool {
+    let (mut b, mut size) = ([0u8; 64], 64u32);
+    let (path, name) = (HSTRING::from(approved), HSTRING::from(RUN_NAME));
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, &path, &name, RRF_RT_REG_BINARY, None, Some(b.as_mut_ptr() as *mut _), Some(&mut size)) };
+    read.is_ok() && b[0] % 2 == 1
 }
 
 /// True only for this very program: an entry left by a copy that was moved away does nothing.
-fn runs_at_start(run: &str) -> bool {
+fn starts_this(run: &str) -> bool {
     run_command().is_ok_and(|wanted| text_of(run, Some(RUN_NAME)).is_some_and(|t| t.eq_ignore_ascii_case(&wanted)))
 }
 
@@ -135,7 +149,7 @@ fn text_of(path: &str, name: Option<&str>) -> Option<String> {
 pub fn forget_program() -> io::Result<()> {
     let exe = std::env::current_exe()?.display().to_string();
     let menu = forget_menu(DESKTOP_MENU, &exe);
-    if autostart() { set_autostart(false)? }
+    if starts_this(RUN) { set_autostart(false)? }
     menu
 }
 
@@ -148,7 +162,9 @@ fn run_command() -> io::Result<String> {
     Ok(format!("\"{}\"", std::env::current_exe()?.display()))
 }
 
-fn set_run_at_start(run: &str, on: bool) -> io::Result<()> {
+fn set_run_at_start(run: &str, approved: &str, on: bool) -> io::Result<()> {
+    // Or it would stay off, whatever our own switch says.
+    delete_value(approved, RUN_NAME)?;
     if on {
         return set_text(&create(run)?, Some(RUN_NAME), &run_command()?);
     }
@@ -680,15 +696,17 @@ mod tests {
         assert_eq!(text_of(&format!(r"{root}\Neighbour")).unwrap(), "mine");
     }
 
+    const NONE: &str = r"Software\Paddock tests\none";
+
     #[test]
     fn autostart_on_and_off() {
         let s = Scratch::new("run");
-        assert!(!runs_at_start(&s.0.root));
-        set_run_at_start(&s.0.root, true).unwrap();
-        assert!(runs_at_start(&s.0.root));
-        set_run_at_start(&s.0.root, false).unwrap();
-        assert!(!runs_at_start(&s.0.root));
-        set_run_at_start(&s.0.root, false).unwrap(); // already off
+        assert!(!runs_at_start(&s.0.root, NONE));
+        set_run_at_start(&s.0.root, NONE, true).unwrap();
+        assert!(runs_at_start(&s.0.root, NONE));
+        set_run_at_start(&s.0.root, NONE, false).unwrap();
+        assert!(!runs_at_start(&s.0.root, NONE));
+        set_run_at_start(&s.0.root, NONE, false).unwrap(); // already off
     }
 
     #[test]
@@ -709,9 +727,32 @@ mod tests {
     }
 
     #[test]
+    fn autostart_switched_off_in_windows_counts_as_off() {
+        let s = Scratch::new("approved");
+        let (run, approved) = (s.0.root.clone(), format!(r"{}\approved", s.0.root));
+        set_run_at_start(&run, &approved, true).unwrap();
+        let mark = |first: u8| {
+            let mut bytes = [0u8; 12];
+            bytes[0] = first;
+            let key = create(&approved).unwrap();
+            check(unsafe { RegSetValueExW(key.0, &HSTRING::from(RUN_NAME), None, REG_BINARY, Some(&bytes)) }).unwrap();
+        };
+        mark(2);
+        assert!(runs_at_start(&run, &approved));
+        mark(3);
+        assert!(!runs_at_start(&run, &approved));
+        assert!(starts_this(&run)); // so uninstalling removes it
+        set_run_at_start(&run, &approved, true).unwrap();
+        assert!(runs_at_start(&run, &approved));
+        mark(3);
+        set_run_at_start(&run, &approved, false).unwrap();
+        assert!(!switched_off(&approved) && !starts_this(&run));
+    }
+
+    #[test]
     fn autostart_of_a_moved_copy_counts_as_off() {
         let s = Scratch::new("old");
         set_text(&create(&s.0.root).unwrap(), Some(RUN_NAME), r#""C:\gone\paddock.exe""#).unwrap();
-        assert!(!runs_at_start(&s.0.root));
+        assert!(!runs_at_start(&s.0.root, NONE));
     }
 }

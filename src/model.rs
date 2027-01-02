@@ -1,7 +1,8 @@
 //! Settings and fence types, as saved on disk.
 
 use crate::items::same_path;
-use crate::layout::{ICON, ICONS};
+use crate::layout::{ICON, ICONS, MIN_H, MIN_W};
+use crate::start_menu::StartSettings;
 use crate::style::Style;
 use crate::folders::FolderSettings;
 use crate::taskbar::TaskbarSettings;
@@ -23,8 +24,10 @@ pub struct Settings {
     pub desktop_menu: bool,
     /// Dim fences the mouse has been away from.
     pub auto_hide: bool,
+    #[serde(deserialize_with = "whole")]
     pub auto_hide_secs: u32,
     /// How much of the normal opacity is left.
+    #[serde(deserialize_with = "whole")]
     pub auto_hide_percent: u32,
     /// Show only the title bar until the mouse is there.
     pub auto_collapse: bool,
@@ -33,6 +36,7 @@ pub struct Settings {
     /// The user was asked once about items that were in fences before they could leave the desktop.
     pub asked_to_hide: bool,
     pub taskbar: TaskbarSettings,
+    pub start_menu: StartSettings,
     pub folders: FolderSettings,
     /// Fences and the taskbar move and fade smoothly.
     pub animations: bool,
@@ -58,6 +62,7 @@ impl Default for Settings {
             move_items: true,
             asked_to_hide: false,
             taskbar: TaskbarSettings::default(),
+            start_menu: StartSettings::default(),
             folders: FolderSettings::default(),
             animations: true,
         }
@@ -80,6 +85,23 @@ pub struct Fence {
     #[serde(default)]
     pub style: Style,
     pub kind: FenceKind,
+}
+
+/// Any number, for one that is held to its limits afterwards: a slip in a file edited by hand must
+/// not cost the user all fences.
+pub fn whole<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(f64::deserialize(d)? as u32)
+}
+
+/// Moves one to the front. False if it was there already.
+pub fn to_front<T>(all: &mut [T], which: impl FnMut(&T) -> bool) -> bool {
+    match all.iter().position(which) {
+        None | Some(0) => false,
+        Some(i) => {
+            all[..=i].rotate_right(1);
+            true
+        }
+    }
 }
 
 fn normal_icon() -> i32 {
@@ -134,8 +156,11 @@ impl Settings {
         self.auto_hide_secs = self.auto_hide_secs.clamp(HIDE_SECS.0, HIDE_SECS.1);
         self.auto_hide_percent = self.auto_hide_percent.clamp(HIDE_PERCENT.0, HIDE_PERCENT.1);
         self.taskbar.clamp();
+        self.start_menu.clamp();
         for f in &mut self.fences {
             f.style.clamp();
+            f.placement.w = f.placement.w.max(MIN_W);
+            f.placement.h = f.placement.h.max(MIN_H);
             f.icon = f.icon.clamp(ICONS[0], ICONS[ICONS.len() - 1]);
         }
     }
@@ -192,6 +217,16 @@ impl FenceKind {
 mod tests {
     use super::*;
     use crate::taskbar::{Adjust, Layout};
+
+    #[test]
+    fn the_one_in_front_comes_first_and_the_others_keep_their_order() {
+        let mut v = [1, 2, 3, 4];
+        assert!(to_front(&mut v, |n| *n == 3));
+        assert_eq!(v, [3, 1, 2, 4]);
+        assert!(!to_front(&mut v, |n| *n == 3));
+        assert!(!to_front(&mut v, |n| *n == 9));
+        assert_eq!(v, [3, 1, 2, 4]);
+    }
 
     fn item(target: &str) -> ItemRef {
         ItemRef::link(target.into(), "x".into())

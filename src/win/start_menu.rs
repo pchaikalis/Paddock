@@ -1,0 +1,719 @@
+//! The theme of the Windows Start menu: a click-through drawing around its panel while it is open.
+//! Start is in a layer above all normal windows, so only what is outside the panel shows, except
+//! with Frosted: that makes Start itself see-through, with a blurred window below. One thread
+//! waits for Windows' notices that Start opens or closes; it exists only while there is a theme.
+//! See docs/superpowers/specs/2026-12-31-start-menu-design.md.
+
+use super::from_wide;
+use super::overlay::{Hook, STAY, corners, make, program_of, set_blur, strength};
+use super::paint::{self, Layer};
+use super::steps::next_frame;
+use super::taskbar::{place, rect};
+use crate::layout::Rect;
+use crate::start_menu::{Notice, Seen, Which, drawing_of, in_front, panel_of};
+use crate::taskbar::Theme;
+use crate::taskbar_theme::{Drawing, paint as draw};
+use std::cell::RefCell;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BSTR, Interface, PCWSTR, Result, w};
+
+pub const THREAD: &str = "start menu";
+
+/// Held by the thread that changes Start's windows. A new one waits until the last one has undone all.
+static TURN: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Style {
+    pub theme: Theme,
+    pub accent: [u8; 3],
+    pub dark: bool,
+    /// Of Start with Frosted, in percent.
+    pub opacity: u32,
+    pub smooth: bool,
+}
+
+enum Say {
+    Set(Style),
+    End(Sender<()>),
+}
+
+pub struct StartMenu {
+    says: Sender<Say>,
+    wake: Arc<OwnedHandle>,
+}
+
+impl StartMenu {
+    pub fn start(style: Style) -> Option<StartMenu> {
+        let wake = Arc::new(unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, false, false, None).ok()?.0) });
+        let (says, rx) = channel();
+        let theirs = wake.clone();
+        std::thread::Builder::new().name(THREAD.into()).stack_size(128 * 1024).spawn(move || run(style, rx, &theirs)).ok()?;
+        Some(StartMenu { says, wake })
+    }
+
+    /// False if its thread is gone.
+    fn say(&self, s: Say) -> bool {
+        let there = self.says.send(s).is_ok();
+        unsafe {
+            let _ = SetEvent(HANDLE(self.wake.as_raw_handle()));
+        }
+        there
+    }
+
+    pub fn set(&self, s: Style) -> bool {
+        self.say(Say::Set(s))
+    }
+
+    /// True: its windows are gone. False: something hangs, or its thread is gone.
+    pub fn stop(&self) -> bool {
+        let (tx, rx) = channel();
+        self.say(Say::End(tx)) && rx.recv_timeout(Duration::from_millis(500)).is_ok()
+    }
+}
+
+// ---- Start's windows ----
+
+const CORE: PCWSTR = w!("Windows.UI.Core.CoreWindow");
+
+fn core_windows() -> Vec<HWND> {
+    let (mut all, mut last) = (Vec::new(), None);
+    while let Ok(h) = unsafe { FindWindowExW(None, last, CORE, None) } {
+        all.push(h);
+        last = Some(h);
+    }
+    all
+}
+
+/// By its program: the titles are translated.
+fn which_of(h: HWND) -> Option<Which> {
+    match program_of(h) {
+        p if p.eq_ignore_ascii_case("StartMenuExperienceHost.exe") => Some(Which::Start),
+        p if p.eq_ignore_ascii_case("SearchHost.exe") => Some(Which::Search),
+        _ => None,
+    }
+}
+
+/// Windows keeps a closed Start ready, but does not show it.
+fn cloaked(h: HWND) -> bool {
+    let mut v = 0u32;
+    let known = unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&raw mut v).cast(), 4) };
+    known.is_err() || v != 0
+}
+
+/// One of the two windows, as long as its program runs.
+struct Host {
+    h: HWND,
+    which: Which,
+    process: OwnedHandle,
+    _moves: Hook,
+}
+
+impl Host {
+    fn new(h: HWND, which: Which) -> Option<Host> {
+        let mut pid = 0;
+        unsafe {
+            let thread = GetWindowThreadProcessId(h, Some(&mut pid));
+            let process = OwnedHandle::from_raw_handle(OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok()?.0);
+            Some(Host { h, which, process, _moves: Hook::new(on_event, EVENT_OBJECT_LOCATIONCHANGE, pid, thread) })
+        }
+    }
+}
+
+thread_local! {
+    static EVENTS: RefCell<Vec<(u32, isize)>> = const { RefCell::new(Vec::new()) };
+}
+
+unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, h: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if object != OBJID_WINDOW.0 || child != 0 {
+        return;
+    }
+    let mut class = [0u16; 64];
+    unsafe { GetClassNameW(h, &mut class) };
+    if event == EVENT_SYSTEM_FOREGROUND || from_wide(&class) == "Windows.UI.Core.CoreWindow" {
+        EVENTS.with_borrow_mut(|e| e.push((event, h.0 as isize)));
+    }
+}
+
+// ---- Making it see-through ----
+
+/// On a window whose opacity we may have changed. It is the window's, so it also tells after a crash.
+const MARK: PCWSTR = w!("Paddock.Opacity");
+
+/// Prepares it, still solid, while Start is closed. Setting the style waits for its program, so not
+/// for one that hangs. False: it cannot be done, or something else has done so already.
+fn can_fade(h: HWND) -> bool {
+    unsafe {
+        if !GetPropW(h, MARK).is_invalid() {
+            return true;
+        }
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        if ex & WS_EX_LAYERED.0 as isize != 0 || IsHungAppWindow(h).as_bool() || SetPropW(h, MARK, Some(HANDLE(1 as _))).is_err() {
+            return false;
+        }
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+        if SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA).is_ok() {
+            return true;
+        }
+    }
+    restore_one(h);
+    false
+}
+
+fn restore_one(h: HWND) {
+    unsafe {
+        if GetPropW(h, MARK).is_invalid() {
+            return;
+        }
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+        // It keeps the mark then, and a later start undoes the rest.
+        if IsHungAppWindow(h).as_bool() {
+            return;
+        }
+        SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) & !(WS_EX_LAYERED.0 as isize));
+        let _ = RemovePropW(h, MARK);
+    }
+}
+
+/// Only that, and without waiting for Start's programs.
+pub fn make_solid() {
+    for h in core_windows() {
+        unsafe {
+            if !GetPropW(h, MARK).is_invalid() {
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+            }
+        }
+    }
+}
+
+/// Start as Windows made it, also when another Paddock has changed it. From any thread.
+pub fn restore() {
+    core_windows().into_iter().for_each(restore_one);
+}
+
+/// Finds the panel.
+#[derive(Default)]
+struct Finder {
+    /// Start's search box, for UI Automation.
+    field: Option<(IUIAutomation, IUIAutomationCondition, IUIAutomationCacheRequest)>,
+}
+
+impl Finder {
+    fn open(&mut self) -> Result<&(IUIAutomation, IUIAutomationCondition, IUIAutomationCacheRequest)> {
+        if self.field.is_none() {
+            unsafe {
+                let ui: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+                if let Ok(ui) = ui.cast::<IUIAutomation2>() {
+                    // A hanging Start must not hold this up for long.
+                    let _ = ui.SetConnectionTimeout(300);
+                    let _ = ui.SetTransactionTimeout(300);
+                }
+                let place = ui.CreateCacheRequest()?;
+                place.AddProperty(UIA_BoundingRectanglePropertyId)?;
+                let its = ui.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(BSTR::from("SearchBoxToggleButton")))?;
+                self.field = Some((ui, its, place));
+            }
+        }
+        self.field.as_ref().ok_or_else(|| E_FAIL.into())
+    }
+
+    fn field_of(&mut self, start: HWND) -> Result<Rect> {
+        let (ui, its, place) = self.open()?;
+        unsafe { Ok(rect(ui.ElementFromHandle(start)?.FindFirstBuildCache(TreeScope_Children, its, place)?.CachedBoundingRectangle()?)) }
+    }
+
+    /// The panel as it is now, the part of its monitor above the taskbar, and the scaling there.
+    fn panel(&mut self, search: HWND, start: Option<HWND>) -> Option<(Rect, Rect, u32)> {
+        let field = match start.filter(|h| !cloaked(*h)) {
+            Some(h) if unsafe { IsHungAppWindow(h) }.as_bool() => return None,
+            Some(h) => Some(self.field_of(h).ok()?),
+            None => None,
+        };
+        let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let (at, dpi) = unsafe {
+            if !GetMonitorInfoW(MonitorFromWindow(search, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() {
+                return None;
+            }
+            (rect(place(search)), GetDpiForWindow(search))
+        };
+        let work = rect(m.rcWork);
+        Some((panel_of(at, field, work, dpi)?, work, dpi))
+    }
+}
+
+// ---- The thread ----
+
+/// While the panel is not where it is expected, it is looked for this often, for so long.
+const AGAIN_MS: u64 = 50;
+const GIVE_UP_MS: u64 = 1000;
+
+struct Stage {
+    style: Style,
+    hosts: Vec<Host>,
+    /// Windows of the same kind that are not Start's.
+    others: Vec<isize>,
+    seen: Seen,
+    finder: Finder,
+    /// Where the panel is may have changed. Since when it is looked for.
+    look: Option<u64>,
+    line: Option<HWND>,
+    blur: Option<HWND>,
+    /// What the line shows, and where.
+    drawn: Option<(Drawing, Rect)>,
+    /// Percent of the strength now.
+    now: u32,
+    start: Instant,
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        self.clear();
+        restore();
+    }
+}
+
+impl Stage {
+    fn time(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    fn host(&self, which: Which) -> Option<HWND> {
+        self.hosts.iter().find(|o| o.which == which).map(|o| o.h)
+    }
+
+    /// Whether, and which, it is. A new one is remembered.
+    fn know(&mut self, h: HWND) -> Option<Which> {
+        if let Some(o) = self.hosts.iter().find(|o| o.h == h) {
+            return Some(o.which);
+        }
+        if self.others.contains(&(h.0 as isize)) {
+            return None;
+        }
+        let Some(which) = which_of(h) else {
+            if self.others.len() >= 32 {
+                self.others.clear();
+            }
+            self.others.push(h.0 as isize);
+            return None;
+        };
+        self.hosts.retain(|o| o.which != which);
+        self.hosts.push(Host::new(h, which)?);
+        self.prepare();
+        Some(which)
+    }
+
+    fn frosted(&self) -> bool {
+        self.style.theme == Theme::Frosted
+    }
+
+    fn prepare(&self) {
+        for o in &self.hosts {
+            if self.frosted() {
+                can_fade(o.h);
+            } else {
+                restore_one(o.h);
+            }
+        }
+    }
+
+    /// Start itself, in percent of the theme's strength.
+    fn fade_start(&self, percent: u32) {
+        let opacity = 100 - (100 - self.style.opacity) * percent / 100;
+        for o in &self.hosts {
+            unsafe {
+                if !GetPropW(o.h, MARK).is_invalid() {
+                    let _ = SetLayeredWindowAttributes(o.h, COLORREF(0), strength(opacity), LWA_ALPHA);
+                }
+            }
+        }
+    }
+
+    fn set(&mut self, s: Style) {
+        if s == self.style {
+            return;
+        }
+        self.clear();
+        self.style = s;
+        self.prepare();
+        if self.seen.is_open() {
+            self.look = Some(self.time());
+        }
+    }
+
+    fn note(&mut self, n: Notice) {
+        let (now, was) = (self.time(), self.seen.is_open());
+        self.seen.note(n, now);
+        // Closed, or it slides in again.
+        let gone = self.seen.strength(now, self.style.smooth) == 0;
+        if gone {
+            self.clear();
+        }
+        if self.seen.is_open() && (gone || !was || n != Notice::Moved(Which::Start)) {
+            self.look = Some(now);
+        }
+    }
+
+    fn on_event(&mut self, event: u32, h: HWND) {
+        if event == EVENT_SYSTEM_FOREGROUND {
+            // Not the window of the notice, which can be late.
+            let front = Some(unsafe { GetForegroundWindow() }).filter(|h| !h.is_invalid()).map(which_of);
+            let shown = self.host(Which::Search).is_some_and(|h| !cloaked(h));
+            if let Some(n) = in_front(front, self.seen.is_open(), shown) {
+                self.note(n);
+            }
+            return;
+        }
+        let Some(which) = self.know(h) else { return };
+        self.note(match event {
+            EVENT_OBJECT_UNCLOAKED => Notice::Shown(which),
+            EVENT_OBJECT_CLOAKED => Notice::Hidden(which),
+            _ => Notice::Moved(which),
+        });
+    }
+
+    /// Its program has ended, and its windows with it. It is told apart when it starts again.
+    fn forget(&mut self, i: usize) {
+        if i < self.hosts.len() {
+            self.hosts.remove(i);
+            self.others.clear();
+            // Whichever it was, there is no panel now.
+            self.note(Notice::Left);
+        }
+    }
+
+    fn clear(&mut self) {
+        (self.drawn, self.look, self.now) = (None, None, 0);
+        // First of all, so that nothing unblurred shows through.
+        if self.frosted() {
+            self.fade_start(0);
+        }
+        for h in self.line.take().into_iter().chain(self.blur.take()) {
+            unsafe {
+                let _ = DestroyWindow(h);
+            }
+        }
+    }
+
+    /// Looks where the panel is, and draws around it. False if it is not to be found now.
+    fn update(&mut self) -> bool {
+        let Some(search) = self.host(Which::Search) else { return false };
+        let Some((panel, work, dpi)) = self.finder.panel(search, self.host(Which::Start)) else { return false };
+        // It has been closed meanwhile, and the notice is still on its way.
+        if cloaked(search) {
+            return false;
+        }
+        let (drawing, all, at) = drawing_of(self.style.theme, panel, work, self.style.accent, dpi);
+        if self.drawn.as_ref().is_some_and(|d| d.0 == drawing && d.1 == at) {
+            return true;
+        }
+        if self.frosted() && !self.place_blur(panel) {
+            return false;
+        }
+        let Some(h) = self.line.or_else(|| make(None, true).ok()) else { return false };
+        self.line = Some(h);
+        let Some(mut sheet) = Layer::new(at.w, at.h) else { return false };
+        draw(&drawing, all, at, sheet.pixels());
+        paint::put(h, at, &sheet, strength(self.now));
+        self.drawn = Some((drawing, at));
+        unsafe {
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, STAY | SWP_SHOWWINDOW);
+        }
+        true
+    }
+
+    fn place_blur(&mut self, panel: Rect) -> bool {
+        if self.blur.is_none() {
+            self.blur = make(None, true).ok();
+        }
+        let Some(h) = self.blur else { return false };
+        corners(h, 2);
+        unsafe {
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), strength(self.now), LWA_ALPHA);
+            set_blur(h, self.style.dark) && SetWindowPos(h, Some(HWND_TOPMOST), panel.x, panel.y, panel.w, panel.h, SWP_NOACTIVATE | SWP_SHOWWINDOW).is_ok()
+        }
+    }
+
+    fn set_strength(&mut self, percent: u32) {
+        self.now = percent;
+        if self.frosted() {
+            if let Some(h) = self.blur {
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(h, COLORREF(0), strength(percent), LWA_ALPHA);
+                }
+            }
+            self.fade_start(percent);
+        }
+        if let Some(h) = self.line {
+            paint::fade(h, strength(percent));
+        }
+    }
+
+    /// Brings all up to date. Returns when it has to look again, None if only something new can change it.
+    fn step(&mut self) -> Option<u64> {
+        let now = self.time();
+        let percent = self.seen.strength(now, self.style.smooth);
+        let next = self.seen.next(now, self.style.smooth);
+        if !self.seen.is_open() || next.is_some_and(|t| t > now) {
+            return next;
+        }
+        if let Some(since) = self.look {
+            if self.update() {
+                self.look = None;
+            } else {
+                // Rather nothing than a line at the wrong place.
+                self.clear();
+                if now < since + GIVE_UP_MS {
+                    self.look = Some(since);
+                    return Some(now + AGAIN_MS);
+                }
+                return None;
+            }
+        }
+        // Not when the panel was not found.
+        if self.drawn.is_some() && percent != self.now {
+            self.set_strength(percent);
+        }
+        next
+    }
+}
+
+fn run(style: Style, says: Receiver<Say>, wake: &OwnedHandle) {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let _hooks = [EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND].map(|e| Hook::new(on_event, e, 0, 0));
+    let mut stage = Stage { style, hosts: Vec::new(), others: Vec::new(), seen: Seen::new(), finder: Finder::default(), look: None, line: None, blur: None, drawn: None, now: 0, start: Instant::now() };
+    // Of a run that was killed.
+    restore();
+    for h in core_windows() {
+        if stage.know(h) == Some(Which::Search) && !cloaked(h) {
+            stage.note(Notice::Shown(Which::Search));
+        }
+    }
+    let done = 'run: loop {
+        loop {
+            match says.try_recv() {
+                Ok(Say::Set(s)) => stage.set(s),
+                Ok(Say::End(tx)) => break 'run Some(tx),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break 'run None,
+            }
+        }
+        for (event, h) in EVENTS.take() {
+            stage.on_event(event, HWND(h as *mut _));
+        }
+        let next = stage.step();
+        let now = stage.time();
+        let ms = if next.is_some_and(|t| t <= now) {
+            next_frame();
+            0
+        } else {
+            next.map_or(INFINITE, |t| (t - now) as u32)
+        };
+        let mut wait = vec![HANDLE(wake.as_raw_handle())];
+        wait.extend(stage.hosts.iter().map(|o| HANDLE(o.process.as_raw_handle())));
+        unsafe {
+            let which = MsgWaitForMultipleObjects(Some(&wait), false, ms, QS_ALLINPUT).0 as usize;
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            if (1..wait.len()).contains(&which) {
+                stage.forget(which - 1);
+            }
+        }
+    };
+    drop(stage);
+    if let Some(tx) = done {
+        let _ = tx.send(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::overlay::ours;
+    use super::*;
+    use std::thread::sleep;
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+    const STYLE: Style = Style { theme: Theme::Outline, accent: [255, 90, 0], dark: true, opacity: 80, smooth: true };
+
+    /// Five seconds old, and without Start's windows: the panel is never found.
+    fn stage(theme: Theme) -> Stage {
+        let start = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        Stage { style: Style { theme, ..STYLE }, hosts: Vec::new(), others: Vec::new(), seen: Seen::new(), finder: Finder::default(), look: None, line: None, blur: None, drawn: None, now: 0, start }
+    }
+
+    #[test]
+    fn start_stays_solid_when_the_panel_is_not_found() {
+        let mut s = stage(Theme::Frosted);
+        s.seen.note(Notice::Shown(Which::Search), 0);
+        s.look = Some(0);
+        // It gives up. Whatever wakes it later must not fade Start with nothing blurred below.
+        assert_eq!((s.step(), s.look, s.now), (None, None, 0));
+        assert_eq!((s.step(), s.now), (None, 0));
+    }
+
+    #[test]
+    fn nothing_stays_when_the_program_of_start_ends() {
+        for which in [Which::Start, Which::Search] {
+            let mut s = stage(Theme::Outline);
+            let process = unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None).unwrap().0) };
+            s.hosts.push(Host { h: HWND::default(), which, process, _moves: Hook::new(on_event, EVENT_OBJECT_LOCATIONCHANGE, std::process::id(), 0) });
+            s.seen.note(Notice::Shown(Which::Search), 0);
+            s.forget(0);
+            assert!(!s.seen.is_open() && s.look.is_none(), "{which:?}");
+        }
+    }
+
+    /// One that hangs would undo what the next one has done. Needs no key.
+    #[test]
+    #[ignore]
+    fn the_next_one_waits_until_the_last_one_is_gone() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let last = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let t = StartMenu::start(STYLE).unwrap();
+        assert!(!t.stop());
+        drop(last);
+        let since = Instant::now();
+        while t.set(STYLE) {
+            assert!(since.elapsed() < Duration::from_secs(3));
+            sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// For a thread that does not answer. The rest is undone by it, or by the next start.
+    #[test]
+    #[ignore]
+    fn it_can_be_made_solid_without_the_thread() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let h = host(Which::Search);
+        assert!(can_fade(h));
+        unsafe { SetLayeredWindowAttributes(h, COLORREF(0), 128, LWA_ALPHA) }.unwrap();
+        make_solid();
+        assert_eq!(alpha_of(h), Some(255));
+        restore();
+        assert_eq!(alpha_of(h), None);
+    }
+
+    /// Those that open the real Start menu.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Opens or closes Start.
+    fn press(ms: u64) {
+        unsafe {
+            keybd_event(VK_LWIN.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+            keybd_event(VK_LWIN.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+        }
+        sleep(Duration::from_millis(ms));
+    }
+
+    fn host(which: Which) -> HWND {
+        core_windows().into_iter().find(|h| which_of(*h) == Some(which)).expect("Start's program does not run")
+    }
+
+    fn shown() -> Vec<HWND> {
+        ours().into_iter().filter(|h| unsafe { IsWindowVisible(*h) }.as_bool()).collect()
+    }
+
+    fn style_of(h: HWND) -> isize {
+        unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) }
+    }
+
+    /// Percent of 255, None if it has none of its own.
+    fn alpha_of(h: HWND) -> Option<u8> {
+        let mut a = 0;
+        unsafe { GetLayeredWindowAttributes(h, None, Some(&mut a), None) }.is_ok().then_some(a)
+    }
+
+    /// Needs no key: Start stays closed.
+    #[test]
+    #[ignore]
+    fn a_forced_end_is_undone() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let both = [host(Which::Start), host(Which::Search)];
+        let before = both.map(style_of);
+        for h in both {
+            assert!(can_fade(h));
+            unsafe { SetLayeredWindowAttributes(h, COLORREF(0), 128, LWA_ALPHA) }.unwrap();
+        }
+        assert_eq!(both.map(alpha_of), [Some(128); 2]);
+        // A Paddock that starts later.
+        restore();
+        assert_eq!((both.map(style_of), both.map(alpha_of)), (before, [None; 2]));
+        assert!(both.iter().all(|h| unsafe { GetPropW(*h, MARK) }.is_invalid()));
+    }
+
+    /// One that something else has made see-through is not ours to undo.
+    #[test]
+    #[ignore]
+    fn only_what_is_marked_is_undone() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let h = host(Which::Search);
+        assert!(can_fade(h));
+        unsafe { RemovePropW(h, MARK) }.unwrap();
+        assert!(!can_fade(h));
+        restore();
+        assert_eq!(alpha_of(h), Some(255));
+        unsafe { SetPropW(h, MARK, Some(HANDLE(1 as _))) }.unwrap();
+        restore();
+        assert_eq!(alpha_of(h), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn start_is_solid_again_after_frosted() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let both = [host(Which::Start), host(Which::Search)];
+        assert!(cloaked(both[1]), "Start is open");
+        let before = both.map(style_of);
+        let t = StartMenu::start(Style { theme: Theme::Frosted, ..STYLE }).unwrap();
+        sleep(Duration::from_millis(300));
+        assert_eq!(both.map(alpha_of), [Some(255); 2]);
+        press(900);
+        let (open, places) = (both.map(alpha_of), shown().iter().map(|h| rect(place(*h))).collect::<Vec<_>>());
+        let panel = Finder::default().panel(both[1], Some(both[0])).map(|p| p.0);
+        press(100);
+        let (closed, left) = (both.map(alpha_of), shown().len());
+        assert!(t.stop());
+        assert_eq!((open, closed, left), ([Some(204); 2], [Some(255); 2], 0));
+        assert!(places.len() == 2 && places.contains(&panel.expect("no panel")));
+        assert_eq!((both.map(style_of), both.map(alpha_of)), (before, [None; 2]));
+        assert!(both.iter().all(|h| unsafe { GetPropW(*h, MARK) }.is_invalid()));
+    }
+
+    #[test]
+    #[ignore]
+    fn a_line_is_around_the_real_start_menu() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let search = host(Which::Search);
+        assert!(cloaked(search), "Start is open");
+        let t = StartMenu::start(STYLE).unwrap();
+        sleep(Duration::from_millis(300));
+        assert!(shown().is_empty());
+        press(900);
+        let all = shown();
+        let front = program_of(unsafe { GetForegroundWindow() });
+        let (panel, work, dpi) = Finder::default().panel(search, Some(host(Which::Start))).expect("no panel");
+        let at = drawing_of(Theme::Outline, panel, work, STYLE.accent, dpi).2;
+        let places: Vec<_> = all.iter().map(|h| rect(place(*h))).collect();
+        press(100);
+        let left = shown().len();
+        assert_eq!(places, [at]);
+        assert_eq!((front.as_str(), left), ("SearchHost.exe", 0));
+        assert!(t.stop());
+        assert!(ours().is_empty());
+    }
+}

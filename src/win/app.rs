@@ -1841,7 +1841,11 @@ impl App {
                 self.note_light_at_end(current);
                 return;
             }
-            Step::Nothing => return,
+            Step::Nothing => {
+                // Another failure later is told again.
+                self.dark_failed = false;
+                return;
+            }
         };
         let changed = *known != before;
         // On disk first, so that the next start can undo it after a crash.

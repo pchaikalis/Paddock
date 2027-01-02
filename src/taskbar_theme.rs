@@ -96,8 +96,10 @@ fn distance_and_normal(r: &Rect, radius: f32, x: f32, y: f32) -> (f32, (f32, f32
     let (cx, cy) = (x - r.x as f32 - hw, y - r.y as f32 - hh);
     let qx = cx.abs() - hw + radius;
     let qy = cy.abs() - hh + radius;
-    let corner = qx.max(0.0).hypot(qy.max(0.0));
-    let normal = if qx > 0.0 && qy > 0.0 {
+    let in_corner = qx > 0.0 && qy > 0.0;
+    // `hypot` is slow, and most points are in no corner.
+    let corner = if in_corner { (qx as f64 * qx as f64 + qy as f64 * qy as f64).sqrt() as f32 } else { qx.max(qy).max(0.0) };
+    let normal = if in_corner {
         (qx / corner * cx.signum(), qy / corner * cy.signum())
     } else if qx > qy {
         (cx.signum(), 0.0)
@@ -134,36 +136,101 @@ impl Sheet<'_> {
         }
     }
 
-    /// Puts whole pixels into `area`, one color from `same.0` to `same.1` in each row. Where parts
-    /// lie over each other, as while buttons move, the one with more alpha stays.
-    fn lay(&mut self, area: Rect, same: (i32, i32), color: impl Fn(f32, f32) -> [u8; 4]) {
-        let (left, right) = (area.x.max(0), (area.x + area.w).min(self.w));
+    /// Puts one part, whose edge reaches inward by `rim`. `color` gets the height of a point, how far it
+    /// is from the edge, and the normal there; further inside than `rim` only the height counts. So one
+    /// color is enough for the middle of each row.
+    /// `depths` is for parts that lie over others, as while buttons move: how far inside the pixels are
+    /// that are there already. The deepest stays, so that an edge inside another part does not show.
+    fn lay(&mut self, r: Rect, radius: i32, rim: i32, mut depths: Option<&mut [f32]>, color: impl Fn(f32, f32, (f32, f32)) -> [u8; 4]) {
+        let (left, right) = (r.x.max(0), (r.x + r.w).min(self.w));
         if left >= right {
             return;
         }
-        let (from, to) = (same.0.clamp(left, right), same.1.clamp(left, right));
-        for y in area.y.max(0)..(area.y + area.h).min(self.h) {
-            let start = (y * self.w * 4) as usize;
-            let row = &mut self.pixels[start..start + (self.w * 4) as usize];
-            let mut put = |from: i32, to: i32, c: [u8; 4]| {
-                // Most of Start's picture is empty.
-                if c[3] > 0 {
-                    row[from as usize * 4..to as usize * 4].as_chunks_mut::<4>().0.iter_mut().filter(|px| px[3] < c[3]).for_each(|px| *px = c);
+        for y in r.y.max(0)..(r.y + r.h).min(self.h) {
+            let same = straight(r, same_from(&r, radius, rim, y));
+            let (from, to) = (same.0.clamp(left, right), same.1.clamp(left, right));
+            let start = (y * self.w) as usize;
+            let row = &mut self.pixels[start * 4..(start + self.w as usize) * 4];
+            let mut depths = depths.as_deref_mut().map(|d| &mut d[start..start + self.w as usize]);
+            let mut put = |from: i32, to: i32, x: f32| {
+                let (far, normal) = distance_and_normal(&r, radius as f32, x, y as f32 + 0.5);
+                if inside(far) == 0.0 {
+                    return;
+                }
+                let span = from as usize..to as usize;
+                let pixels = &mut row[span.start * 4..span.end * 4].as_chunks_mut::<4>().0;
+                let Some(depths) = &mut depths else {
+                    let c = color(y as f32 + 0.5, far, normal);
+                    // Most of Start's picture is empty.
+                    if c[3] > 0 {
+                        pixels.fill(c);
+                    }
+                    return;
+                };
+                let (depths, far) = (&mut depths[span], far.max(-(rim + 1) as f32));
+                if matches!(depths, [d] if *d < far) {
+                    return;
+                }
+                let c = color(y as f32 + 0.5, far, normal);
+                for (px, d) in pixels.iter_mut().zip(depths) {
+                    // At the same depth the plainer one, whichever comes first.
+                    if far < *d || far == *d && u32::from_le_bytes(c) < u32::from_le_bytes(*px) {
+                        (*px, *d) = (c, far);
+                    }
                 }
             };
             for x in (left..from).chain(to..right) {
-                put(x, x + 1, color(x as f32 + 0.5, y as f32 + 0.5));
+                put(x, x + 1, x as f32 + 0.5);
             }
             if from < to {
-                put(from, to, color((same.0 + same.1) as f32 / 2.0, y as f32 + 0.5));
+                put(from, to, (same.0 + same.1) as f32 / 2.0);
             }
+        }
+    }
+
+    /// Puts all parts, which melt together where they lie over each other. `color` is that of one part.
+    fn lay_all<C: Fn(f32, f32, (f32, f32)) -> [u8; 4]>(&mut self, parts: &[Shape], moved: impl Fn(&Shape) -> Rect, rim: i32, color: impl Fn(Rect) -> C) {
+        let mut depths = Vec::new();
+        for (i, p) in parts.iter().enumerate() {
+            let alone = parts.iter().enumerate().all(|(j, o)| i == j || !overlap(&p.rect, &o.rect));
+            if !alone && depths.is_empty() {
+                depths = vec![f32::MAX; (self.w * self.h) as usize];
+            }
+            let r = moved(p);
+            self.lay(r, p.radius, rim, (!alone).then_some(&mut depths[..]), color(r));
         }
     }
 }
 
+/// From how far inside its ends this row of a part is the same: past the edge, and past the corners
+/// where they still bend it.
+fn same_from(r: &Rect, radius: i32, rim: i32, y: i32) -> i32 {
+    let radius = radius.min((r.w + 1) / 2).min((r.h + 1) / 2);
+    let depth = (y - r.y).min(r.y + r.h - 1 - y);
+    let (up, left) = (radius - depth, radius - rim - 1);
+    if depth <= rim || left <= 0 {
+        radius.max(rim)
+    } else if up <= 0 {
+        rim
+    } else {
+        // Where a circle that is smaller by the edge crosses this row.
+        rim.max(radius - ((left * left - up * up).max(0) as f32).sqrt() as i32)
+    }
+}
+
+fn overlap(a: &Rect, b: &Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+/// From where to where each row of a part is the same, if its corners or its edge reach inward by this.
+fn straight(r: Rect, by: i32) -> (i32, i32) {
+    (r.x + by + 1, (r.x + r.w - by - 1).max(r.x + by + 1))
+}
+
 /// White over black, each from 0 to 1, on a pixel of which `cover` is inside.
 fn white_on_black(white: f32, black: f32, cover: f32) -> [u8; 4] {
-    let byte = |v: f32| (v * cover * 255.0).round() as u8;
+    // Rounds, without the slow way for all numbers.
+    let byte = |v: f32| (v * cover * 255.0 + 0.5) as u8;
     let c = byte(white);
     [c, c, c, byte(white + black * (1.0 - white))]
 }
@@ -180,19 +247,20 @@ pub fn line_width(theme: Theme, dpi: u32) -> i32 {
 
 /// The color of Liquid's glass at a point of this part: bright where the edge faces the light,
 /// and a little where it faces away.
-fn glass(d: &Drawing, r: Rect, radius: i32, sheen: f32) -> impl Fn(f32, f32) -> [u8; 4] + use<> {
+fn glass(d: &Drawing, r: Rect) -> impl Fn(f32, f32, (f32, f32)) -> [u8; 4] + use<> {
     let (rim, bright) = (scale(RIM, d.dpi) as f32, BRIGHT * d.dpi as f32 / 96.0);
     let (ly, lx) = (LIGHT + d.turn).sin_cos();
     let shade = if d.dark { 0.16 } else { 0.10 };
-    move |x, y| {
-        let (far, (nx, ny)) = distance_and_normal(&r, radius as f32, x, y);
+    let sheen = if d.sheen { SHEEN } else { 0.0 };
+    let cube = |v: f32| v * v * v;
+    move |y, far, (nx, ny)| {
         let cover = inside(far);
         let dot = nx * lx + ny * ly;
-        let glint = dot.max(0.0).powi(3) + 0.55 * (-dot).max(0.0).powi(3);
+        let glint = cube(dot.max(0.0)) + 0.55 * cube((-dot).max(0.0));
         let t = (1.0 + far / rim).clamp(0.0, 1.0);
         let edge = cover - inside(far + bright);
         let sheen = sheen * (1.0 - (y - r.y as f32) / r.h as f32);
-        let white = (edge * (0.18 + 0.7 * glint) + 0.22 * t.powi(3) * glint + sheen).min(1.0);
+        let white = (edge * (0.18 + 0.7 * glint) + 0.22 * cube(t) * glint + sheen).min(1.0);
         let black = t * t * shade * (1.0 - 1.2 * dot.abs()).max(0.0);
         white_on_black(white, black, cover)
     }
@@ -205,7 +273,6 @@ pub fn paint(d: &Drawing, bar: Rect, at: Rect, pixels: &mut [u8]) {
     let mut sheet = Sheet { w: at.w, h: at.h, pixels };
     let moved = |p: &Shape| Rect { x: p.rect.x + bar.x - at.x, y: p.rect.y + bar.y - at.y, ..p.rect };
     let larger = |r: Rect, by: i32| Rect { x: r.x - by, y: r.y - by, w: r.w + 2 * by, h: r.h + 2 * by };
-    let straight = |r: Rect, radius: i32| (r.x + radius + 1, (r.x + r.w - radius - 1).max(r.x + radius + 1));
     if d.theme == Theme::Floating {
         let (reach, drop) = (s(REACH) as f32, s(DROP) as f32);
         for p in &d.parts {
@@ -219,22 +286,14 @@ pub fn paint(d: &Drawing, bar: Rect, at: Rect, pixels: &mut [u8]) {
         Theme::Plain => return,
         Theme::Dark => {
             let black = d.darkness as f32 / 100.0;
-            for p in &d.parts {
-                let (r, radius) = (moved(p), p.radius);
-                sheet.lay(r, straight(r, radius.max(width)), |x, y| {
-                    let far = distance(&r, radius as f32, x, y);
-                    let cover = inside(far);
-                    white_on_black(DARK_LINE * (cover - inside(far + width as f32)), black, cover)
-                });
-            }
+            sheet.lay_all(&d.parts, moved, width, |_| move |_, far, _| {
+                let cover = inside(far);
+                white_on_black(DARK_LINE * (cover - inside(far + width as f32)), black, cover)
+            });
             return;
         }
         Theme::Liquid => {
-            for p in &d.parts {
-                let (r, radius) = (moved(p), p.radius);
-                let sheen = if d.sheen { SHEEN } else { 0.0 };
-                sheet.lay(r, straight(r, radius.max(s(RIM))), glass(d, r, radius, sheen));
-            }
+            sheet.lay_all(&d.parts, moved, s(RIM), |r| glass(d, r));
             return;
         }
         Theme::Outline => (d.accent, 255.0),
@@ -468,6 +527,73 @@ mod tests {
         assert_eq!([at(80, 24), at(130, 24)], [at(30, 24); 2]);
         // The corner of the second is empty, and the first shows there.
         assert_eq!(at(51, 4), at(30, 4));
+    }
+
+    /// Dark and Liquid, with these parts: where each begins and ends, its top and its corners.
+    fn melted(parts: &[(i32, i32, i32, i32)]) -> [Drawing; 2] {
+        let shape = |&(x, end, y, radius): &(i32, i32, i32, i32)| Shape { rect: Rect { x, y, w: end - x, h: 48 - 2 * y }, radius, key: 0 };
+        [Theme::Dark, Theme::Liquid].map(|t| Drawing { parts: parts.iter().map(shape).collect(), ..drawing(t, 0) })
+    }
+
+    #[test]
+    fn a_buried_edge_looks_like_the_inside() {
+        for radius in [0, 4, 12, 20] {
+            for d in melted(&[(10, 110, 2, radius), (60, 160, 2, radius)]) {
+                let at = painted(&d, BAR);
+                // Both ends that lie inside the other part, each with its corners.
+                for (x, y) in (60..110).flat_map(|x| (0..BAR.h).map(move |y| (x, y))) {
+                    let inside = at(if x < 85 { 35 } else { 135 }, y);
+                    assert_eq!(at(x, y), inside, "{:?} {radius} {x} {y}", d.theme);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_outline_of_melted_parts_stays() {
+        let (a, b) = ((10, 110, 2, 12), (60, 160, 2, 12));
+        for ((both, a), b) in melted(&[a, b]).iter().zip(melted(&[a])).zip(melted(&[b])) {
+            let [both, a, b] = [both, &a, &b].map(|d| painted(d, BAR));
+            for y in 0..BAR.h {
+                assert!((0..60).all(|x| both(x, y) == a(x, y)) && (110..BAR.w).all(|x| both(x, y) == b(x, y)), "{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn parts_side_by_side_look_as_if_alone() {
+        for gap in [0, 1, 6] {
+            let (a, b) = ((10, 80, 2, 12), (80 + gap, 160, 2, 12));
+            for ((both, a), b) in melted(&[a, b]).iter().zip(melted(&[a])).zip(melted(&[b])) {
+                let [both, a, b] = [both, &a, &b].map(|d| painted(d, BAR));
+                for (x, y) in (0..BAR.w).flat_map(|x| (0..BAR.h).map(move |y| (x, y))) {
+                    assert_eq!(both(x, y), if x < 80 { a(x, y) } else { b(x, y) }, "{gap} {x} {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_part_that_is_deepest_decides_in_any_order() {
+        // One is thinner, one is small, and one overlaps nothing.
+        let parts = [(5, 90, 2, 20), (60, 130, 4, 8), (70, 100, 10, 14), (120, 150, 2, 0), (155, 190, 2, 12)];
+        let mut turned = parts;
+        turned.reverse();
+        for (d, other) in melted(&parts).into_iter().zip(melted(&turned)) {
+            let (at, other) = (painted(&d, BAR), painted(&other, BAR));
+            let alone = d.parts.iter().map(|p| painted(&Drawing { parts: vec![*p], ..d.clone() }, BAR)).collect::<Vec<_>>();
+            let same = if d.theme == Theme::Dark { 2.0 } else { 9.0 };
+            for (x, y) in (0..BAR.w).flat_map(|x| (0..BAR.h).map(move |y| (x, y))) {
+                let p = at(x, y);
+                assert_eq!(p, other(x, y), "{:?} {x} {y}", d.theme);
+                assert!(p[..3].iter().all(|c| *c <= p[3]), "{:?} {x} {y} {p:?}", d.theme);
+                // Further in than the edge reaches, a part looks the same everywhere.
+                let far = d.parts.iter().map(|p| distance(&p.rect, p.radius as f32, x as f32 + 0.5, y as f32 + 0.5).max(-same)).collect::<Vec<_>>();
+                let least = far.iter().copied().fold(f32::MAX, f32::min);
+                let fits = far.iter().zip(&alone).any(|(f, a)| *f <= least + 1e-4 && a(x, y) == p);
+                assert!(fits, "{:?} {x} {y} {p:?}", d.theme);
+            }
+        }
     }
 
     #[test]

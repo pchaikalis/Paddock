@@ -752,6 +752,9 @@ impl Worker {
             _ => shapes,
         };
         bar.seen = Some(new);
+        // The mover was there until now, and the drawing may still show what it told last. No taskbar
+        // has an empty box.
+        let untold = bar.shown_box == RECT::default();
         // Setting a shape causes notices, so only when something is different.
         if shapes != bar.shown || visible_box(bar.h) != bar.shown_box {
             change(|| show(bar.h, &shapes));
@@ -759,7 +762,7 @@ impl Worker {
             bar.shown = shapes;
         }
         let themed = (layout == Layout::Classic || hidden.is_none() && !bar.shown.is_empty()).then(|| bar.shown.clone());
-        if themed != bar.themed {
+        if untold || themed != bar.themed {
             taskbar_theme::follow(bar.h, themed.as_deref());
             bar.themed = themed;
         }

@@ -1,7 +1,8 @@
 //! Looks for the Windows taskbar: which parts of it stay visible, and giving back what was changed.
 
 use crate::layout::{Rect, scale};
-use serde::{Deserialize, Serialize};
+use serde::de::IntoDeserializer;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -27,9 +28,27 @@ pub enum Theme {
     Floating,
     /// What is behind shows through, blurred.
     Frosted,
+    /// Windows' dark mode, with a black of the chosen darkness.
+    Dark,
+    /// A glass edge that swings.
+    Liquid,
 }
 
-/// What Frosted has instead of the layout's own adjustments.
+/// What Windows can show now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Can {
+    pub blur: bool,
+    /// Its taskbar and Start are dark.
+    pub dark: bool,
+}
+
+/// For `deserialize_with`: one this version does not know is Plain.
+pub fn known_theme<'de, D: Deserializer<'de>>(d: D) -> Result<Theme, D::Error> {
+    let name = String::deserialize(d)?;
+    Ok(Theme::deserialize(IntoDeserializer::<D::Error>::into_deserializer(name)).unwrap_or_default())
+}
+
+/// What Frosted and Liquid have instead of the layout's own adjustments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Frost {
@@ -60,6 +79,8 @@ pub struct Adjust {
 pub const OPACITY: (u32, u32) = (40, 100);
 /// When all is solid, nothing shows through.
 pub const FROST_OPACITY: (u32, u32) = (40, 90);
+/// Of the black in Dark, in percent.
+pub const DARKNESS: (u32, u32) = (20, 60);
 pub const CORNERS: (i32, i32) = (0, 20);
 pub const FROST_CORNERS: (i32, i32) = (0, 8);
 pub const SPACE: (i32, i32) = (0, 12);
@@ -93,8 +114,12 @@ pub struct TaskbarSettings {
     pub classic: Adjust,
     pub clear: Adjust,
     pub dock: Adjust,
+    #[serde(deserialize_with = "known_theme")]
     pub theme: Theme,
     pub frost: Frost,
+    pub liquid: Frost,
+    #[serde(deserialize_with = "crate::model::whole")]
+    pub darkness: u32,
     /// Fades while it is not in use.
     pub fade: bool,
     /// The shape or opacity may not be normal. Saved before they are changed, and cleared when all is undone.
@@ -106,7 +131,7 @@ pub struct TaskbarSettings {
 impl Default for TaskbarSettings {
     fn default() -> Self {
         let dock = Adjust::default();
-        TaskbarSettings { on: false, layout: Layout::Dock, classic: dock, clear: Adjust { corners: 8, ..dock }, dock, theme: Theme::Plain, frost: Frost::default(), fade: false, changed: false, alignment_before: None }
+        TaskbarSettings { on: false, layout: Layout::Dock, classic: dock, clear: Adjust { corners: 8, ..dock }, dock, theme: Theme::Plain, frost: Frost::default(), liquid: Frost { opacity: 70, corners: 20 }, darkness: 30, fade: false, changed: false, alignment_before: None }
     }
 }
 
@@ -128,32 +153,38 @@ impl TaskbarSettings {
         }
     }
 
-    /// What shows. In Clear, Frosted would need a window for every button. `blur`: Windows can do it.
-    pub fn theme_now(&self, blur: bool) -> Theme {
+    /// What shows. In Clear, Frosted would need a window for every button.
+    pub fn theme_now(&self, can: Can) -> Theme {
         match self.theme {
-            Theme::Frosted if !blur || self.layout == Layout::Clear => Theme::Plain,
+            Theme::Frosted if !can.blur || self.layout == Layout::Clear => Theme::Plain,
+            Theme::Dark if !can.dark => Theme::Plain,
             t => t,
         }
     }
 
     /// The adjustments that count.
-    pub fn look_now(&self, blur: bool) -> Adjust {
-        match self.theme_now(blur) {
+    pub fn look_now(&self, can: Can) -> Adjust {
+        match self.theme_now(can) {
             Theme::Frosted => Adjust { opacity: self.frost.opacity, corners: self.frost.corners, ..self.now() },
+            // Without blur it has those of the layout.
+            Theme::Liquid if can.blur => Adjust { opacity: self.liquid.opacity, corners: self.liquid.corners, ..self.now() },
+            Theme::Dark => Adjust { opacity: 100, ..self.now() },
             _ => self.now(),
         }
     }
 
-    pub fn set_opacity(&mut self, n: u32, blur: bool) {
-        match self.theme_now(blur) {
+    pub fn set_opacity(&mut self, n: u32, can: Can) {
+        match self.theme_now(can) {
             Theme::Frosted => self.frost.opacity = n,
+            Theme::Liquid if can.blur => self.liquid.opacity = n,
             _ => self.now_mut().opacity = n,
         }
     }
 
-    pub fn set_corners(&mut self, n: i32, blur: bool) {
-        match self.theme_now(blur) {
+    pub fn set_corners(&mut self, n: i32, can: Can) {
+        match self.theme_now(can) {
             Theme::Frosted => self.frost.corners = frost_corners(n),
+            Theme::Liquid if can.blur => self.liquid.corners = n,
             _ => self.now_mut().corners = n,
         }
     }
@@ -161,6 +192,9 @@ impl TaskbarSettings {
     pub fn clamp(&mut self) {
         self.frost.opacity = self.frost.opacity.clamp(FROST_OPACITY.0, FROST_OPACITY.1);
         self.frost.corners = frost_corners(self.frost.corners);
+        self.liquid.opacity = self.liquid.opacity.clamp(FROST_OPACITY.0, FROST_OPACITY.1);
+        self.liquid.corners = self.liquid.corners.clamp(CORNERS.0, CORNERS.1);
+        self.darkness = self.darkness.clamp(DARKNESS.0, DARKNESS.1);
         for a in [&mut self.classic, &mut self.clear, &mut self.dock] {
             a.opacity = a.opacity.clamp(OPACITY.0, OPACITY.1);
             a.corners = a.corners.clamp(CORNERS.0, CORNERS.1);
@@ -498,25 +532,28 @@ mod tests {
         all.iter().map(|rect| Button { rect: *rect, key: 5 }).collect()
     }
 
+    const ALL: Can = Can { blur: true, dark: true };
+
     #[test]
     fn frosted_keeps_the_adjustments_of_the_layouts() {
         let mut t = TaskbarSettings { on: true, theme: Theme::Frosted, ..Default::default() };
         t.dock = Adjust { opacity: 77, corners: 14, space: 3, full: true };
-        assert_eq!(t.look_now(true), Adjust { opacity: 70, corners: 8, space: 3, full: true });
-        t.set_opacity(55, true);
-        t.set_corners(5, true);
+        assert_eq!(t.look_now(ALL), Adjust { opacity: 70, corners: 8, space: 3, full: true });
+        t.set_opacity(55, ALL);
+        t.set_corners(5, ALL);
         assert_eq!((t.frost, t.dock.opacity, t.dock.corners), (Frost { opacity: 55, corners: 4 }, 77, 14));
         t.theme = Theme::Outline;
-        assert_eq!(t.look_now(true), t.dock);
+        assert_eq!(t.look_now(ALL), t.dock);
     }
 
     #[test]
     fn frosted_is_plain_where_it_is_not_possible() {
         let mut t = TaskbarSettings { theme: Theme::Frosted, layout: Clear, ..Default::default() };
-        assert_eq!((t.theme_now(true), t.look_now(true)), (Theme::Plain, t.clear));
+        assert_eq!((t.theme_now(ALL), t.look_now(ALL)), (Theme::Plain, t.clear));
         t.layout = Dock;
-        assert_eq!((t.theme_now(true), t.theme_now(false)), (Theme::Frosted, Theme::Plain));
-        t.set_opacity(60, false);
+        let no_blur = Can { blur: false, ..ALL };
+        assert_eq!((t.theme_now(ALL), t.theme_now(no_blur)), (Theme::Frosted, Theme::Plain));
+        t.set_opacity(60, no_blur);
         assert_eq!((t.dock.opacity, t.frost.opacity), (60, 70));
     }
 
@@ -527,6 +564,48 @@ mod tests {
         let mut t: TaskbarSettings = serde_json::from_str(r#"{"frost":{"opacity":100.0,"corners":7}}"#).unwrap();
         t.clamp();
         assert_eq!(t.frost, Frost { opacity: 90, corners: 8 });
+        assert_eq!((t.liquid, t.darkness), (Frost { opacity: 70, corners: 20 }, 30));
+        for (n, right) in [(5, 20), (99, 60)] {
+            let mut t: TaskbarSettings = serde_json::from_str(&format!(r#"{{"liquid":{{"opacity":100.0,"corners":99}},"darkness":{n}}}"#)).unwrap();
+            t.clamp();
+            assert_eq!((t.liquid, t.darkness), (Frost { opacity: 90, corners: 20 }, right));
+        }
+    }
+
+    #[test]
+    fn liquid_keeps_the_adjustments_of_the_layouts() {
+        let mut t = TaskbarSettings { theme: Theme::Liquid, ..Default::default() };
+        t.dock = Adjust { opacity: 77, corners: 14, space: 3, full: true };
+        assert_eq!(t.look_now(ALL), Adjust { opacity: 70, corners: 20, space: 3, full: true });
+        t.set_opacity(55, ALL);
+        t.set_corners(5, ALL);
+        assert_eq!((t.liquid, t.frost, t.dock.opacity), (Frost { opacity: 55, corners: 5 }, Frost::default(), 77));
+        t.layout = Layout::Clear;
+        assert_eq!((t.theme_now(ALL), t.look_now(ALL).opacity), (Theme::Liquid, 55));
+    }
+
+    #[test]
+    fn liquid_without_blur_has_the_look_of_the_layout() {
+        let can = Can { blur: false, ..ALL };
+        let mut t = TaskbarSettings { theme: Theme::Liquid, ..Default::default() };
+        assert_eq!((t.theme_now(can), t.look_now(can)), (Theme::Liquid, t.dock));
+        t.set_corners(4, can);
+        assert_eq!((t.dock.corners, t.liquid.corners), (4, 20));
+    }
+
+    #[test]
+    fn dark_is_solid_and_needs_dark_mode() {
+        let mut t = TaskbarSettings { theme: Theme::Dark, ..Default::default() };
+        t.dock.opacity = 60;
+        assert_eq!((t.theme_now(ALL), t.look_now(ALL).opacity, t.darkness), (Theme::Dark, 100, 30));
+        let light = Can { dark: false, ..ALL };
+        assert_eq!((t.theme_now(light), t.look_now(light)), (Theme::Plain, t.dock));
+    }
+
+    #[test]
+    fn an_unknown_theme_is_plain() {
+        let t: TaskbarSettings = serde_json::from_str(r#"{"on":true,"theme":"Glitter","darkness":99.0}"#).unwrap();
+        assert_eq!((t.on, t.theme), (true, Theme::Plain));
     }
 
     #[test]

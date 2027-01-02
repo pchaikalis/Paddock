@@ -78,7 +78,8 @@ impl Sheet<'_> {
 /// Of the line or the light edge, inside the edge of a part.
 pub fn line_width(theme: Theme, dpi: u32) -> i32 {
     match theme {
-        Theme::Plain => 0,
+        // Dark and Liquid are not drawn yet.
+        Theme::Plain | Theme::Dark | Theme::Liquid => 0,
         Theme::Outline => scale(2, dpi),
         Theme::Floating | Theme::Frosted => scale(1, dpi),
     }
@@ -102,7 +103,7 @@ pub fn paint(d: &Drawing, bar: Rect, at: Rect, pixels: &mut [u8]) {
     }
     let width = line_width(d.theme, d.dpi);
     let (color, strength) = match d.theme {
-        Theme::Plain => return,
+        Theme::Plain | Theme::Dark | Theme::Liquid => return,
         Theme::Outline => (d.accent, 255.0),
         Theme::Floating | Theme::Frosted => ([255; 3], EDGE),
     };

@@ -415,7 +415,7 @@ fn draw_theme(c: &mut Canvas, t: Theme, r: Rect, rows: i32, dpi: u32, look: &Loo
     let s = |n| scale(n, dpi);
     let mix = |a: Rgb, b: Rgb, of_b: u32| std::array::from_fn(|i| ((a[i] as u32 * (100 - of_b) + b[i] as u32 * of_b) / 100) as u8);
     match t {
-        Theme::Plain => c.round(r, s(4), look.line),
+        Theme::Plain | Theme::Dark | Theme::Liquid => c.round(r, s(4), look.line),
         Theme::Outline => c.framed(r, s(4), s(2), icons, look.line),
         Theme::Floating => {
             for (n, dark) in [(4, 15), (3, 30), (2, 45)] {

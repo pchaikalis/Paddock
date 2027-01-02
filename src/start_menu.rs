@@ -3,7 +3,7 @@
 
 use crate::layout::{Rect, scale};
 use crate::motion::ease;
-use crate::taskbar::{Shape, Theme};
+use crate::taskbar::{Can, DARKNESS, Shape, Theme, known_theme};
 use crate::taskbar_theme::{Drawing, line_width, room};
 use serde::{Deserialize, Serialize};
 
@@ -11,10 +11,14 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct StartSettings {
     pub on: bool,
+    #[serde(deserialize_with = "known_theme")]
     pub theme: Theme,
-    /// Percent, only with Frosted.
+    /// Percent, with Frosted and Liquid.
     #[serde(deserialize_with = "crate::model::whole")]
     pub opacity: u32,
+    /// Of the black in Dark, in percent.
+    #[serde(deserialize_with = "crate::model::whole")]
+    pub darkness: u32,
 }
 
 /// Text and icons fade too: with less, small text is hard to read.
@@ -22,18 +26,33 @@ pub const OPACITY: (u32, u32) = (60, 90);
 
 impl Default for StartSettings {
     fn default() -> Self {
-        StartSettings { on: false, theme: Theme::Plain, opacity: 80 }
+        StartSettings { on: false, theme: Theme::Plain, opacity: 80, darkness: 30 }
     }
 }
 
 impl StartSettings {
     pub fn clamp(&mut self) {
         self.opacity = self.opacity.clamp(OPACITY.0, OPACITY.1);
+        self.darkness = self.darkness.clamp(DARKNESS.0, DARKNESS.1);
     }
 
-    /// What shows. `blur`: Windows can do it.
-    pub fn theme_now(&self, blur: bool) -> Theme {
-        if self.theme == Theme::Frosted && !blur { Theme::Plain } else { self.theme }
+    /// What shows.
+    pub fn theme_now(&self, can: Can) -> Theme {
+        match self.theme {
+            Theme::Frosted if !can.blur => Theme::Plain,
+            Theme::Dark if !can.dark => Theme::Plain,
+            t => t,
+        }
+    }
+
+    /// Of Start itself, in percent: 100 if it stays solid.
+    pub fn opacity_now(&self, can: Can) -> u32 {
+        match self.theme_now(can) {
+            Theme::Dark => 100 - self.darkness,
+            Theme::Frosted => self.opacity,
+            Theme::Liquid if can.blur => self.opacity,
+            _ => 100,
+        }
     }
 }
 
@@ -157,23 +176,32 @@ mod tests {
     #[test]
     fn it_is_off_and_plain_at_first() {
         let s: Settings = serde_json::from_str(r#"{"version":1}"#).unwrap();
-        assert_eq!(s.start_menu, StartSettings { on: false, theme: Theme::Plain, opacity: 80 });
+        assert_eq!(s.start_menu, StartSettings { on: false, theme: Theme::Plain, opacity: 80, darkness: 30 });
     }
 
     #[test]
     fn nonsense_in_the_file_is_put_right() {
-        for (n, right) in [("0", 60), ("1000", 90), ("75.4", 75)] {
-            let mut s: Settings = serde_json::from_str(&format!(r#"{{"version":1,"start_menu":{{"on":true,"theme":"Frosted","opacity":{n}}}}}"#)).unwrap();
+        for (n, right, dark, darkness) in [("0", 60, "5", 20), ("1000", 90, "99", 60), ("75.4", 75, "45.6", 45)] {
+            let mut s: Settings = serde_json::from_str(&format!(r#"{{"version":1,"start_menu":{{"on":true,"theme":"Frosted","opacity":{n},"darkness":{dark}}}}}"#)).unwrap();
             s.clamp();
-            assert_eq!(s.start_menu, StartSettings { on: true, theme: Theme::Frosted, opacity: right });
+            assert_eq!(s.start_menu, StartSettings { on: true, theme: Theme::Frosted, opacity: right, darkness });
         }
     }
 
     #[test]
     fn frosted_is_plain_without_blur() {
-        let now = |theme, blur| StartSettings { theme, ..Default::default() }.theme_now(blur);
+        let now = |theme, blur| StartSettings { theme, ..Default::default() }.theme_now(Can { blur, dark: true });
         assert_eq!([now(Theme::Frosted, true), now(Theme::Frosted, false)], [Theme::Frosted, Theme::Plain]);
         assert_eq!([now(Theme::Outline, false), now(Theme::Floating, false)], [Theme::Outline, Theme::Floating]);
+    }
+
+    #[test]
+    fn how_solid_start_is() {
+        const ALL: Can = Can { blur: true, dark: true };
+        let now = |theme, can| StartSettings { theme, darkness: 45, ..Default::default() }.opacity_now(can);
+        let no_blur = Can { blur: false, dark: true };
+        assert_eq!([now(Theme::Dark, ALL), now(Theme::Liquid, ALL), now(Theme::Frosted, ALL), now(Theme::Outline, ALL)], [55, 80, 80, 100]);
+        assert_eq!([now(Theme::Dark, no_blur), now(Theme::Liquid, no_blur)], [55, 100]);
     }
 
     #[test]

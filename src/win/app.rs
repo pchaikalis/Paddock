@@ -24,7 +24,7 @@ use crate::shelf::{self, Failed, Shelf};
 use crate::store::{self, Loaded};
 use crate::style::Style;
 use crate::start_menu::StartSettings;
-use crate::taskbar::{Layout, TaskbarSettings, Theme, enter_classic, leave_classic};
+use crate::taskbar::{Can, Layout, TaskbarSettings, Theme, enter_classic, leave_classic};
 use crate::veil as hiding;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -705,8 +705,8 @@ pub fn apply(change: Change) {
         }
         Change::Taskbar(on) => change_taskbar(|t| t.on = on),
         Change::TaskbarLayout(l) => change_taskbar(|t| t.layout = l),
-        Change::TaskbarOpacity(n) => change_taskbar(|t| t.set_opacity(n, overlay::blur_for(t.theme) == Blur::Yes)),
-        Change::TaskbarCorners(n) => change_taskbar(|t| t.set_corners(n as i32, overlay::blur_for(t.theme) == Blur::Yes)),
+        Change::TaskbarOpacity(n) => change_taskbar(|t| t.set_opacity(n, can(t.theme))),
+        Change::TaskbarCorners(n) => change_taskbar(|t| t.set_corners(n as i32, can(t.theme))),
         Change::TaskbarSpace(n) => change_taskbar(|t| t.now_mut().space = n as i32),
         Change::TaskbarTheme(n) => change_taskbar(|t| t.theme = n),
         Change::TaskbarFade(on) => change_taskbar(|t| t.fade = on),
@@ -756,6 +756,11 @@ fn refresh() {
     with(App::refresh);
     // Folder windows can have a look in dark mode only, and the page says so.
     show_values();
+}
+
+/// What Windows can show now. It is asked about blur only if the theme needs it.
+fn can(theme: Theme) -> Can {
+    Can { blur: overlay::blur_for(theme) == Blur::Yes, dark: ui::dark_taskbar() }
 }
 
 fn change_taskbar(change: impl FnOnce(&mut TaskbarSettings)) {
@@ -1330,7 +1335,7 @@ impl App {
             move_items: s.move_items,
             taskbar: s.taskbar.on,
             layout: s.taskbar.layout,
-            adjust: s.taskbar.look_now(overlay::blur_for(s.taskbar.theme) == Blur::Yes),
+            adjust: s.taskbar.look_now(can(s.taskbar.theme)),
             taskbar_supported: self.taskbar_supported,
             theme: s.taskbar.theme,
             blur: overlay::blur_for(s.taskbar.theme),
@@ -1750,7 +1755,7 @@ impl App {
     /// None: as Windows shows it.
     fn wanted_start_menu(&self) -> Option<start_menu::Style> {
         let t = &self.settings.start_menu;
-        let theme = t.theme_now(overlay::blur_for(t.theme) == Blur::Yes);
+        let theme = t.theme_now(can(t.theme));
         let smooth = self.settings.animations && steps::windows_animates();
         let wanted = t.on && theme != Theme::Plain && !ui::high_contrast();
         wanted.then(|| start_menu::Style { theme, accent: ui::Look::now().accent, dark: ui::dark_taskbar(), opacity: t.opacity, smooth })
@@ -1798,8 +1803,8 @@ impl App {
     fn wanted_taskbar(&self) -> Wanted {
         let t = &self.settings.taskbar;
         let smooth = self.settings.animations && steps::windows_animates();
-        let blur = overlay::blur_for(t.theme) == Blur::Yes;
-        let (theme, adjust, look) = (t.theme_now(blur), t.look_now(blur), ui::Look::now());
+        let can = can(t.theme);
+        let (theme, adjust, look) = (t.theme_now(can), t.look_now(can), ui::Look::now());
         let style = taskbar_theme::Style { theme, accent: look.accent, dark: ui::dark_taskbar(), opacity: adjust.opacity, fade: t.fade, smooth };
         Wanted { layout: t.layout, adjust, smooth, theme: ((theme != Theme::Plain || t.fade) && !ui::high_contrast()).then_some(style) }
     }

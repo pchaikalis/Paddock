@@ -103,7 +103,7 @@ pub fn blur() -> Blur {
 
 /// Asks Windows only if the theme needs it.
 pub fn blur_for(theme: Theme) -> Blur {
-    if theme == Theme::Frosted { blur() } else { Blur::Yes }
+    if matches!(theme, Theme::Frosted | Theme::Liquid) { blur() } else { Blur::Yes }
 }
 
 /// 1: none, 3: small, 2: normal. The only ones Windows has for a blurred window. It gets no border.

@@ -267,8 +267,10 @@ mod tests {
 
     #[test]
     fn an_unknown_theme_is_plain() {
-        let s: StartSettings = serde_json::from_str(r#"{"on":true,"theme":"Glitter","opacity":70}"#).unwrap();
-        assert_eq!(s, StartSettings { on: true, theme: Theme::Plain, opacity: 70, darkness: 30 });
+        for (json, theme) in crate::taskbar::tests::THEMES {
+            let s: StartSettings = serde_json::from_str(&format!(r#"{{"on":true,"theme":{json},"opacity":70}}"#)).unwrap();
+            assert_eq!(s, StartSettings { on: true, theme, opacity: 70, darkness: 30 }, "{json}");
+        }
     }
 
     #[test]

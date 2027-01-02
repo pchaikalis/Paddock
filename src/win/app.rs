@@ -1906,13 +1906,13 @@ impl App {
 
     // ---- The Start menu ----
 
-    /// None: as Windows shows it.
+    /// None: as Windows shows it, also while Paddock closes.
     fn wanted_start_menu(&self) -> Option<start_menu::Style> {
         let t = &self.settings.start_menu;
         let can = can(t.theme);
         let theme = t.theme_now(can);
         let smooth = self.settings.animations && steps::windows_animates();
-        let wanted = t.on && theme != Theme::Plain && !ui::high_contrast();
+        let wanted = t.on && !self.ending && theme != Theme::Plain && !ui::high_contrast();
         wanted.then(|| start_menu::Style { theme, accent: ui::Look::now().accent, dark: ui::dark_taskbar(), opacity: t.opacity_now(can), blur: can.blur, smooth })
     }
 
@@ -1966,7 +1966,7 @@ impl App {
 
     /// Makes it look as the settings say.
     fn update_taskbar(&mut self) {
-        if !self.settings.taskbar.on {
+        if !self.settings.taskbar.on || self.ending {
             self.release_taskbar();
             return;
         }

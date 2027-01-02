@@ -2,7 +2,6 @@
 
 use crate::layout::{Rect, scale};
 use crate::motion::{FLOW_MS, INWARD_MS, SHAPE_MS, ease, swing};
-use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -43,10 +42,11 @@ pub struct Can {
     pub dark: bool,
 }
 
-/// For `deserialize_with`: one this version does not know is Plain.
+/// For `deserialize_with`: whatever this version does not know is Plain, or the whole file would count as damaged.
 pub fn known_theme<'de, D: Deserializer<'de>>(d: D) -> Result<Theme, D::Error> {
-    let name = String::deserialize(d)?;
-    Ok(Theme::deserialize(IntoDeserializer::<D::Error>::into_deserializer(name)).unwrap_or_default())
+    let v = serde_json::Value::deserialize(d)?;
+    // Serde would also take {"Dark": null}.
+    Ok(if v.is_string() { Theme::deserialize(v).unwrap_or_default() } else { Theme::Plain })
 }
 
 /// What Frosted and Liquid have instead of the layout's own adjustments.
@@ -573,7 +573,7 @@ pub fn leave_classic(current: Option<u32>, before: &mut Option<Before>) -> Align
 
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::Layout::*;
     use super::*;
 
@@ -592,6 +592,16 @@ mod tests {
     }
 
     const ALL: Can = Can { blur: true, dark: true };
+
+    /// As they can stand in the settings file, and how they are read.
+    pub const THEMES: [(&str, Theme); 6] = [
+        ("null", Theme::Plain),
+        ("3", Theme::Plain),
+        (r#"{"Dark":null}"#, Theme::Plain),
+        (r#"["Dark"]"#, Theme::Plain),
+        (r#""Glitter""#, Theme::Plain),
+        (r#""Dark""#, Theme::Dark),
+    ];
 
     #[test]
     fn frosted_keeps_the_adjustments_of_the_layouts() {
@@ -675,8 +685,10 @@ mod tests {
 
     #[test]
     fn an_unknown_theme_is_plain() {
-        let t: TaskbarSettings = serde_json::from_str(r#"{"on":true,"theme":"Glitter","darkness":99.0}"#).unwrap();
-        assert_eq!((t.on, t.theme), (true, Theme::Plain));
+        for (json, theme) in THEMES {
+            let t: TaskbarSettings = serde_json::from_str(&format!(r#"{{"on":true,"theme":{json},"darkness":99.0}}"#)).unwrap();
+            assert_eq!((t.on, t.theme, t.darkness), (true, theme, 99), "{json}");
+        }
     }
 
     #[test]

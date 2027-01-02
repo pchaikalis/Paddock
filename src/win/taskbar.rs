@@ -612,8 +612,8 @@ impl Worker {
         if smooth != self.mover.is_some() {
             self.mover = if smooth { Mover::start() } else { None };
             for b in &mut self.bars {
-                // Whatever shows now, it is set again.
-                (b.sent, b.shown_box) = (0, RECT::default());
+                // Whatever shows now, also of the theme, it is set again.
+                (b.sent, b.shown_box, b.themed) = (0, RECT::default(), None);
             }
         }
         // Classic does not need to know where the buttons are.

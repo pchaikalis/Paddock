@@ -37,6 +37,8 @@ pub struct Drawing {
     pub darkness: u32,
     /// Of Liquid's light, in radians. 0 is at rest.
     pub turn: f32,
+    /// Of Liquid, at the top of each part. Not for Start: its panel covers the middle.
+    pub sheen: bool,
 }
 
 /// Where that window goes on the screen: over the taskbar, larger by the shadow, but only on its monitor.
@@ -230,9 +232,7 @@ pub fn paint(d: &Drawing, bar: Rect, at: Rect, pixels: &mut [u8]) {
         Theme::Liquid => {
             for p in &d.parts {
                 let (r, radius) = (moved(p), p.radius);
-                // A round part over all of it is only Start's: the taskbar's have a margin. Its panel
-                // covers the middle, so no sheen is needed there.
-                let sheen = if radius > 0 && (r.w, r.h) == (bar.w, bar.h) { 0.0 } else { SHEEN };
+                let sheen = if d.sheen { SHEEN } else { 0.0 };
                 sheet.lay(r, straight(r, radius.max(s(RIM))), glass(d, r, radius, sheen));
             }
             return;
@@ -365,7 +365,7 @@ mod tests {
     const ACCENT: [u8; 3] = [200, 100, 50];
 
     fn drawing(theme: Theme, radius: i32) -> Drawing {
-        Drawing { theme, parts: vec![Shape { rect: Rect { x: 10, y: 2, w: 100, h: 44 }, radius, key: 0 }], accent: ACCENT, dpi: 96, dark: true, darkness: 30, turn: 0.0 }
+        Drawing { theme, parts: vec![Shape { rect: Rect { x: 10, y: 2, w: 100, h: 44 }, radius, key: 0 }], accent: ACCENT, dpi: 96, dark: true, darkness: 30, turn: 0.0, sheen: true }
     }
 
     /// The pixels, by their place on the taskbar.
@@ -436,13 +436,13 @@ mod tests {
     #[test]
     fn a_long_part_looks_as_if_every_pixel_was_computed() {
         // The straight stretch is copied: the first pixels after it must not differ from the last in it.
-        for theme in [Theme::Floating, Theme::Liquid] {
-            let at = painted(&drawing(theme, 8), BAR);
+        for (theme, radius, turn) in [0, 4, 8].into_iter().flat_map(|r| [(Theme::Floating, r, 0.0), (Theme::Liquid, r, 0.0), (Theme::Liquid, r, 1.0)]) {
+            let at = painted(&Drawing { turn, ..drawing(theme, radius) }, BAR);
+            // How far inside the part the last pixel before the stretch is.
+            let beside = radius.max(if theme == Theme::Liquid { RIM } else { 1 });
             for y in 0..BAR.h {
-                assert_eq!(at(60, y), at(19, y), "{theme:?} {y}");
-                assert_eq!(at(60, y), at(100, y), "{theme:?} {y}");
-                // These two are right beside it.
-                assert_eq!([at(18, y), at(101, y)], [at(60, y); 2], "{theme:?} {y}");
+                let all = [beside, beside + 1].map(|by| [at(10 + by, y), at(109 - by, y)]);
+                assert_eq!(all, [[at(60, y); 2]; 2], "{theme:?} {radius} {turn} {y}");
             }
         }
     }
@@ -476,6 +476,17 @@ mod tests {
         let (top, bottom, middle) = (at(60, 2), at(60, 45), at(60, 24));
         assert!(top[3] > bottom[3] && bottom[3] > middle[3], "{top:?} {bottom:?} {middle:?}");
         assert!(at(10, 24)[0] > at(109, 24)[0]);
+    }
+
+    #[test]
+    fn a_part_has_a_sheen_near_its_top() {
+        // Also a round one over all of the taskbar: that is not how Start is told apart.
+        for part in [drawing(Theme::Liquid, 20).parts[0], Shape { rect: BAR, radius: 20, key: 0 }] {
+            let d = Drawing { parts: vec![part], ..drawing(Theme::Liquid, 20) };
+            let at = painted(&d, BAR);
+            assert!(at(60, 12)[0] > at(60, 30)[0] && at(60, 30)[0] > 0, "{:?} {:?}", at(60, 12), at(60, 30));
+            assert_eq!(painted(&Drawing { sheen: false, ..d }, BAR)(60, 12), [0; 4]);
+        }
     }
 
     #[test]

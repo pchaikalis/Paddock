@@ -235,7 +235,7 @@ impl Over {
             return;
         };
         let parts = parts_or_whole(shapes, at);
-        let drawing = Drawing { theme: style.theme, parts: beyond(style.theme, &parts, at, screen, dpi), accent: style.accent, dpi, dark: style.dark, darkness: style.darkness, turn: 0.0 };
+        let drawing = Drawing { theme: style.theme, parts: beyond(style.theme, &parts, at, screen, dpi), accent: style.accent, dpi, dark: style.dark, darkness: style.darkness, turn: 0.0, sheen: true };
         if self.drawn.as_ref().is_some_and(|d| d.0 == drawing && d.1 == at) {
             return;
         }

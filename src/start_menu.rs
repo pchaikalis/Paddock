@@ -96,7 +96,7 @@ pub fn drawing_of(look: Drawing, panel: Rect, work: Rect) -> (Drawing, Rect, Rec
     let line = line_width(theme, dpi);
     let all = Rect { x: panel.x - line, y: panel.y - line, w: panel.w + 2 * line, h: panel.h + 2 * line };
     let part = Shape { rect: Rect { x: 0, y: 0, ..all }, radius: scale(RADIUS, dpi) + line, key: 0 };
-    (Drawing { parts: vec![part], ..look }, all, room(theme, all, work, dpi))
+    (Drawing { parts: vec![part], sheen: false, ..look }, all, room(theme, all, work, dpi))
 }
 
 /// Start is made of two windows. The one for the search is there all the time it is open, also
@@ -220,6 +220,12 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_theme_is_plain() {
+        let s: StartSettings = serde_json::from_str(r#"{"on":true,"theme":"Glitter","opacity":70}"#).unwrap();
+        assert_eq!(s, StartSettings { on: true, theme: Theme::Plain, opacity: 70, darkness: 30 });
+    }
+
+    #[test]
     fn frosted_is_plain_without_blur() {
         let now = |theme, blur| StartSettings { theme, ..Default::default() }.theme_now(Can { blur, dark: true });
         assert_eq!([now(Theme::Frosted, true), now(Theme::Frosted, false)], [Theme::Frosted, Theme::Plain]);
@@ -274,7 +280,7 @@ mod tests {
     }
 
     fn look(theme: Theme, dpi: u32) -> Drawing {
-        Drawing { theme, parts: Vec::new(), accent: [1, 2, 3], dpi, dark: true, darkness: 100, turn: 0.0 }
+        Drawing { theme, parts: Vec::new(), accent: [1, 2, 3], dpi, dark: true, darkness: 100, turn: 0.0, sheen: true }
     }
 
     #[test]
@@ -282,16 +288,17 @@ mod tests {
         let (d, all, at) = drawing_of(look(Theme::Dark, 96), PANEL, WORK);
         assert_eq!((all, at), (Rect { x: 542, y: 153, w: 836, h: 868 }, all));
         assert_eq!(d.parts, [Shape { rect: Rect { x: 0, y: 0, ..all }, radius: 9, key: 0 }]);
+        // In the middle of its width: near the top, and halfway down.
         let middle = |d: &Drawing, all: Rect| {
             let mut pixels = vec![0; (all.w * all.h * 4) as usize];
             crate::taskbar_theme::paint(d, all, all, &mut pixels);
-            pixels[((400 * all.w + 400) * 4 + 3) as usize]
+            [20, 400].map(|y| pixels[((y * all.w + 400) * 4 + 3) as usize])
         };
         // Black lies behind all of Start, but glass has no sheen there.
-        assert_eq!(middle(&d, all), 255);
+        assert_eq!(middle(&d, all), [255; 2]);
         let (d, all, _) = drawing_of(look(Theme::Liquid, 96), PANEL, WORK);
         assert_eq!((all, d.parts[0].radius), (Rect { x: 541, y: 152, w: 838, h: 870 }, 10));
-        assert_eq!(middle(&d, all), 0);
+        assert_eq!(middle(&d, all), [0; 2]);
     }
 
     #[test]

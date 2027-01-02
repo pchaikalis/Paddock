@@ -11,7 +11,7 @@ use super::watcher::Watcher;
 use super::worker::{self, Done, IconJob, Outbox};
 use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_FOLDER, WM_STEP, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, folders, helper, mouse, overlay::{self, Blur}, registry, relocate, settings_window, start_menu::{self, StartMenu}, taskbar::{self, Bars, Wanted}, taskbar_theme, ui, veil::{self, Veil}, wide};
 use crate::classic_menu;
-use crate::dark_mode::DarkMode;
+use crate::dark_mode::{DarkMode, Step};
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
 use crate::folders::{self as rules, Fit, FolderSettings, Support, View};
@@ -137,6 +137,8 @@ pub struct App {
     dark_entered: bool,
     /// High contrast kept Windows' mode from being switched or given back.
     dark_waits: bool,
+    /// The user has been told that it could not be switched, and it has not worked since.
+    dark_failed: bool,
     taskbar_supported: bool,
     folders_support: Support,
     /// Paddock is closing: nothing gets a look any more.
@@ -274,6 +276,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
             aligned: false,
             dark_entered: false,
             dark_waits: false,
+            dark_failed: false,
             taskbar_supported: true,
             folders_support: Support::default(),
             ending: false,
@@ -1542,8 +1545,11 @@ impl App {
         self.release_start_menu();
         self.release_taskbar();
         self.release_folders();
+        // Before the mode: telling all windows of that can take longer than Windows waits.
+        desktop::restore_icons();
         self.update_dark_mode();
         registry::finish_telling();
+        // If that did not work, there may be no Explorer for a moment.
         let start = Instant::now();
         while !desktop::restore_icons() {
             if start.elapsed() > Duration::from_secs(2) {
@@ -1820,21 +1826,23 @@ impl App {
         }
     }
 
-    /// Switches Windows to dark, or gives the earlier mode back. Only when that changes: what the
-    /// user chooses in Windows meanwhile stays.
+    /// Switches Windows to dark, or gives the earlier mode back.
     fn update_dark_mode(&mut self) {
         let on = self.dark_wanted();
         let before = self.settings.dark_mode;
-        if on == self.dark_entered && (on || before.before.is_none()) {
-            return;
-        }
-        self.dark_waits = ui::high_contrast();
-        if self.dark_waits {
-            return;
-        }
+        let step = before.step(on, self.dark_entered, ui::high_contrast());
+        self.dark_waits = step == Step::Wait;
         let current = registry::light_taskbar();
         let known = &mut self.settings.dark_mode;
-        let what = if on { known.enter(current) } else { known.leave(current) };
+        let what = match step {
+            Step::Enter => known.enter(current),
+            Step::Leave => known.leave(current),
+            Step::Wait => {
+                self.note_light_at_end(current);
+                return;
+            }
+            Step::Nothing => return,
+        };
         let changed = *known != before;
         // On disk first, so that the next start can undo it after a crash.
         let result = if on && changed && !self.save_now() {
@@ -1847,14 +1855,26 @@ impl App {
             self.settings.dark_mode = before;
             if let Some(e) = e {
                 let mode = if on { "switched to dark mode" } else { "switched back to light mode" };
-                self.tray.notify(&format!("Windows could not be {mode}: {e}"));
+                // A slider would tell it at each of its steps.
+                if !std::mem::replace(&mut self.dark_failed, true) {
+                    self.tray.notify(&format!("Windows could not be {mode}: {e}"));
+                }
                 self.save_now();
             }
             return;
         }
         self.dark_entered = on;
+        self.dark_failed = false;
         self.note_dark_mode();
         if changed && !on {
+            self.save_now();
+        }
+    }
+
+    /// Closing in high contrast: whether the user has chosen light meanwhile would be forgotten.
+    fn note_light_at_end(&mut self, current: Option<u32>) {
+        let used = self.ending && self.dark_entered && self.settings.uses_dark();
+        if used && self.settings.dark_mode.closes_in_contrast(current) {
             self.save_now();
         }
     }
@@ -1936,9 +1956,7 @@ impl App {
         let smooth = self.settings.animations && steps::windows_animates();
         let can = can(t.theme);
         let (theme, adjust, look) = (t.theme_now(can), t.look_now(can), ui::Look::now());
-        // In Clear it would need a window for every button.
-        let blur = can.blur && t.layout != Layout::Clear;
-        let style = taskbar_theme::Style { theme, accent: look.accent, dark: ui::dark_taskbar(), opacity: adjust.opacity, darkness: t.darkness, blur, fade: t.fade, smooth };
+        let style = taskbar_theme::Style { theme, accent: look.accent, dark: ui::dark_taskbar(), opacity: adjust.opacity, darkness: t.darkness, blur: t.blurs(can), fade: t.fade, smooth };
         Wanted { layout: t.layout, adjust, smooth, theme: ((theme != Theme::Plain || t.fade) && !ui::high_contrast()).then_some(style) }
     }
 

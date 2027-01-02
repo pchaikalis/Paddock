@@ -163,6 +163,11 @@ impl TaskbarSettings {
         }
     }
 
+    /// What is behind Frosted and Liquid shows blurred. In Clear it would need a window for every button.
+    pub fn blurs(&self, can: Can) -> bool {
+        can.blur && self.layout != Layout::Clear
+    }
+
     /// The adjustments that count.
     pub fn look_now(&self, can: Can) -> Adjust {
         match self.theme_now(can) {
@@ -175,9 +180,11 @@ impl TaskbarSettings {
     }
 
     pub fn set_opacity(&mut self, n: u32, can: Can) {
+        // It has a darkness instead, also while Plain shows in its place.
+        if self.theme == Theme::Dark {
+            return;
+        }
         match self.theme_now(can) {
-            // It has a darkness instead, also while Plain shows in its place.
-            _ if self.theme == Theme::Dark => {}
             Theme::Frosted => self.frost.opacity = n,
             Theme::Liquid if can.blur => self.liquid.opacity = n,
             _ => self.now_mut().opacity = n,
@@ -497,7 +504,8 @@ pub fn flow(pairs: &[(Shape, Shape)], passed: u64, bar: (i32, i32), dpi: u32) ->
         let (old, new) = (span(&a.rect, !upright), span(&b.rect, !upright));
         let longer = (to.1 - to.0) - (from.1 - from.0) >= scale(LONGER, dpi);
         let thin = if longer && passed < THIN_MS {
-            let most = (scale(BELOW_UNDERLINE, dpi) - new.0).clamp(0, scale(THINNER, dpi));
+            // Rounded down: a row that is only partly the underline's stays too.
+            let most = (BELOW_UNDERLINE * dpi as i32 / 96 - new.0).clamp(0, scale(THINNER, dpi));
             (most as f64 * (std::f64::consts::PI * passed as f64 / THIN_MS as f64).sin()).round() as i32
         } else {
             0
@@ -642,6 +650,13 @@ mod tests {
         assert_eq!((t.theme_now(can), t.look_now(can)), (Theme::Liquid, t.dock));
         t.set_corners(4, can);
         assert_eq!((t.dock.corners, t.liquid.corners), (4, 20));
+    }
+
+    #[test]
+    fn nothing_is_blurred_in_clear() {
+        let blurs = |layout, blur| TaskbarSettings { theme: Theme::Liquid, layout, ..Default::default() }.blurs(Can { blur, ..ALL });
+        assert_eq!([Dock, Classic, Clear].map(|l| blurs(l, true)), [true, true, false]);
+        assert_eq!([Dock, Classic, Clear].map(|l| blurs(l, false)), [false; 3]);
     }
 
     #[test]
@@ -923,7 +938,7 @@ mod tests {
 
     #[test]
     fn a_part_gets_thinner_but_never_cuts_an_underline() {
-        // Its last row is 42. A tile of Clear has less room below than a dock.
+        // Its last row is 42 of 48. A tile of Clear has less room below than a dock.
         for (y, thinnest) in [(2, 4), (4, 5)] {
             let part = |x, w| shape(x, y, w, 48 - 2 * y, 8);
             let top = |to, t| flow(&[(part(800, 44), to)], t, BAR, 96)[0].rect.y;
@@ -933,6 +948,17 @@ mod tests {
             for t in 0..=400 {
                 let r = flow(&[(part(800, 44), part(790, 64))], t, BAR, 96)[0].rect;
                 assert!(r.y + r.h > 42, "{y} {t}");
+            }
+        }
+        for dpi in [96, 120, 144, 168, 240] {
+            let s = |n| scale(n, dpi);
+            for y in [2, 4].map(s) {
+                let part = |x, w| shape(s(x), y, s(w), s(48) - 2 * y, s(8));
+                for t in 0..=400 {
+                    let r = flow(&[(part(800, 44), part(790, 64))], t, (s(1920), s(48)), dpi)[0].rect;
+                    // Also a row that is only partly its.
+                    assert!((r.y + r.h) * 96 >= 43 * dpi as i32, "{dpi} {y} {t} {r:?}");
+                }
             }
         }
     }

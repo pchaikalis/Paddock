@@ -260,7 +260,7 @@ impl Finder {
 /// What to draw, still without its part. Dark's black is behind Start, so it is opaque: how dark it
 /// gets is up to Start's own opacity.
 fn look_of(style: &Style, dpi: u32, turn: f32) -> Drawing {
-    Drawing { theme: style.theme, parts: Vec::new(), accent: style.accent, dpi, dark: style.dark, darkness: 100, turn }
+    Drawing { theme: style.theme, parts: Vec::new(), accent: style.accent, dpi, dark: style.dark, darkness: 100, turn, sheen: false }
 }
 
 /// While the panel is not where it is expected, it is looked for this often, for so long.
@@ -292,6 +292,11 @@ struct Stage {
 impl Drop for Stage {
     fn drop(&mut self) {
         self.clear();
+        // Tests have stages of their own, and must leave the real Start alone.
+        #[cfg(test)]
+        if std::thread::current().name() != Some(THREAD) {
+            return;
+        }
         restore();
     }
 }
@@ -669,7 +674,7 @@ mod tests {
         let mut s = drawn(Theme::Liquid);
         let first = s.sheet.as_ref().unwrap().dc;
         let before = s.drawn.as_ref().unwrap().0.turn;
-        sleep(Duration::from_millis(20));
+        s.start -= Duration::from_millis(20);
         assert!(s.step().is_some());
         // Painted again, in the same picture.
         assert!(s.drawn.as_ref().unwrap().0.turn > before);
@@ -687,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn the_black_is_there_before_start_gets_see_through() {
+    fn the_black_has_its_full_strength_at_once_and_the_others_fade_in() {
         let strength = |theme| stage(theme).line_strength();
         assert_eq!([strength(Theme::Dark), strength(Theme::Liquid), strength(Theme::Frosted)], [255, 0, 0]);
     }

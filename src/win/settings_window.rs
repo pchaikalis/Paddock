@@ -270,8 +270,10 @@ fn sliders_on(page: usize, v: &Values) -> impl Iterator<Item = &'static Slider> 
 
 /// Its place on the card, from the top. Darkness is where Opacity is otherwise.
 fn slot_of(s: &Slider) -> usize {
-    let others = SLIDERS.iter().filter(|o| o.page == s.page && ![DARKNESS, START_DARKNESS].contains(&o.id));
-    others.map(|o| o.id).position(|id| id == s.id).unwrap_or(0)
+    match s.id {
+        DARKNESS | START_DARKNESS => 0,
+        id => SLIDERS.iter().take_while(|o| o.id != id).filter(|o| o.page == s.page && ![DARKNESS, START_DARKNESS].contains(&o.id)).count(),
+    }
 }
 
 /// The switch that the sliders of a page need.
@@ -588,8 +590,24 @@ fn arrange(h: HWND) {
     FOLDER_BUTTONS.iter().for_each(|b| show(b.id, page == FOLDERS && SHOWN.get().is_some_and(|v| shows(b, &v))));
     for s in &SLIDERS {
         let on = SHOWN.get().is_some_and(|v| sliders_on(page, &v).any(|o| o.id == s.id));
+        if !on {
+            leave(h, s.id, page);
+        }
         show(s.id, on);
         show(s.id + ui::LABEL, on);
+    }
+}
+
+/// A control that is about to go must not keep the keyboard: the page's category gets it. Also when
+/// the window comes to the front again.
+fn leave(h: HWND, id: i32, page: usize) {
+    if FOCUS.get() == id {
+        FOCUS.set(PAGES[page].0);
+    }
+    unsafe {
+        if GetDlgItem(Some(h), id).is_ok_and(|c| c == GetFocus()) {
+            let _ = GetDlgItem(Some(h), PAGES[page].0).and_then(|c| SetFocus(Some(c)));
+        }
     }
 }
 
@@ -1082,6 +1100,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// With a window that is never shown. Another program is in front, as when blur is switched off in Windows.
+    #[test]
+    fn a_slider_that_goes_does_not_keep_the_keyboard() {
+        PAGE.set(TASKBAR);
+        create().unwrap();
+        show(&off());
+        FOCUS.set(OPACITY);
+        show(&Values { seconds: 9, ..off() });
+        assert_eq!(FOCUS.get(), OPACITY);
+        show(&Values { theme: Theme::Dark, ..off() });
+        assert_eq!(FOCUS.get(), PAGES[TASKBAR].0);
+        close();
     }
 
     #[test]

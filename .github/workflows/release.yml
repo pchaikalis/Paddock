@@ -84,4 +84,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           (cd release && sha256sum --check Paddock-Setup-*.exe.sha256)
+          # gh would add a second draft without a word, even next to a published release.
+          if found=$(gh release view "$TAG" 2>&1); then echo "There is a release for $TAG already."; exit 1; fi
+          [ "$found" = "release not found" ] || { echo "$found"; exit 1; }
           gh release create "$TAG" --draft --verify-tag --title "Paddock ${TAG#v}" --notes-file release/notes.md release/Paddock-Setup-*

@@ -82,7 +82,8 @@ there may land in a private copy.
    Sandbox.
 5. Publish the draft by hand.
 
-If a run fails, nothing is published. When a draft exists already, delete the draft before running it again.
+If a run fails, nothing is published. A run also stops when the version has a draft or a release already:
+delete the draft before running it again.
 
 The Rust version is fixed in `rust-toolchain.toml`. To move to a new one, change it there and run all checks.
 

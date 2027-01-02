@@ -65,38 +65,84 @@ const FIELD: i32 = 33;
 /// The search box is this near to the panel's upper edge once it stands.
 const FIELD_TOP: i32 = 30;
 
-/// Where the panel is. While Start itself shows, it can be narrower than the search window: then
-/// `field` is its search box. None if that is not Start as we know it, or it still slides.
-pub fn panel_of(search: Rect, field: Option<Rect>, work: Rect, dpi: u32) -> Option<Rect> {
+/// A child of Start, as UI Automation tells of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Child {
+    pub id: String,
+    pub class: String,
+    pub at: Rect,
+    /// Of a button that can be switched on.
+    pub on: bool,
+}
+
+/// Start's search box, what is below it, and the button that opens the panel of a linked phone.
+pub const BOX: &str = "SearchBoxToggleButton";
+pub const ROOT: &str = "TopLevelRoot";
+pub const PHONE_BUTTON: &str = "ShowHideCompanion";
+/// The phone's panel has no name, only this class.
+pub const PHONE: &str = "NamedContainerAutomationPeer";
+/// The panels are wider than what is in them, on each side.
+const AROUND: i32 = 1;
+
+/// Where the panels are: Start's, and then a linked phone's if it is open. While Start itself shows,
+/// it can be narrower than the search window or beside it: then `start` is what is in it. None if
+/// that is not Start as we know it, or it still slides.
+pub fn panels_of(search: Rect, start: Option<&[Child]>, work: Rect, dpi: u32) -> Option<Vec<Rect>> {
     let m = scale(MARGIN, dpi);
     let mut p = Rect { x: search.x + m, y: search.y + m, w: search.w - 2 * m, h: search.h - 2 * m };
-    if let Some(f) = field {
+    let fits = |p: &Rect| p.w > 0 && p.h > 0 && p.x >= work.x && p.y >= work.y && p.x + p.w <= work.x + work.w && p.y + p.h <= work.y + work.h;
+    let Some(start) = start else { return fits(&p).then(|| vec![p]) };
+    let named = |id: &str| start.iter().find(|c| c.id == id);
+    let around = scale(AROUND, dpi);
+    let f = named(BOX)?.at;
+    if f.w <= 0 || f.y < p.y || f.y > p.y + scale(FIELD_TOP, dpi) {
+        return None;
+    }
+    if let Some(root) = named(ROOT) {
+        if root.at.w <= 0 {
+            return None;
+        }
+        (p.x, p.w) = (root.at.x - around, root.at.w + 2 * around);
+    } else {
         let by = scale(FIELD, dpi);
-        let stands = f.w > 0 && f.y >= p.y && f.y <= p.y + scale(FIELD_TOP, dpi) && f.x - by >= p.x && f.x + f.w + by <= p.x + p.w;
-        if !stands {
+        if f.x - by < p.x || f.x + f.w + by > p.x + p.w {
             return None;
         }
         (p.x, p.w) = (f.x - by, f.w + 2 * by);
     }
-    let fits = p.w > 0 && p.h > 0 && p.x >= work.x && p.y >= work.y && p.x + p.w <= work.x + work.w && p.y + p.h <= work.y + work.h;
-    fits.then_some(p)
+    if !fits(&p) {
+        return None;
+    }
+    let mut panels = vec![p];
+    if named(PHONE_BUTTON).is_some_and(|c| c.on) {
+        let phone = start.iter().filter(|c| c.id.is_empty() && c.class == PHONE && c.at.w > 0 && c.at.h > 0);
+        let mut phone = phone.map(|c| Rect { x: c.at.x - around, w: c.at.w + 2 * around, ..p });
+        panels.push(phone.find(|r| fits(r) && (r.x >= p.x + p.w || r.x + r.w <= p.x))?);
+    }
+    Some(panels)
 }
 
 /// The results of a search fill the search window. Whether they will reach past what Dark's drawing
-/// covers around this panel: then there is no black behind their sides yet when they show.
-pub fn results_reach_past(panel: Rect, search: Rect, dpi: u32) -> bool {
+/// covers around these panels: then there is no black behind all of them yet when they show.
+pub fn results_reach_past(panels: &[Rect], search: Rect, dpi: u32) -> bool {
     let (m, line) = (scale(MARGIN, dpi), line_width(Theme::Dark, dpi));
-    search.x + m < panel.x - line || search.x + search.w - m > panel.x + panel.w + line
+    // One panel has to do it: between two of them nothing is black.
+    !panels.iter().any(|p| search.x + m >= p.x - line && search.x + search.w - m <= p.x + p.w + line)
 }
 
-/// The drawing, the box its part is in, and where its window goes: the panel covers what is inside.
-/// `look` has no parts yet.
-pub fn drawing_of(look: Drawing, panel: Rect, work: Rect) -> (Drawing, Rect, Rect) {
+/// The drawing with a part for each panel, the box they are in, and where its window goes: the
+/// panels cover what is inside. `look` has no parts yet.
+pub fn drawing_of(look: Drawing, panels: &[Rect], work: Rect) -> (Drawing, Rect, Rect) {
     let (theme, dpi) = (look.theme, look.dpi);
     let line = line_width(theme, dpi);
-    let all = Rect { x: panel.x - line, y: panel.y - line, w: panel.w + 2 * line, h: panel.h + 2 * line };
-    let part = Shape { rect: Rect { x: 0, y: 0, ..all }, radius: scale(RADIUS, dpi) + line, key: 0 };
-    (Drawing { parts: vec![part], sheen: false, ..look }, all, room(theme, all, work, dpi))
+    let (mut left, mut top, mut right, mut bottom) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for p in panels {
+        (left, top) = (left.min(p.x - line), top.min(p.y - line));
+        (right, bottom) = (right.max(p.x + p.w + line), bottom.max(p.y + p.h + line));
+    }
+    let all = Rect { x: left, y: top, w: right - left, h: bottom - top };
+    let part = |p: &Rect| Shape { rect: Rect { x: p.x - line - left, y: p.y - line - top, w: p.w + 2 * line, h: p.h + 2 * line }, radius: scale(RADIUS, dpi) + line, key: 0 };
+    (Drawing { parts: panels.iter().map(part).collect(), sheen: false, ..look }, all, room(theme, all, work, dpi))
 }
 
 /// Start is made of two windows. The one for the search is there all the time it is open, also
@@ -243,12 +289,15 @@ mod tests {
 
     #[test]
     fn the_panel_is_inside_the_search_window() {
-        assert_eq!(panel_of(SEARCH, None, WORK, 96), Some(PANEL));
-        assert_eq!(panel_of(SEARCH, Some(Rect { x: 576, y: 171, w: 768, h: 32 }), WORK, 96), Some(PANEL));
+        assert_eq!(panels_of(SEARCH, None, WORK, 96), Some(vec![PANEL]));
+        let field = child(BOX, Rect { x: 576, y: 171, w: 768, h: 32 });
+        assert_eq!(panels_of(SEARCH, Some(&[field]), WORK, 96), Some(vec![PANEL]));
+        // No search box: not Start as we know it.
+        assert_eq!(panels_of(SEARCH, Some(&[]), WORK, 96), None);
         // Not there yet, or something else than Start.
-        assert_eq!(panel_of(Rect { w: 0, h: 0, ..SEARCH }, None, WORK, 96), None);
-        assert_eq!(panel_of(Rect { x: 1900, ..SEARCH }, None, WORK, 96), None);
-        assert_eq!(panel_of(Rect { x: 0, y: 0, w: 1920, h: 1080 }, None, WORK, 96), None);
+        assert_eq!(panels_of(Rect { w: 0, h: 0, ..SEARCH }, None, WORK, 96), None);
+        assert_eq!(panels_of(Rect { x: 1900, ..SEARCH }, None, WORK, 96), None);
+        assert_eq!(panels_of(Rect { x: 0, y: 0, w: 1920, h: 1080 }, None, WORK, 96), None);
     }
 
     #[test]
@@ -256,27 +305,125 @@ mod tests {
         let work = Rect { x: -1920, y: 0, w: 1920, h: 1020 };
         let search = Rect { x: -1460, y: 82, w: 1000, h: 938 };
         let field = Rect { x: -1321, y: 117, w: 721, h: 40 };
-        let panel = |field| panel_of(search, field, work, 120);
-        assert_eq!(panel(Some(field)), Some(Rect { x: -1362, y: 97, w: 803, h: 908 }));
-        assert_eq!(panel(None), Some(Rect { x: -1445, y: 97, w: 970, h: 908 }));
+        let panel = |field: Option<Rect>| panels_of(search, field.map(|f| [child(BOX, f)]).as_ref().map(|c| &c[..]), work, 120);
+        assert_eq!(panel(Some(field)), Some(vec![Rect { x: -1362, y: 97, w: 803, h: 908 }]));
+        assert_eq!(panel(None), Some(vec![Rect { x: -1445, y: 97, w: 970, h: 908 }]));
         // It still slides, or is of another monitor, or is not there.
         assert_eq!(panel(Some(Rect { y: 150, ..field })), None);
         assert_eq!(panel(Some(Rect { x: 576, ..field })), None);
         assert_eq!(panel(Some(Rect { w: 0, h: 0, ..field })), None);
     }
 
+    fn child(id: &str, at: Rect) -> Child {
+        Child { id: id.into(), class: String::new(), at, on: false }
+    }
+
+    /// Measured at 100 % with a phone linked: what is in Start, without and with the phone's panel.
+    const WIDE_WORK: Rect = Rect { x: 0, y: 0, w: 3440, h: 1392 };
+    const WIDE_SEARCH: Rect = Rect { x: 1291, y: 502, w: 858, h: 890 };
+
+    fn hidden_phone() -> Vec<Child> {
+        vec![child(BOX, Rect { x: 1336, y: 531, w: 736, h: 32 }), child(PHONE_BUTTON, Rect { x: 2076, y: 531, w: 32, h: 32 }), child(ROOT, Rect { x: 1304, y: 579, w: 832, h: 736 })]
+    }
+
+    fn open_phone() -> Vec<Child> {
+        vec![
+            child(BOX, Rect { x: 1195, y: 531, w: 736, h: 32 }),
+            Child { on: true, ..child(PHONE_BUTTON, Rect { x: 1935, y: 531, w: 32, h: 32 }) },
+            child(ROOT, Rect { x: 1163, y: 579, w: 832, h: 736 }),
+            Child { class: PHONE.into(), ..child("", Rect { x: 2001, y: 543, w: 276, h: 772 }) },
+        ]
+    }
+
+    fn with_phone(c: &[Child]) -> Option<Vec<Rect>> {
+        panels_of(WIDE_SEARCH, Some(c), WIDE_WORK, 96)
+    }
+
+    const ALONE: Rect = Rect { x: 1303, y: 514, w: 834, h: 866 };
+    const BOTH: [Rect; 2] = [Rect { x: 1162, y: 514, w: 834, h: 866 }, Rect { x: 2000, y: 514, w: 278, h: 866 }];
+
+    #[test]
+    fn the_phones_panel_is_a_second_one() {
+        assert_eq!(with_phone(&hidden_phone()), Some(vec![ALONE]));
+        assert_eq!(with_phone(&open_phone()), Some(BOTH.to_vec()));
+        // At the left.
+        let mut c = open_phone();
+        (c[0].at.x, c[1].at.x, c[2].at.x, c[3].at.x) = (1477, 2217, 1445, 1163);
+        assert_eq!(with_phone(&c), Some(vec![Rect { x: 1444, ..BOTH[0] }, Rect { x: 1162, ..BOTH[1] }]));
+        // It goes, or there is no button for it.
+        let mut c = open_phone();
+        c[1].on = false;
+        assert_eq!(with_phone(&c), Some(vec![BOTH[0]]));
+        c.remove(1);
+        assert_eq!(with_phone(&c), Some(vec![BOTH[0]]));
+    }
+
+    #[test]
+    fn start_waits_for_the_phones_panel() {
+        let now = |change: fn(&mut Vec<Child>)| {
+            let mut c = open_phone();
+            change(&mut c);
+            with_phone(&c)
+        };
+        assert_eq!(now(|c| drop(c.pop())), None);
+        assert_eq!(now(|c| c[3].at.w = 0), None);
+        assert_eq!(now(|c| c[3].at.h = 0), None);
+        // Still partly behind Start, or past the edge of the screen.
+        assert_eq!(now(|c| c[3].at.x = 1900), None);
+        assert_eq!(now(|c| c[3].at.x = 3300), None);
+        // Something else in Start.
+        assert_eq!(now(|c| c[3].id = "Other".into()), None);
+        assert_eq!(now(|c| c[3].class = "Other".into()), None);
+        // Start itself has no size yet, or still slides.
+        assert_eq!(now(|c| c[2].at.w = 0), None);
+        assert_eq!(now(|c| c[0].at.w = 0), None);
+        assert_eq!(now(|c| c[0].at.y = 600), None);
+    }
+
+    #[test]
+    fn without_a_phone_the_box_and_the_root_tell_the_same() {
+        let field = child(BOX, Rect { x: 1336, y: 531, w: 768, h: 32 });
+        let root = child(ROOT, Rect { x: 1304, y: 579, w: 832, h: 736 });
+        assert_eq!(with_phone(std::slice::from_ref(&field)), Some(vec![ALONE]));
+        assert_eq!(with_phone(&[field, root]), Some(vec![ALONE]));
+    }
+
+    #[test]
+    fn results_lie_over_both_panels_and_the_gap() {
+        assert!(!results_reach_past(&[ALONE], WIDE_SEARCH, 96));
+        assert!(results_reach_past(&BOTH, WIDE_SEARCH, 96));
+        // Between the two nothing is black, also if they reach far enough together.
+        assert!(results_reach_past(&[BOTH[0], Rect { w: 500, ..BOTH[1] }], WIDE_SEARCH, 96));
+    }
+
+    #[test]
+    fn one_drawing_has_both_panels_and_nothing_between() {
+        let (d, all, at) = drawing_of(look(Theme::Dark, 96), &BOTH, WIDE_WORK);
+        assert_eq!((all, at), (Rect { x: 1161, y: 513, w: 1118, h: 868 }, all));
+        let part = |x, w| Shape { rect: Rect { x, y: 0, w, h: 868 }, radius: 9, key: 0 };
+        assert_eq!(d.parts, [part(0, 836), part(838, 280)]);
+        let mut pixels = vec![0; (at.w * at.h * 4) as usize];
+        crate::taskbar_theme::paint(&d, all, at, &mut pixels);
+        let row = |x: i32| pixels[((400 * at.w + x) * 4 + 3) as usize];
+        assert_eq!([400, 835, 836, 837, 838, 1000, 1117].map(row), [255, 255, 0, 0, 255, 255, 255]);
+        // At the left it is the same the other way round.
+        let (d, all, _) = drawing_of(look(Theme::Dark, 96), &[Rect { x: 1444, ..BOTH[0] }, Rect { x: 1162, ..BOTH[1] }], WIDE_WORK);
+        assert_eq!((all.x, all.w), (1161, 1118));
+        assert_eq!(d.parts, [part(282, 836), part(0, 280)]);
+    }
+
     #[test]
     fn on_some_monitors_the_results_reach_past_start() {
         // Measured at 100 and at 125 %.
-        assert!(!results_reach_past(PANEL, SEARCH, 96));
+        assert!(!results_reach_past(&[PANEL], SEARCH, 96));
         let search = Rect { x: -1460, y: 82, w: 1000, h: 938 };
-        assert!(results_reach_past(Rect { x: -1362, y: 97, w: 803, h: 908 }, search, 120));
+        assert!(results_reach_past(&[Rect { x: -1362, y: 97, w: 803, h: 908 }], search, 120));
         // The results themselves.
-        assert!(!results_reach_past(Rect { x: -1445, y: 97, w: 970, h: 908 }, search, 120));
+        assert!(!results_reach_past(&[Rect { x: -1445, y: 97, w: 970, h: 908 }], search, 120));
         // Rounded differently: the line covers 1 on each side.
-        assert!(!results_reach_past(Rect { x: PANEL.x + 1, w: PANEL.w - 2, ..PANEL }, SEARCH, 96));
-        assert!(results_reach_past(Rect { x: PANEL.x + 2, w: PANEL.w - 2, ..PANEL }, SEARCH, 96));
-        assert!(results_reach_past(Rect { w: PANEL.w - 2, ..PANEL }, SEARCH, 96));
+        assert!(!results_reach_past(&[Rect { x: PANEL.x + 1, w: PANEL.w - 2, ..PANEL }], SEARCH, 96));
+        assert!(results_reach_past(&[Rect { x: PANEL.x + 2, w: PANEL.w - 2, ..PANEL }], SEARCH, 96));
+        assert!(results_reach_past(&[Rect { w: PANEL.w - 2, ..PANEL }], SEARCH, 96));
     }
 
     fn look(theme: Theme, dpi: u32) -> Drawing {
@@ -285,7 +432,7 @@ mod tests {
 
     #[test]
     fn dark_and_liquid_have_their_line_outside_too() {
-        let (d, all, at) = drawing_of(look(Theme::Dark, 96), PANEL, WORK);
+        let (d, all, at) = drawing_of(look(Theme::Dark, 96), &[PANEL], WORK);
         assert_eq!((all, at), (Rect { x: 542, y: 153, w: 836, h: 868 }, all));
         assert_eq!(d.parts, [Shape { rect: Rect { x: 0, y: 0, ..all }, radius: 9, key: 0 }]);
         // In the middle of its width: near the top, and halfway down.
@@ -296,22 +443,22 @@ mod tests {
         };
         // Black lies behind all of Start, but glass has no sheen there.
         assert_eq!(middle(&d, all), [255; 2]);
-        let (d, all, _) = drawing_of(look(Theme::Liquid, 96), PANEL, WORK);
+        let (d, all, _) = drawing_of(look(Theme::Liquid, 96), &[PANEL], WORK);
         assert_eq!((all, d.parts[0].radius), (Rect { x: 541, y: 152, w: 838, h: 870 }, 10));
         assert_eq!(middle(&d, all), [0; 2]);
     }
 
     #[test]
     fn the_line_is_right_outside_the_panel() {
-        let (d, all, at) = drawing_of(look(Theme::Outline, 96), PANEL, WORK);
+        let (d, all, at) = drawing_of(look(Theme::Outline, 96), &[PANEL], WORK);
         assert_eq!((all, at), (Rect { x: 541, y: 152, w: 838, h: 870 }, all));
         assert_eq!(d.parts, [Shape { rect: Rect { x: 0, y: 0, w: 838, h: 870 }, radius: 10, key: 0 }]);
-        let (d, all, _) = drawing_of(look(Theme::Outline, 120), PANEL, WORK);
+        let (d, all, _) = drawing_of(look(Theme::Outline, 120), &[PANEL], WORK);
         assert_eq!((all.x, all.w, d.parts[0].radius), (540, 840, 13));
-        let (d, all, _) = drawing_of(look(Theme::Frosted, 96), PANEL, WORK);
+        let (d, all, _) = drawing_of(look(Theme::Frosted, 96), &[PANEL], WORK);
         assert_eq!((all.x, all.w, d.parts[0].radius), (542, 836, 9));
         // Its pixels: the line is 2 wide, and nothing is where the panel is.
-        let (d, all, at) = drawing_of(look(Theme::Outline, 96), PANEL, WORK);
+        let (d, all, at) = drawing_of(look(Theme::Outline, 96), &[PANEL], WORK);
         let mut pixels = vec![0; (at.w * at.h * 4) as usize];
         crate::taskbar_theme::paint(&d, all, at, &mut pixels);
         let row = |x: i32| pixels[((400 * at.w + x) * 4 + 3) as usize];
@@ -320,7 +467,7 @@ mod tests {
 
     #[test]
     fn nothing_reaches_over_the_taskbar() {
-        let (_, all, at) = drawing_of(look(Theme::Floating, 96), PANEL, WORK);
+        let (_, all, at) = drawing_of(look(Theme::Floating, 96), &[PANEL], WORK);
         assert_eq!((at.y + at.h, at.x < all.x, at.y < all.y), (1032, true, true));
     }
 

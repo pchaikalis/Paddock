@@ -11,6 +11,7 @@ use super::watcher::Watcher;
 use super::worker::{self, Done, IconJob, Outbox};
 use super::{Bitmap, Notify, WM_ACTION, WM_DONE, WM_DOUBLE_CLICK, WM_FOLDER, WM_STEP, WM_TRAY, WM_WATCH, customize_window, desktop, drop_target, folders, helper, mouse, overlay::{self, Blur}, registry, relocate, settings_window, start_menu::{self, StartMenu}, taskbar::{self, Bars, Wanted}, taskbar_theme, ui, veil::{self, Veil}, wide};
 use crate::classic_menu;
+use crate::dark_mode::DarkMode;
 use crate::desktop_menu::Action;
 use crate::desktop_state::DesktopState;
 use crate::folders::{self as rules, Fit, FolderSettings, Support, View};
@@ -29,6 +30,7 @@ use crate::veil as hiding;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -61,6 +63,9 @@ const T_TASKBAR: usize = 9;
 const T_FOLDERS: usize = 10;
 
 const MAX_ICONS: usize = 128;
+
+/// For a crash: what Windows' mode was before the Dark theme.
+static DARK_MODE: Mutex<DarkMode> = Mutex::new(DarkMode { before: None, declined: false });
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -128,6 +133,10 @@ pub struct App {
     start_menu: Option<StartMenu>,
     /// The buttons of the taskbar were moved to the left, or were there already.
     aligned: bool,
+    /// Windows was switched to dark for the Dark theme, or was dark already.
+    dark_entered: bool,
+    /// High contrast kept Windows' mode from being switched or given back.
+    dark_waits: bool,
     taskbar_supported: bool,
     folders_support: Support,
     /// Paddock is closing: nothing gets a look any more.
@@ -220,6 +229,7 @@ pub fn run(first: Option<Action>) -> Result<()> {
                 taskbar::crashed();
                 folders::crashed();
                 start_menu::restore();
+                undo_dark_mode();
             } else if here.name() == Some(taskbar::THREAD) {
                 taskbar::restore(false);
             } else if here.name() == Some(start_menu::THREAD) {
@@ -262,6 +272,8 @@ pub fn run(first: Option<Action>) -> Result<()> {
             bars: None,
             start_menu: None,
             aligned: false,
+            dark_entered: false,
+            dark_waits: false,
             taskbar_supported: true,
             folders_support: Support::default(),
             ending: false,
@@ -282,8 +294,10 @@ pub fn run(first: Option<Action>) -> Result<()> {
         app.update_veil();
         // The last run may have been killed.
         app.restore_taskbar();
-        app.update_taskbar();
-        app.start_start_menu();
+        app.with_dark_mode(|a| {
+            a.update_taskbar();
+            a.start_start_menu();
+        });
         app.release_folders();
         app.start_folders();
         if app.settings.move_items && !std::mem::replace(&mut app.settings.asked_to_hide, true) {
@@ -324,6 +338,20 @@ pub fn run(first: Option<Action>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The program is about to end by a crash: Windows gets its earlier mode back. In high contrast the
+/// next start does it.
+fn undo_dark_mode() {
+    if ui::high_contrast() {
+        return;
+    }
+    if let Ok(mut m) = DARK_MODE.try_lock()
+        && let Some(to) = m.leave(registry::light_taskbar())
+    {
+        let _ = registry::set_light_taskbar(to);
+    }
+    registry::finish_telling();
 }
 
 /// Hidden, but a normal top-level window: message-only windows get no broadcasts.
@@ -665,6 +693,11 @@ pub fn apply(change: Change) {
         }
         r.is_ok()
     };
+    with(|a| {
+        if asks_for_dark(change, &a.settings) {
+            a.settings.dark_mode.declined = false;
+        }
+    });
     match change {
         Change::ClassicMenu(on) => switch_classic_menu(on),
         Change::Autostart(on) => {
@@ -736,6 +769,16 @@ pub fn apply(change: Change) {
     show_values();
 }
 
+/// The user wants the Dark theme, even if they chose light in Windows before.
+fn asks_for_dark(change: Change, s: &Settings) -> bool {
+    match change {
+        Change::TaskbarTheme(t) | Change::StartTheme(t) => t == Theme::Dark,
+        Change::Taskbar(on) => on && s.taskbar.theme == Theme::Dark,
+        Change::StartMenu(on) => on && s.start_menu.theme == Theme::Dark,
+        _ => false,
+    }
+}
+
 /// Also tells the settings window if folder windows turn out to take the look or not.
 fn with_folders(f: impl FnOnce(&mut App)) {
     let was = with(|a| a.folders_fit());
@@ -768,7 +811,7 @@ fn change_taskbar(change: impl FnOnce(&mut TaskbarSettings)) {
         change(&mut a.settings.taskbar);
         a.settings.clamp();
         a.save_now();
-        a.update_taskbar();
+        a.with_dark_mode(App::update_taskbar);
     });
 }
 
@@ -777,7 +820,7 @@ fn change_start_menu(change: impl FnOnce(&mut StartSettings)) {
         change(&mut a.settings.start_menu);
         a.settings.clamp();
         a.save_now();
-        a.update_start_menu();
+        a.with_dark_mode(App::update_start_menu);
     });
 }
 
@@ -1494,6 +1537,8 @@ impl App {
         self.release_start_menu();
         self.release_taskbar();
         self.release_folders();
+        self.update_dark_mode();
+        registry::finish_telling();
         let start = Instant::now();
         while !desktop::restore_icons() {
             if start.elapsed() > Duration::from_secs(2) {
@@ -1619,6 +1664,8 @@ impl App {
 
     /// Stored placements stay as they are: a fence returns when its monitor does.
     fn refresh(&mut self) {
+        // First: the themes below depend on it.
+        self.follow_dark_mode();
         let monitors = desktop::monitors();
         if monitors.is_empty() {
             return;
@@ -1748,6 +1795,84 @@ impl App {
             folders::note(None);
             self.save_now();
         }
+    }
+
+    // ---- Windows' dark mode ----
+
+    fn dark_wanted(&self) -> bool {
+        self.settings.uses_dark() && !self.ending
+    }
+
+    /// Windows is dark before a theme needs it, and gets its mode back after the themes have let go.
+    fn with_dark_mode(&mut self, update: impl FnOnce(&mut App)) {
+        let wanted = self.dark_wanted();
+        if wanted {
+            self.update_dark_mode();
+        }
+        update(self);
+        if !wanted {
+            self.update_dark_mode();
+        }
+    }
+
+    /// Switches Windows to dark, or gives the earlier mode back. Only when that changes: what the
+    /// user chooses in Windows meanwhile stays.
+    fn update_dark_mode(&mut self) {
+        let on = self.dark_wanted();
+        let before = self.settings.dark_mode;
+        if on == self.dark_entered && (on || before.before.is_none()) {
+            return;
+        }
+        self.dark_waits = ui::high_contrast();
+        if self.dark_waits {
+            return;
+        }
+        let current = registry::light_taskbar();
+        let known = &mut self.settings.dark_mode;
+        let what = if on { known.enter(current) } else { known.leave(current) };
+        let changed = *known != before;
+        // On disk first, so that the next start can undo it after a crash.
+        let result = if on && changed && !self.save_now() {
+            Err(None)
+        } else {
+            let write = if self.ending { registry::set_light_taskbar } else { registry::switch_light_taskbar };
+            what.map_or(Ok(()), write).map_err(Some)
+        };
+        if let Err(e) = result {
+            self.settings.dark_mode = before;
+            if let Some(e) = e {
+                let mode = if on { "switched to dark mode" } else { "switched back to light mode" };
+                self.tray.notify(&format!("Windows could not be {mode}: {e}"));
+                self.save_now();
+            }
+            return;
+        }
+        self.dark_entered = on;
+        self.note_dark_mode();
+        if changed && !on {
+            self.save_now();
+        }
+    }
+
+    /// Something in Windows has changed: perhaps its mode, by the user, or high contrast is over.
+    /// The caller updates the themes.
+    fn follow_dark_mode(&mut self) {
+        if ui::high_contrast() {
+            return;
+        }
+        if self.dark_entered && self.dark_wanted() {
+            if self.settings.dark_mode.noticed(registry::light_taskbar()) {
+                self.dark_entered = false;
+                self.note_dark_mode();
+                self.save_now();
+            }
+        } else if self.dark_waits {
+            self.update_dark_mode();
+        }
+    }
+
+    fn note_dark_mode(&self) {
+        *DARK_MODE.lock().unwrap_or_else(PoisonError::into_inner) = self.settings.dark_mode;
     }
 
     // ---- The Start menu ----
@@ -2666,5 +2791,23 @@ impl App {
                 self.open_folder(id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_is_asked_for_by_choosing_it_or_switching_its_page_on() {
+        let mut s = Settings::default();
+        assert!(asks_for_dark(Change::TaskbarTheme(Theme::Dark), &s) && asks_for_dark(Change::StartTheme(Theme::Dark), &s));
+        assert!(!asks_for_dark(Change::TaskbarTheme(Theme::Liquid), &s) && !asks_for_dark(Change::Taskbar(true), &s));
+        s.taskbar.theme = Theme::Dark;
+        assert!(asks_for_dark(Change::Taskbar(true), &s));
+        // The other page has another theme.
+        assert!(!asks_for_dark(Change::Taskbar(false), &s) && !asks_for_dark(Change::StartMenu(true), &s));
+        s.start_menu.theme = Theme::Dark;
+        assert!(asks_for_dark(Change::StartMenu(true), &s) && !asks_for_dark(Change::TaskbarOpacity(50), &s));
     }
 }

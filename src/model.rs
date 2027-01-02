@@ -1,11 +1,12 @@
 //! Settings and fence types, as saved on disk.
 
+use crate::dark_mode::DarkMode;
 use crate::items::same_path;
 use crate::layout::{ICON, ICONS, MIN_H, MIN_W};
 use crate::start_menu::StartSettings;
 use crate::style::Style;
 use crate::folders::FolderSettings;
-use crate::taskbar::TaskbarSettings;
+use crate::taskbar::{TaskbarSettings, Theme};
 use crate::veil::Spot;
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +38,7 @@ pub struct Settings {
     pub asked_to_hide: bool,
     pub taskbar: TaskbarSettings,
     pub start_menu: StartSettings,
+    pub dark_mode: DarkMode,
     pub folders: FolderSettings,
     /// Fences and the taskbar move and fade smoothly.
     pub animations: bool,
@@ -63,6 +65,7 @@ impl Default for Settings {
             asked_to_hide: false,
             taskbar: TaskbarSettings::default(),
             start_menu: StartSettings::default(),
+            dark_mode: DarkMode::default(),
             folders: FolderSettings::default(),
             animations: true,
         }
@@ -165,6 +168,12 @@ impl Settings {
         }
     }
 
+    /// The Dark theme shows somewhere, so Windows has to be dark.
+    pub fn uses_dark(&self) -> bool {
+        let chosen = self.taskbar.on && self.taskbar.theme == Theme::Dark || self.start_menu.on && self.start_menu.theme == Theme::Dark;
+        chosen && !self.dark_mode.declined
+    }
+
     /// All items in shortcut fences.
     pub fn items(&self) -> impl Iterator<Item = &ItemRef> {
         self.fences.iter().flat_map(|f| f.kind.items())
@@ -251,7 +260,23 @@ mod tests {
         assert_eq!((s.auto_hide_secs, s.auto_hide_percent), (5, 30));
         assert!(!s.taskbar.on && s.taskbar.layout == Layout::Dock && s.taskbar.alignment_before.is_none());
         assert_eq!(s.taskbar.dock, Adjust { opacity: 100, corners: 14, space: 6, full: false });
+        assert_eq!(s.dark_mode, DarkMode::default());
         assert_eq!((s.taskbar.classic.opacity, s.taskbar.clear.opacity, s.taskbar.clear.corners), (100, 100, 8));
+    }
+
+    #[test]
+    fn dark_is_used_where_its_page_is_on() {
+        let mut s = Settings::default();
+        (s.taskbar.theme, s.start_menu.theme) = (Theme::Dark, Theme::Dark);
+        assert!(!s.uses_dark());
+        s.start_menu.on = true;
+        assert!(s.uses_dark());
+        s.start_menu.theme = Theme::Plain;
+        assert!(!s.uses_dark());
+        s.taskbar.on = true;
+        assert!(s.uses_dark());
+        s.dark_mode.declined = true;
+        assert!(!s.uses_dark());
     }
 
     #[test]

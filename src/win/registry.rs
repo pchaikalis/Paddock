@@ -7,6 +7,7 @@ use crate::folders::{Numbers, ViewStore, is_ordinary};
 use crate::taskbar::Alignment;
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Registry::*;
@@ -24,6 +25,8 @@ const RUN_NAME: &str = "Paddock";
 const ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
 const ALIGNMENT: &str = "TaskbarAl";
 const COMPACT: &str = "UseCompactMode";
+const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+const LIGHT_TASKBAR: &str = "SystemUsesLightTheme";
 const BAGS: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags";
 /// Which folder has which number in `Bags`.
 const PLACES: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\BagMRU";
@@ -211,6 +214,50 @@ pub fn align_taskbar(what: Alignment) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Windows' mode, for taskbar, Start and notifications: 0 is dark. Programs have another one.
+pub fn light_taskbar() -> Option<u32> {
+    number(PERSONALIZE, LIGHT_TASKBAR)
+}
+
+/// Returns when all windows know: for a program that is about to end.
+pub fn set_light_taskbar(to: Option<u32>) -> io::Result<()> {
+    set_number(PERSONALIZE, LIGHT_TASKBAR, to)?;
+    tell_mode();
+    Ok(())
+}
+
+/// How many threads are telling the windows about a new mode.
+static TELLING: AtomicU32 = AtomicU32::new(0);
+
+/// As `set_light_taskbar`, but a thread of its own tells the windows: that takes up to half a second.
+pub fn switch_light_taskbar(to: Option<u32>) -> io::Result<()> {
+    set_number(PERSONALIZE, LIGHT_TASKBAR, to)?;
+    TELLING.fetch_add(1, Ordering::Relaxed);
+    let tell = || {
+        tell_mode();
+        TELLING.fetch_sub(1, Ordering::Relaxed);
+    };
+    // Without a thread it takes a moment here. A panic now would come before the crash record.
+    if std::thread::Builder::new().spawn(tell).is_err() {
+        tell();
+    }
+    Ok(())
+}
+
+/// Before the program ends, and that thread with it. It is not waited for, because it may itself
+/// wait for a window of the caller. Telling twice does no harm.
+pub fn finish_telling() {
+    if TELLING.load(Ordering::Relaxed) > 0 {
+        tell_mode();
+    }
+}
+
+fn tell_mode() {
+    unsafe {
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(w!("ImmersiveColorSet").as_ptr() as isize), SMTO_ABORTIFHUNG, 200, None);
+    }
 }
 
 fn number(path: &str, name: &str) -> Option<u32> {

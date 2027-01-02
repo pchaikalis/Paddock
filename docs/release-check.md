@@ -71,6 +71,22 @@ there may land in a private copy.
     shows and the note says why. End StartMenuExperienceHost and SearchHost: the theme works with the new ones. Turn it off,
     exit, end Paddock by force and start it again, each time with Start open: Start is normal.
 
+## Publish a release
+
+1. Set the version in `Cargo.toml`, write `docs\releases\<version>.md` with the line `SHA-256 OF THE PUBLISHED INSTALLER`
+   where the checksum belongs, do the checks above, and merge into `main`.
+2. Tag that commit on `main` and push the tag: `git tag v<version>`, then `git push origin v<version>`.
+3. GitHub refuses a tag that is not the version or not on `main`. Otherwise it tests, builds, records the origin and saves a
+   draft. Follow it under Actions.
+4. Download the installer from the draft, run `gh attestation verify` on it as in the README, and install it in Windows
+   Sandbox.
+5. Publish the draft by hand.
+
+If a run fails, nothing is published. A run also stops when the version has a draft or a release already:
+delete the draft before running it again.
+
+The Rust version is fixed in `rust-toolchain.toml`. To move to a new one, change it there and run all checks.
+
 ## Results, 30 December 2026
 
 Windows 11 26H2 build 26300.10251, three monitors (one at 125%), simulated input.

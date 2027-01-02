@@ -1,0 +1,30 @@
+# Tests every change. The release workflow runs it as well.
+name: Check
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust version of rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - name: Test the release script
+        run: .\installer\release-notes.test.ps1
+      - name: Test
+        run: cargo test --locked
+      - name: Lint
+        run: cargo clippy --locked --release --all-targets -- -D warnings

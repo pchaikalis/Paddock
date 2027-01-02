@@ -1,6 +1,6 @@
 # Dark and Liquid
 
-2 January 2027. Waits for approval. Follows [taskbar themes](2026-12-31-taskbar-themes-design.md),
+2 January 2027. Built, and corrected where it turned out differently. Follows [taskbar themes](2026-12-31-taskbar-themes-design.md),
 [Start menu themes](2026-12-31-start-menu-design.md) and [animations](2026-12-31-animations-design.md).
 
 Two more themes for the taskbar and the Start menu. **Dark** is darker than Windows' own dark mode. **Liquid** looks like a
@@ -69,7 +69,7 @@ So at 60 % small text is below the usual 4.5.
 |---|---|
 | Switching Windows' mode from dark to light and back by program | The taskbar follows within half a second after the call, which itself takes 230 to 430 ms. The mode of apps stays as it is |
 | Black behind a real Start at 70 % | Start opens and has the keyboard. The picture is 70 % of the solid one, so nothing behind shows through. Windows' ready-made black window (`SS_BLACKRECT`) is gray: paint it |
-| The underline, measured on both taskbars | Its last row is 42 of 48. A part that is thinner by 2 ends after row 43, so 2 is right. Not checked at 125 % |
+| The underline, measured on both taskbars | Its last row is 42 of 48. A part that is thinner by 2 ends after row 43, so 2 is right in Dock. A drop in Clear ends 2 earlier, so it gets thinner by 1. Not checked at 125 % |
 
 ## Approaches
 
@@ -86,16 +86,17 @@ A layer of black and a fine line: white at 16 %, 1 wide, inside the edge.
 
 | | Look |
 |---|---|
-| Dock, Clear | Black over each part, with its corners |
+| Dock, Clear | Black over each part, with its corners. Parts that lie over each other while they move melt together, as with Liquid |
 | Classic | Black over all of it, the line only on the side facing the screen |
-| Start and search results | Black fills the place of the panel, and Start becomes see-through by the same percentage. The line is right outside the panel |
+| Start and search results | Black fills the place of the panel, and Start becomes see-through by the same percentage. The line is right outside the panel, over black |
 
 - **Darkness**, 20 to 60 %, at first 30 %, one value for the taskbar and one for Start. In Dark it takes the place of the
   Opacity slider: the taskbar is solid then. Corners and space are those of the layout.
 - The accent color is not used. Windows' own accents on buttons stay, darker.
 - It needs no blur, so "Transparency effects" make no difference.
 - No animation of its own. On Start it appears in 120 ms as the others do. The black is there first and then Start gets
-  see-through, so the wallpaper never shows through.
+  see-through, so the wallpaper never shows through. Where the search results will be wider than the panel, the search window stays solid
+  until the black is as wide. There they can be brighter for a moment.
 
 ### Windows' dark mode
 
@@ -103,11 +104,13 @@ A layer of black and a fine line: white at 16 %, 1 wide, inside the edge.
 
 - When Dark is in use on the taskbar or Start and Windows is light, Paddock saves the earlier value, switches to dark and tells
   Windows. In use means: its page is switched on and Dark is chosen.
-- It goes back when Dark is used nowhere any more, when Paddock closes, after a crash at the next start, and when it is removed.
+- It goes back when Dark is used nowhere any more, when Paddock closes or crashes, and when it is removed. After ending by force it
+  goes back at the next start if Dark is no longer used, otherwise when that one closes.
 - **The user has the last word.** If they choose light in Windows while Dark is on, it stays light and Paddock forgets the
   earlier value. Dark is then shown as Plain and the page says why, also after a restart, until they choose Dark again or
   switch the page off and on.
-- In high contrast nothing is switched, either way.
+- In high contrast nothing is switched, either way, until it is over. Only removing Paddock gives the earlier mode back there too: no
+  later start could do it.
 - If it cannot be saved or switched, Dark is shown as Plain with the same note.
 
 ## Liquid
@@ -121,6 +124,8 @@ A layer of black and a fine line: white at 16 %, 1 wide, inside the edge.
 
 - **Dock:** corners 0 to 20, at first 20, so the ends are round. **Classic:** the edge only on the side facing the screen.
 - **Clear:** every button is a drop, with the same edge but no blur, because that would need a window for each. Same opacity and corners.
+  Drops that lie over each other while they move melt together: the one in which a pixel lies deepest decides its color. Where two
+  overlap by less than 16, a faint edge can show between them.
 - **Start and search results:** blur below and Start at 80 %, as with Frosted. The bright edge is 2 wide, right outside the
   panel, whose corners stay at 8 because Windows sets them.
 - Its own opacity (taskbar 40 to 90 %, at first 70) and corners are kept apart from the layout's, as with Frosted. Start
@@ -136,7 +141,7 @@ A layer of black and a fine line: white at 16 %, 1 wide, inside the edge.
 |---|---|---|
 | A program opens or closes: a part gets longer | Its end moves as today and is there after 150 ms. Then it swings out by a tenth of the way, 6 at most, and comes back | 400 ms |
 | A part gets shorter | It flows in slowly and does not swing | 320 ms |
-| A part gets longer by 16 or more | It gets thinner by up to 2 on both sides and returns, as if its volume stayed the same | 200 ms |
+| A part gets longer by 16 or more | It gets thinner by up to 2 on both sides, 1 in Clear, and returns, as if its volume stayed the same | 200 ms |
 | A new drop in Clear, or one that goes | Grows from its middle and swings, or shrinks to it | As above |
 | Start opens | When the panel stands, the edge appears in 120 ms and its light runs once around | 520 ms |
 | Start closes | Gone at once, as today | |
@@ -144,6 +149,8 @@ A layer of black and a fine line: white at 16 %, 1 wide, inside the edge.
 
 - **No icon is cut.** An end that moves outward is never behind where it is today. The swing only goes outward, never into
   the next part or past the taskbar. The rules of "No button is cut" from the animations stay as they are.
+- Programs that open shortly after each other share one movement. If Windows tells of a button late, the edge jumps there in one step,
+  as with the other themes, so that the icon is not cut.
 - Interrupted: a new goal goes on from where it is. Typing in Start does not start the light again; it runs once each time Start opens.
 - **Animations off in Paddock or Windows, or a remote session:** Liquid keeps its look and stands still. Shapes change at once, as today.
 - Dark, Outline, Floating and Frosted move as today.
@@ -175,6 +182,11 @@ is read as Plain, so this does not happen again.
   60 ms, by leaving out the middle of the panel.
 - Private memory at rest at most 0.2 MB more than Frosted, and 1 MB more than Plain as decided for the themes. While the light runs around Start, 3 MB more for half a second.
 - More than that is reported to the user before anything is merged.
+- **Start with a phone linked** is looked at 5 times a second while it is open, see [Start menu themes](2026-12-31-start-menu-design.md).
+
+**Measured** on 2 January 2027: at rest 0.03 MB more than Frosted and 0.34 MB more than Plain. Opening Start with Liquid takes 45 ms. A
+program that opens and closes takes 127 ms on two taskbars together, and 72 ms with Plain. At rest it was not 0: 109 ms in 15 s, and 47 ms
+with Plain, because the taskbar itself changed meanwhile. All numbers are in `docs/release-check.md`.
 
 ## Undoing
 
@@ -185,7 +197,7 @@ by force and never started again, Windows stays dark. The README says how to cha
 ## Left to the builder
 
 Names, and the exact strength of line, edge and sheen after a look at light and dark wallpaper. If the underline of a running
-program is cut while a part gets thinner, 1 instead of 2.
+program is cut while a part gets thinner, 1 instead of 2. That was so in Clear.
 
 ## Done when
 
@@ -196,3 +208,5 @@ program is cut while a part gets thinner, 1 instead of 2.
 - On film: no icon and no underline is cut in Dock and Clear.
 - Windows is in light mode again after turning Dark off, exit, a crash, ending by force and starting again, and removing.
 - Memory and processor time are measured and in `docs/release-check.md`; README and release notes name both themes and their limits.
+
+Still open: 125 %, removing Paddock while Dark is on, and the other points under "Not checked" in `docs/release-check.md`.

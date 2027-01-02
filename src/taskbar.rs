@@ -1,6 +1,7 @@
 //! Looks for the Windows taskbar: which parts of it stay visible, and giving back what was changed.
 
 use crate::layout::{Rect, scale};
+use crate::motion::{FLOW_MS, INWARD_MS, SHAPE_MS, ease, swing};
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
@@ -459,6 +460,54 @@ pub fn between(pairs: &[(Shape, Shape)], part: f64) -> Vec<Shape> {
     pairs.iter().map(shape).filter(|s| s.rect.w > 0 && s.rect.h > 0).collect()
 }
 
+/// Liquid, in 96-DPI units: how far an end swings past its goal at most.
+const SWING: i32 = 6;
+/// A part that gets longer by this or more gets thinner by up to so much on both sides, for this long.
+const LONGER: i32 = 16;
+const THINNER: i32 = 2;
+const THIN_MS: u64 = 200;
+/// Free below the underline of a running program: a part that gets thinner must not cut it.
+const BELOW_UNDERLINE: i32 = 5;
+
+/// The shapes of Liquid, `passed` milliseconds after they have begun to move. An end that moves
+/// outward is never behind `between`, so no button is cut that is not cut there.
+pub fn flow(pairs: &[(Shape, Shape)], passed: u64, bar: (i32, i32), dpi: u32) -> Vec<Shape> {
+    if passed >= FLOW_MS {
+        return between(pairs, 1.0);
+    }
+    let upright = bar.1 > bar.0;
+    let length = bar.0.max(bar.1);
+    let (outward, inward) = (ease(passed, SHAPE_MS), ease(passed, INWARD_MS));
+    let mid = |a: i32, b: i32, part: f64| (a as f64 + (b - a) as f64 * part).round() as i32;
+    let past = |way: i32, room: i32| ((way as f64 * swing(passed)).round() as i32).min(scale(SWING, dpi)).min(room);
+    let goals: Vec<Span> = pairs.iter().map(|(_, b)| span(&b.rect, upright)).filter(|g| g.0 < g.1).collect();
+    let shape = |(a, b): &(Shape, Shape)| {
+        let (from, to) = (span(&a.rect, upright), span(&b.rect, upright));
+        // To the middle of the gap, or to the end of the taskbar.
+        let before = goals.iter().filter(|g| g.0 < to.0).map(|g| (to.0 - g.1).max(0) / 2).min().unwrap_or(to.0);
+        let after = goals.iter().filter(|g| g.1 > to.1).map(|g| (g.0 - to.1).max(0) / 2).min().unwrap_or(length - to.1);
+        // Rounded as in `between`.
+        let start = mid(from.0, to.0, outward);
+        let end = start + mid(from.1 - from.0, to.1 - to.0, outward);
+        let start = if to.0 <= from.0 { start - past(from.0 - to.0, before) } else { mid(from.0, to.0, inward) };
+        let end = if to.1 >= from.1 { end + past(to.1 - from.1, after) } else { mid(from.1, to.1, inward) };
+
+        let (old, new) = (span(&a.rect, !upright), span(&b.rect, !upright));
+        let longer = (to.1 - to.0) - (from.1 - from.0) >= scale(LONGER, dpi);
+        let thin = if longer && passed < THIN_MS {
+            let most = (scale(BELOW_UNDERLINE, dpi) - new.0).clamp(0, scale(THINNER, dpi));
+            (most as f64 * (std::f64::consts::PI * passed as f64 / THIN_MS as f64).sin()).round() as i32
+        } else {
+            0
+        };
+        // It may be thinner already, from a movement before.
+        let (top, bottom) = (mid(old.0, new.0, outward).max(new.0 + thin), mid(old.1, new.1, outward).min(new.1 - thin));
+        let rect = if upright { Rect { x: top, y: start, w: bottom - top, h: end - start } } else { Rect { x: start, y: top, w: end - start, h: bottom - top } };
+        Shape { rect, radius: mid(a.radius, b.radius, outward), key: b.key }
+    };
+    pairs.iter().map(shape).filter(|s| s.rect.w > 0 && s.rect.h > 0).collect()
+}
+
 /// Makes one of those with no larger gap than this between them.
 fn join(mut spans: Vec<Span>, gap: i32) -> Vec<Span> {
     spans.sort();
@@ -798,6 +847,95 @@ mod tests {
                     assert!(covered, "{layout:?}, {way}, after {ms} ms, told after {late}");
                 }
             }
+        }
+    }
+
+    const fn tile(x: i32, w: i32) -> Shape {
+        Shape { rect: Rect { x, y: 2, w, h: 44 }, radius: 20, key: 0 }
+    }
+
+    #[test]
+    fn an_end_that_moves_outward_is_never_behind_today() {
+        let pairs = [(tile(800, 300), tile(778, 344))];
+        for t in 0..=450 {
+            let (new, old) = (flow(&pairs, t, BAR, 96)[0].rect, between(&pairs, ease(t, SHAPE_MS))[0].rect);
+            assert!(new.x <= old.x && new.x + new.w >= old.x + old.w, "{t}");
+            assert!(new.x >= 778 - 6 && new.y <= 4 && new.h >= 40, "{t}");
+        }
+        assert!((150..400).any(|t| flow(&pairs, t, BAR, 96)[0].rect.x < 778));
+        assert_eq!(flow(&pairs, 400, BAR, 96), [tile(778, 344)]);
+    }
+
+    #[test]
+    fn what_gets_shorter_never_goes_inside_its_goal() {
+        let pairs = [(tile(778, 344), tile(800, 300))];
+        for t in 0..=450 {
+            let r = flow(&pairs, t, BAR, 96)[0].rect;
+            assert!(r.x <= 800 && r.x + r.w >= 1100 && r.h == 44, "{t} {r:?}");
+        }
+        assert_eq!(flow(&pairs, 320, BAR, 96), [tile(800, 300)]);
+        // One that goes shrinks to its middle, and then there is nothing.
+        let pairs = pair(&[tile(100, 44)], &[], false);
+        assert_eq!(flow(&pairs, 0, BAR, 96), [tile(100, 44)]);
+        assert_eq!(flow(&pairs, 320, BAR, 96), []);
+    }
+
+    #[test]
+    fn a_swing_stays_away_from_its_neighbour_and_the_ends() {
+        let pairs = [(tile(62, 40), tile(2, 160)), (tile(900, 40), tile(840, 160)), (tile(1064, 40), tile(1004, 160)), (tile(1800, 40), tile(1740, 179))];
+        let all: Vec<Vec<Span>> = (0..=450).map(|t| flow(&pairs, t, BAR, 96).iter().map(|s| span(&s.rect, false)).collect()).collect();
+        assert_eq!(all.iter().map(|s| s[0].0).min(), Some(0));
+        assert_eq!(all.iter().map(|s| s[1].1).max(), Some(1002));
+        assert_eq!(all.iter().map(|s| s[2].0).min(), Some(1002));
+        assert_eq!(all.iter().map(|s| s[3].1).max(), Some(1920));
+        // Where there is room, 6 at most.
+        assert_eq!(all.iter().map(|s| s[1].0).min(), Some(834));
+    }
+
+    #[test]
+    fn a_new_goal_goes_on_from_where_it_is() {
+        let goals = [(tile(778, 344), 120), (tile(756, 388), 120), (tile(734, 432), 218), (tile(745, 410), 400)];
+        let mut at = tile(800, 300);
+        for (goal, until) in goals {
+            let pairs = [(at, goal)];
+            assert_eq!(flow(&pairs, 0, BAR, 96), [at]);
+            let mut outside = false;
+            for t in (0..=until).step_by(10).chain([until]) {
+                let next = flow(&pairs, t, BAR, 96)[0];
+                let (r, g) = (next.rect, goal.rect);
+                assert!((r.x - at.rect.x).abs() <= 30, "{goal:?} {t}");
+                let covers = r.x <= g.x && r.x + r.w >= g.x + g.w;
+                assert!(covers || !outside, "{goal:?} {t}");
+                assert!(r.y <= 4 && r.y + r.h >= 44, "{goal:?} {t}");
+                outside = covers;
+                at = next;
+            }
+        }
+        assert_eq!(at, tile(745, 410));
+    }
+
+    #[test]
+    fn a_part_gets_thinner_but_never_cuts_an_underline() {
+        // Its last row is 42. A tile of Clear has less room below than a dock.
+        for (y, thinnest) in [(2, 4), (4, 5)] {
+            let part = |x, w| shape(x, y, w, 48 - 2 * y, 8);
+            let top = |to, t| flow(&[(part(800, 44), to)], t, BAR, 96)[0].rect.y;
+            assert_eq!((0..=200).map(|t| top(part(790, 64), t)).max(), Some(thinnest));
+            assert!((200..=400).all(|t| top(part(790, 64), t) == y));
+            assert!((0..=400).all(|t| top(part(793, 58), t) == y), "15 longer is too little");
+            for t in 0..=400 {
+                let r = flow(&[(part(800, 44), part(790, 64))], t, BAR, 96)[0].rect;
+                assert!(r.y + r.h > 42, "{y} {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn at_the_side_it_flows_along_the_height() {
+        let turned = |s: Shape| Shape { rect: Rect { x: s.rect.y, y: s.rect.x, w: s.rect.h, h: s.rect.w }, ..s };
+        let (from, to) = (tile(800, 100), tile(778, 144));
+        for t in (0..=400).step_by(10) {
+            assert_eq!(flow(&[(turned(from), turned(to))], t, (48, 1920), 96), [turned(flow(&[(from, to)], t, BAR, 96)[0])], "{t}");
         }
     }
 

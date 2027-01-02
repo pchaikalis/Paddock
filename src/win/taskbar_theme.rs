@@ -11,7 +11,7 @@ use super::taskbar::{THREAD, place, rect, screen_of, try_change};
 use super::from_wide;
 use crate::layout::Rect;
 use crate::taskbar::{Shape, Theme, sliding};
-use crate::taskbar_theme::{Drawing, Fade, Use, belongs_to_taskbar, floor_of, paint as draw, parts_or_whole, room};
+use crate::taskbar_theme::{Drawing, Fade, Use, belongs_to_taskbar, beyond, blur_inset, floor_of, paint as draw, parts_or_whole, room};
 use std::cell::{Cell, RefCell};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +33,10 @@ pub struct Style {
     pub dark: bool,
     /// Of the taskbar, in percent.
     pub opacity: u32,
+    /// Of the black in Dark, in percent.
+    pub darkness: u32,
+    /// What is behind Frosted and Liquid can show blurred.
+    pub blur: bool,
     pub fade: bool,
     pub smooth: bool,
 }
@@ -230,12 +234,13 @@ impl Over {
             self.hide();
             return;
         };
-        let drawing = Drawing { theme: style.theme, parts: parts_or_whole(shapes, at), accent: style.accent, dpi, dark: style.dark, darkness: 30, turn: 0.0 };
+        let parts = parts_or_whole(shapes, at);
+        let drawing = Drawing { theme: style.theme, parts: beyond(style.theme, &parts, at, screen, dpi), accent: style.accent, dpi, dark: style.dark, darkness: style.darkness, turn: 0.0 };
         if self.drawn.as_ref().is_some_and(|d| d.0 == drawing && d.1 == at) {
             return;
         }
-        if style.theme == Theme::Frosted {
-            self.place_blurs(&drawing, at, style.dark);
+        if style.blur && matches!(style.theme, Theme::Frosted | Theme::Liquid) {
+            self.place_blurs(&parts, dpi, at, style.dark);
         } else {
             self.blurs.drain(..).for_each(|h| unsafe {
                 let _ = DestroyWindow(h);
@@ -257,31 +262,34 @@ impl Over {
         }
     }
 
-    fn place_blurs(&mut self, d: &Drawing, at: Rect, dark: bool) {
-        while self.blurs.len() > d.parts.len() {
+    fn place_blurs(&mut self, parts: &[Shape], dpi: u32, at: Rect, dark: bool) {
+        while self.blurs.len() > parts.len() {
             if let Some(h) = self.blurs.pop() {
                 unsafe {
                     let _ = DestroyWindow(h);
                 }
             }
         }
-        while self.blurs.len() < d.parts.len() {
+        while self.blurs.len() < parts.len() {
             let Ok(h) = make(None, false) else { return };
             unsafe {
                 let _ = SetLayeredWindowAttributes(h, COLORREF(0), strength(self.now), LWA_ALPHA);
             }
             self.blurs.push(h);
         }
-        for (h, p) in self.blurs.iter().zip(&d.parts) {
-            let round = match p.radius * 96 / d.dpi.max(1) as i32 {
+        for (h, p) in self.blurs.iter().zip(parts) {
+            let round = match p.radius * 96 / dpi.max(1) as i32 {
                 ..=1 => 1,
                 2..=5 => 3,
                 _ => 2,
             };
+            let (r, less) = (p.rect, blur_inset(p.radius, dpi));
             set_blur(*h, dark);
             corners(*h, round);
             unsafe {
-                let _ = SetWindowPos(*h, Some(self.bar), at.x + p.rect.x, at.y + p.rect.y, p.rect.w, p.rect.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                // A part that has just begun to grow can be too narrow for any.
+                let (w, tall) = ((r.w - 2 * less).max(0), (r.h - 2 * less).max(0));
+                let _ = SetWindowPos(*h, Some(self.bar), at.x + r.x + less, at.y + r.y + less, w, tall, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
         }
     }
@@ -428,7 +436,7 @@ impl Stage {
             }
         }
         let opacity = style.opacity != self.style.opacity;
-        if style.dark != self.style.dark {
+        if (style.dark, style.blur) != (self.style.dark, self.style.blur) {
             self.bars.iter_mut().for_each(|o| o.drawn = None);
         }
         self.style = style;
@@ -547,7 +555,7 @@ mod tests {
     /// Those that show windows.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-    const STYLE: Style = Style { theme: Theme::Outline, accent: [200, 100, 50], dark: true, opacity: 100, fade: false, smooth: false };
+    const STYLE: Style = Style { theme: Theme::Outline, accent: [200, 100, 50], dark: true, opacity: 100, darkness: 30, blur: true, fade: false, smooth: false };
 
     #[test]
     fn the_mouse_is_on_one_taskbar_or_none() {
@@ -673,5 +681,76 @@ mod tests {
             assert!(ours().is_empty());
             let _ = DestroyWindow(bar);
         }
+    }
+
+    /// In place of a taskbar a window of its own, far from the real one.
+    fn beside_a_stand_in(check: impl FnOnce(HWND, &dyn Fn(u64))) {
+        use windows::Win32::UI::HiDpi::*;
+        let pump = |ms| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                let mut msg = MSG::default();
+                while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&msg) };
+                }
+                sleep(Duration::from_millis(5));
+            }
+        };
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let ex = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let bar = CreateWindowExW(ex, w!("STATIC"), None, WS_POPUP | WS_VISIBLE | WINDOW_STYLE(0x100), 300, 500, 800, 48, None, None, None, None).unwrap();
+            pump(100);
+            check(bar, &pump);
+            let _ = DestroyWindow(bar);
+        }
+    }
+
+    const PARTS: [Shape; 2] = [Shape { rect: Rect { x: 10, y: 2, w: 300, h: 44 }, radius: 20, key: 0 }, Shape { rect: Rect { x: 500, y: 2, w: 200, h: 44 }, radius: 20, key: 0 }];
+
+    #[test]
+    #[ignore]
+    fn liquid_has_blur_inside_its_corners() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        beside_a_stand_in(|bar, pump| {
+            let liquid = Style { theme: Theme::Liquid, ..STYLE };
+            let places = || {
+                let mut all: Vec<Rect> = shown().iter().map(|h| rect(place(*h))).collect();
+                all.sort_by_key(|r| (r.x, r.w));
+                all
+            };
+            let line = rect(place(bar));
+            let t = Themes::start(liquid).unwrap();
+            follow(bar, Some(&PARTS));
+            pump(300);
+            let all = [line, Rect { x: 314, y: 506, w: 292, h: 36 }, Rect { x: 804, y: 506, w: 192, h: 36 }];
+            assert_eq!(places(), all);
+            // Only that changes, not the shapes.
+            t.set(Style { blur: false, ..liquid });
+            pump(300);
+            assert_eq!(places(), [line]);
+            t.set(liquid);
+            pump(300);
+            assert_eq!(places(), all);
+            t.stop();
+            assert!(ours().is_empty());
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn dark_has_one_window_and_takes_no_clicks() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        beside_a_stand_in(|bar, pump| {
+            let t = Themes::start(Style { theme: Theme::Dark, ..STYLE }).unwrap();
+            follow(bar, Some(&PARTS));
+            pump(300);
+            let line = shown();
+            assert_eq!(line.len(), 1);
+            assert_eq!(rect(place(line[0])), rect(place(bar)));
+            assert_eq!(unsafe { WindowFromPoint(POINT { x: 400, y: 520 }) }, bar);
+            t.stop();
+            assert!(ours().is_empty());
+        });
     }
 }

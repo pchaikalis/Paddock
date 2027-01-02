@@ -1930,7 +1930,9 @@ impl App {
         let smooth = self.settings.animations && steps::windows_animates();
         let can = can(t.theme);
         let (theme, adjust, look) = (t.theme_now(can), t.look_now(can), ui::Look::now());
-        let style = taskbar_theme::Style { theme, accent: look.accent, dark: ui::dark_taskbar(), opacity: adjust.opacity, fade: t.fade, smooth };
+        // In Clear it would need a window for every button.
+        let blur = can.blur && t.layout != Layout::Clear;
+        let style = taskbar_theme::Style { theme, accent: look.accent, dark: ui::dark_taskbar(), opacity: adjust.opacity, darkness: t.darkness, blur, fade: t.fade, smooth };
         Wanted { layout: t.layout, adjust, smooth, theme: ((theme != Theme::Plain || t.fade) && !ui::high_contrast()).then_some(style) }
     }
 

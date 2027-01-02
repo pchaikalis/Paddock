@@ -6,6 +6,9 @@ pub const WAKE_MS: u64 = 150;
 pub const HIDE_MS: u64 = 150;
 pub const SCROLL_MS: u64 = 120;
 pub const SHAPE_MS: u64 = 150;
+/// Liquid: inward, and until the swing after the way outward is over.
+pub const INWARD_MS: u64 = 320;
+pub const FLOW_MS: u64 = 400;
 
 /// Times are milliseconds from any fixed start.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -53,6 +56,17 @@ pub fn ease(passed: u64, ms: u64) -> f64 {
     1.0 - (1.0 - passed as f64 / ms as f64).powi(3)
 }
 
+/// How far past its goal something is that swings, as a part of its way: 0 for the first 150 ms
+/// and from `FLOW_MS` on.
+pub fn swing(passed: u64) -> f64 {
+    if passed >= FLOW_MS {
+        return 0.0;
+    }
+    let s = passed as f64 / 1000.0;
+    let (sin, cos) = (14.4 * s).sin_cos();
+    (-(-10.8 * s).exp() * (cos + 0.75 * sin)).max(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +94,13 @@ mod tests {
         m.go(100, 200, 150);
         assert!(m.arrived(200));
         assert_eq!(m.at(200), 100);
+    }
+
+    #[test]
+    fn a_swing_comes_after_the_way_and_ends() {
+        assert_eq!([0, 100, 150, 400, 9000].map(swing), [0.0; 5]);
+        assert!((0.09..0.1).contains(&swing(218)));
+        assert!((0..1000).all(|t| swing(t) >= 0.0));
     }
 
     #[test]

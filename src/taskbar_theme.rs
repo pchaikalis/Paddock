@@ -57,12 +57,16 @@ pub fn parts_or_whole(shapes: &[Shape], bar: Rect) -> Vec<Shape> {
 }
 
 /// Parts at an edge of the screen reach past it, so that no line shows there. For Dark and Liquid.
+/// A round one stays: its corners lie where the taskbar is cut.
 pub fn beyond(theme: Theme, parts: &[Shape], bar: Rect, screen: Rect, dpi: u32) -> Vec<Shape> {
     if !matches!(theme, Theme::Dark | Theme::Liquid) {
         return parts.to_vec();
     }
     let by = |at_edge: bool| if at_edge { scale(PAST, dpi) } else { 0 };
     let moved = |p: &Shape| {
+        if p.radius > 0 {
+            return *p;
+        }
         let r = p.rect;
         let left = by(r.x <= 0 && bar.x <= screen.x);
         let top = by(r.y <= 0 && bar.y <= screen.y);
@@ -497,6 +501,14 @@ mod tests {
         assert_eq!(beyond(Theme::Outline, &whole, bar, screen, 96), whole);
         let dock = drawing(Theme::Dark, 14).parts;
         assert_eq!(beyond(Theme::Dark, &dock, bar, screen, 96), dock);
+    }
+
+    #[test]
+    fn a_round_part_keeps_its_corners_at_the_edge_of_the_screen() {
+        // They lie where the taskbar is cut.
+        let (bar, screen) = (Rect { x: 0, y: 1032, w: 1920, h: 48 }, Rect { x: 0, y: 0, w: 1920, h: 1080 });
+        let dock = [Shape { rect: Rect { x: 0, y: 2, w: 1920, h: 44 }, radius: 14, key: 0 }];
+        assert_eq!([Theme::Dark, Theme::Liquid].map(|t| beyond(t, &dock, bar, screen, 96)), [dock; 2]);
     }
 
     #[test]

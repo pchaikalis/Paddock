@@ -349,7 +349,7 @@ pub fn draw(d: &NMCUSTOMDRAW, look: &Look, fonts: &Fonts, dpi: u32, under: Rgb, 
             let inside = if hot || down { look.hot } else { look.card };
             c.framed(whole, s(6), s(2), line, inside);
             let ink = if on && !off { look.accent } else { look.faint };
-            let place = if panel { Rect { x: (cx - s(44)) / 2, y: s(12), w: s(44), h: s(44) } } else { Rect { x: s(20), y: s(11), w: cx - 2 * s(20), h: s(16) } };
+            let place = if panel { Rect { x: (cx - s(44)) / 2, y: s(12), w: s(44), h: s(44) } } else { Rect { x: s(12), y: s(11), w: cx - 2 * s(12), h: s(16) } };
             draw_theme(&mut c, t, place, if panel { 2 } else { 1 }, dpi, look, inside, ink);
             c.text(fonts.body, label, Rect { x: 0, y: cy - s(26), w: cx, h: s(22) }, pale, DT_CENTER);
         }
@@ -414,8 +414,13 @@ fn draw_taskbar(c: &mut Canvas, l: Layout, screen: Rect, dpi: u32, bar: Rgb, ico
 fn draw_theme(c: &mut Canvas, t: Theme, r: Rect, rows: i32, dpi: u32, look: &Look, back: Rgb, icons: Rgb) {
     let s = |n| scale(n, dpi);
     let mix = |a: Rgb, b: Rgb, of_b: u32| std::array::from_fn(|i| ((a[i] as u32 * (100 - of_b) + b[i] as u32 * of_b) / 100) as u8);
+    let stripes = |c: &mut Canvas| {
+        for i in 0..3 {
+            c.round(Rect { x: r.x + s(4) + i * r.w / 3, y: r.y - s(5), w: s(8), h: r.h + s(10) }, s(2), icons);
+        }
+    };
     match t {
-        Theme::Plain | Theme::Dark | Theme::Liquid => c.round(r, s(4), look.line),
+        Theme::Plain => c.round(r, s(4), look.line),
         Theme::Outline => c.framed(r, s(4), s(2), icons, look.line),
         Theme::Floating => {
             for (n, dark) in [(4, 15), (3, 30), (2, 45)] {
@@ -424,17 +429,31 @@ fn draw_theme(c: &mut Canvas, t: Theme, r: Rect, rows: i32, dpi: u32, look: &Loo
             c.framed(r, s(4), s(1), mix(look.line, look.text, 35), look.line);
         }
         Theme::Frosted => {
-            for i in 0..3 {
-                c.round(Rect { x: r.x + s(8) + i * r.w / 3, y: r.y - s(5), w: s(8), h: r.h + s(10) }, s(2), icons);
-            }
+            stripes(c);
             c.framed(r, s(4), s(1), mix(look.line, look.text, 45), mix(look.line, icons, 25));
+        }
+        Theme::Dark => c.framed(r, s(4), s(1), [0x60; 3], [0; 3]),
+        Theme::Liquid => {
+            stripes(c);
+            let glass = mix(look.line, icons, 25);
+            let (light, px) = (mix(glass, [255; 3], 85), s(1));
+            // The glass is a little lower than the light, which so gets thinner towards the ends.
+            c.framed(r, s(8), px, mix(look.line, [0; 3], 25), light);
+            c.round(Rect { x: r.x + px, y: r.y + 2 * px, w: r.w - 2 * px, h: r.h - 3 * px }, s(7), glass);
+            c.round(Rect { x: r.x + r.w - s(16), y: r.y + r.h - 2 * px, w: s(8), h: px }, 0, mix(glass, [255; 3], 45));
         }
     }
     let (dot, step) = (s(5), s(10));
     let start = |room: i32, count: i32| (room - (count - 1) * step - dot) / 2;
     for i in 0..3 * rows {
         let (x, y) = (r.x + start(r.w, 3) + i % 3 * step, r.y + start(r.h, rows) + i / 3 * step);
-        c.round(Rect { x, y, w: dot, h: dot }, s(1), if t == Theme::Frosted { look.text } else { icons });
+        let ink = match t {
+            Theme::Frosted | Theme::Liquid => look.text,
+            // The accent color can be too dark for black.
+            Theme::Dark => [0xD0; 3],
+            _ => icons,
+        };
+        c.round(Rect { x, y, w: dot, h: dot }, s(1), ink);
     }
 }
 

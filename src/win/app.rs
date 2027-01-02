@@ -739,6 +739,7 @@ pub fn apply(change: Change) {
         Change::Taskbar(on) => change_taskbar(|t| t.on = on),
         Change::TaskbarLayout(l) => change_taskbar(|t| t.layout = l),
         Change::TaskbarOpacity(n) => change_taskbar(|t| t.set_opacity(n, can(t.theme))),
+        Change::TaskbarDarkness(n) => change_taskbar(|t| t.darkness = n),
         Change::TaskbarCorners(n) => change_taskbar(|t| t.set_corners(n as i32, can(t.theme))),
         Change::TaskbarSpace(n) => change_taskbar(|t| t.now_mut().space = n as i32),
         Change::TaskbarTheme(n) => change_taskbar(|t| t.theme = n),
@@ -747,6 +748,7 @@ pub fn apply(change: Change) {
         Change::StartMenu(on) => change_start_menu(|t| t.on = on),
         Change::StartTheme(n) => change_start_menu(|t| t.theme = n),
         Change::StartOpacity(n) => change_start_menu(|t| t.opacity = n),
+        Change::StartDarkness(n) => change_start_menu(|t| t.darkness = n),
         Change::Folders(on) => change_folders(|f| f.on = on),
         Change::FolderLook(l) => change_folders(|f| f.look = l),
         Change::FolderView(v) => change_folders(|f| f.view = v),
@@ -797,7 +799,7 @@ fn show_values() {
 
 fn refresh() {
     with(App::refresh);
-    // Folder windows can have a look in dark mode only, and the page says so.
+    // Folder windows and the Dark theme can show in dark mode only, and their pages say so.
     show_values();
 }
 
@@ -1381,11 +1383,14 @@ impl App {
             adjust: s.taskbar.look_now(can(s.taskbar.theme)),
             taskbar_supported: self.taskbar_supported,
             theme: s.taskbar.theme,
+            darkness: s.taskbar.darkness,
+            dark_mode: ui::dark_taskbar(),
             blur: overlay::blur_for(s.taskbar.theme),
             fade: s.taskbar.fade,
             start_on: s.start_menu.on,
             start_theme: s.start_menu.theme,
             start_opacity: s.start_menu.opacity,
+            start_darkness: s.start_menu.darkness,
             start_blur: overlay::blur_for(s.start_menu.theme),
             folders: s.folders.on,
             folder_look: s.folders.look,

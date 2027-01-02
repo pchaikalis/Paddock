@@ -176,6 +176,8 @@ impl TaskbarSettings {
 
     pub fn set_opacity(&mut self, n: u32, can: Can) {
         match self.theme_now(can) {
+            // It has a darkness instead, also while Plain shows in its place.
+            _ if self.theme == Theme::Dark => {}
             Theme::Frosted => self.frost.opacity = n,
             Theme::Liquid if can.blur => self.liquid.opacity = n,
             _ => self.now_mut().opacity = n,
@@ -649,6 +651,11 @@ mod tests {
         assert_eq!((t.theme_now(ALL), t.look_now(ALL).opacity, t.darkness), (Theme::Dark, 100, 30));
         let light = Can { dark: false, ..ALL };
         assert_eq!((t.theme_now(light), t.look_now(light)), (Theme::Plain, t.dock));
+        // It has no opacity to change, also while it does not show.
+        for can in [ALL, light] {
+            t.set_opacity(90, can);
+            assert_eq!(t.dock.opacity, 60);
+        }
     }
 
     #[test]

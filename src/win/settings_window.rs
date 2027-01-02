@@ -36,6 +36,7 @@ pub enum Change {
     Taskbar(bool),
     TaskbarLayout(Layout),
     TaskbarOpacity(u32),
+    TaskbarDarkness(u32),
     TaskbarCorners(u32),
     TaskbarSpace(u32),
     TaskbarFull(bool),
@@ -44,6 +45,7 @@ pub enum Change {
     StartMenu(bool),
     StartTheme(Theme),
     StartOpacity(u32),
+    StartDarkness(u32),
     Folders(bool),
     FolderLook(FolderLook),
     FolderView(View),
@@ -68,17 +70,21 @@ pub struct Values {
     pub move_items: bool,
     pub taskbar: bool,
     pub layout: Layout,
-    /// Those that count now, of the layout or of Frosted.
+    /// Those that count now, of the layout or of Frosted or Liquid.
     pub adjust: Adjust,
     pub taskbar_supported: bool,
     /// As chosen.
     pub theme: Theme,
+    pub darkness: u32,
+    /// Windows is in dark mode, which the Dark theme needs.
+    pub dark_mode: bool,
     pub blur: Blur,
     pub fade: bool,
     pub start_on: bool,
     /// As chosen.
     pub start_theme: Theme,
     pub start_opacity: u32,
+    pub start_darkness: u32,
     pub start_blur: Blur,
     pub folders: bool,
     pub folder_look: FolderLook,
@@ -101,11 +107,13 @@ const PERCENT: i32 = 202;
 const OPACITY: i32 = 203;
 const CORNERS: i32 = 204;
 const SPACE: i32 = 205;
+const DARKNESS: i32 = 207;
 const TASKBAR_ON: i32 = 109;
 const FULL: i32 = 110;
 const FADE: i32 = 114;
 const START_ON: i32 = 115;
 const START_OPACITY: i32 = 206;
+const START_DARKNESS: i32 = 208;
 const FOLDERS_ON: i32 = 112;
 const TIDY: i32 = 531;
 const PUT_BACK: i32 = 532;
@@ -129,18 +137,22 @@ const FENCES: usize = 5;
 const LAYOUTS: [(i32, &str, Layout); 3] = [(501, "Classic", Layout::Classic), (502, "Clear", Layout::Clear), (503, "Dock", Layout::Dock)];
 
 /// With the name for screen readers.
-const THEMES: [(i32, &str, &str, Theme); 4] = [
+const THEMES: [(i32, &str, &str, Theme); 6] = [
     (504, "Plain", "Theme: Plain", Theme::Plain),
     (505, "Outline", "Theme: Outline", Theme::Outline),
     (506, "Floating", "Theme: Floating", Theme::Floating),
     (507, "Frosted", "Theme: Frosted", Theme::Frosted),
+    (508, "Dark", "Theme: Dark", Theme::Dark),
+    (509, "Liquid", "Theme: Liquid", Theme::Liquid),
 ];
 
-const START_THEMES: [(i32, &str, &str, Theme); 4] = [
+const START_THEMES: [(i32, &str, &str, Theme); 6] = [
     (541, "Plain", "Start menu theme: Plain", Theme::Plain),
     (542, "Outline", "Start menu theme: Outline", Theme::Outline),
     (543, "Floating", "Start menu theme: Floating", Theme::Floating),
     (544, "Frosted", "Start menu theme: Frosted", Theme::Frosted),
+    (545, "Dark", "Start menu theme: Dark", Theme::Dark),
+    (546, "Liquid", "Start menu theme: Liquid", Theme::Liquid),
 ];
 
 struct Row {
@@ -192,7 +204,7 @@ struct Slider {
     change: fn(u32) -> Change,
 }
 
-const SLIDERS: [Slider; 6] = [
+const SLIDERS: [Slider; 8] = [
     Slider {
         id: SECONDS, page: FENCES, name: "Dim after", spoken: "Auto hide: dim after, in seconds", range: (HIDE_SECS.0, MOST_SECONDS), step: 5,
         value: |v| v.seconds.min(MOST_SECONDS), text: |v| format!("{} s", v.seconds), change: Change::Seconds,
@@ -200,6 +212,10 @@ const SLIDERS: [Slider; 6] = [
     Slider {
         id: PERCENT, page: FENCES, name: "Dim to", spoken: "Auto hide: dim to, in percent", range: HIDE_PERCENT, step: 10,
         value: |v| v.percent, text: |v| format!("{} %", v.percent), change: Change::Percent,
+    },
+    Slider {
+        id: DARKNESS, page: TASKBAR, name: "Darkness", spoken: "Taskbar: darkness, in percent", range: taskbar::DARKNESS, step: 10,
+        value: |v| v.darkness, text: |v| format!("{} %", v.darkness), change: Change::TaskbarDarkness,
     },
     Slider {
         id: OPACITY, page: TASKBAR, name: "Opacity", spoken: "Taskbar: opacity, in percent", range: taskbar::OPACITY, step: 10,
@@ -212,6 +228,10 @@ const SLIDERS: [Slider; 6] = [
     Slider {
         id: SPACE, page: TASKBAR, name: "Space around the buttons", spoken: "Taskbar: space around the buttons", range: sizes(taskbar::SPACE), step: 2,
         value: |v| v.adjust.space as u32, text: |v| v.adjust.space.to_string(), change: Change::TaskbarSpace,
+    },
+    Slider {
+        id: START_DARKNESS, page: START, name: "Darkness", spoken: "Start menu: darkness, in percent", range: taskbar::DARKNESS, step: 10,
+        value: |v| v.start_darkness, text: |v| format!("{} %", v.start_darkness), change: Change::StartDarkness,
     },
     Slider {
         id: START_OPACITY, page: START, name: "Opacity", spoken: "Start menu: opacity, in percent", range: start_menu::OPACITY, step: 10,
@@ -234,15 +254,24 @@ fn sliders_of(l: Layout) -> &'static [i32] {
 
 /// The sliders to show on a page.
 fn sliders_on(page: usize, v: &Values) -> impl Iterator<Item = &'static Slider> {
-    let (layout, start_frosted) = (v.layout, start_frosted(v));
+    let (dark, start_dark) = (v.theme == Theme::Dark, v.start_theme == Theme::Dark);
+    let (layout, see_through) = (v.layout, start_see_through(v));
     SLIDERS.iter().filter(move |s| {
         s.page == page
-            && match page {
-                TASKBAR => sliders_of(layout).contains(&s.id),
-                START => start_frosted,
-                _ => true,
+            && match s.id {
+                DARKNESS => dark,
+                OPACITY if dark => false,
+                START_DARKNESS => start_dark,
+                START_OPACITY => see_through,
+                _ => page != TASKBAR || sliders_of(layout).contains(&s.id),
             }
     })
+}
+
+/// Its place on the card, from the top. Darkness is where Opacity is otherwise.
+fn slot_of(s: &Slider) -> usize {
+    let others = SLIDERS.iter().filter(|o| o.page == s.page && ![DARKNESS, START_DARKNESS].contains(&o.id));
+    others.map(|o| o.id).position(|id| id == s.id).unwrap_or(0)
 }
 
 /// The switch that the sliders of a page need.
@@ -254,8 +283,9 @@ fn sliders_work(page: usize, v: &Values) -> bool {
     }
 }
 
-fn start_frosted(v: &Values) -> bool {
-    v.start_theme == Theme::Frosted && v.start_blur == Blur::Yes
+/// Start has an opacity to choose.
+fn start_see_through(v: &Values) -> bool {
+    matches!(v.start_theme, Theme::Frosted | Theme::Liquid) && v.start_blur == Blur::Yes
 }
 
 /// Frosted shows, and not Plain in its place.
@@ -263,10 +293,15 @@ fn frosted(v: &Values) -> bool {
     v.theme == Theme::Frosted && v.blur == Blur::Yes && v.layout != Layout::Clear
 }
 
+/// Liquid has its own opacity and corners. Without blur it has those of the layout.
+fn liquid(v: &Values) -> bool {
+    v.theme == Theme::Liquid && v.blur == Blur::Yes
+}
+
 /// What a slider goes through now, and what one step of it is worth.
 fn range_of(s: &Slider, v: &Values) -> ((u32, u32), u32) {
     match s.id {
-        OPACITY if frosted(v) => (taskbar::FROST_OPACITY, 1),
+        OPACITY if frosted(v) || liquid(v) => (taskbar::FROST_OPACITY, 1),
         // Only those that Windows knows for a blurred window.
         CORNERS if frosted(v) => ((0, taskbar::FROST_CORNERS.1 as u32 / 4), 4),
         _ => (s.range, 1),
@@ -282,7 +317,24 @@ fn no_blur(b: Blur) -> Option<&'static str> {
     }
 }
 
+/// What Dark and Liquid need or cannot do, on both pages.
+fn theme_note(theme: Theme, blur: Blur, dark_mode: bool) -> Option<&'static str> {
+    match (theme, blur) {
+        (Theme::Dark, _) if !dark_mode => Some("Dark needs Windows' dark mode. Press Dark again to turn it on."),
+        (Theme::Dark, _) => Some("Darkness reaches the icons and text too. Windows is in dark mode meanwhile."),
+        (Theme::Liquid, Blur::Off) => Some("Without Transparency effects in Windows, Liquid shows only its edge."),
+        (Theme::Liquid, Blur::Refused) => Some("This version of Windows does not allow blur, so Liquid shows only its edge."),
+        _ => None,
+    }
+}
+
 fn start_note(v: &Values) -> &'static str {
+    if v.start_on && let Some(note) = theme_note(v.start_theme, v.start_blur, v.dark_mode) {
+        return note;
+    }
+    if v.start_on && v.start_theme == Theme::Liquid {
+        return "Opacity fades the text and icons too.";
+    }
     if v.start_on && v.start_theme == Theme::Frosted {
         return no_blur(v.start_blur).unwrap_or("Opacity fades the text and icons too.");
     }
@@ -290,11 +342,15 @@ fn start_note(v: &Values) -> &'static str {
 }
 
 fn taskbar_note(v: &Values) -> &'static str {
+    if v.taskbar && v.taskbar_supported && let Some(note) = theme_note(v.theme, v.blur, v.dark_mode) {
+        return note;
+    }
     let wanted = v.taskbar && v.theme == Theme::Frosted;
     match no_blur(v.blur) {
         _ if !v.taskbar_supported => "Paddock cannot read this taskbar, so it was left as it is.",
         Some(why) if wanted => why,
         _ if wanted && v.layout == Layout::Clear => "Frosted needs Classic or Dock, so Plain is shown.",
+        _ if v.taskbar && v.theme == Theme::Liquid && v.layout == Layout::Clear => "In Clear, Liquid has no blur.",
         _ => "Opacity fades the icons too. Windows sets the color, in Personalization.",
     }
 }
@@ -381,7 +437,7 @@ fn layout_place(i: i32) -> Rect {
 }
 
 fn theme_place(i: i32) -> Rect {
-    Rect { x: row_place(0).x + i * 117, y: 196, w: 109, h: 58 }
+    Rect { x: row_place(0).x + i * 78, y: 196, w: 70, h: 58 }
 }
 
 fn page_place(i: usize) -> Rect {
@@ -393,7 +449,7 @@ fn start_theme_place(i: i32) -> Rect {
 }
 
 fn start_note_place(v: &Values) -> Rect {
-    let above = if start_frosted(v) { slider_card(START, 1) } else { start_theme_place(0) };
+    let above = if sliders_on(START, v).count() > 0 { slider_card(START, 1) } else { start_theme_place(0) };
     Rect { y: above.y + above.h + 6, h: 18, ..row_place(0) }
 }
 
@@ -481,10 +537,10 @@ pub fn show(v: &Values) {
         };
         LAYOUTS.iter().for_each(|l| enable(l.0, v.taskbar));
         let theme = THEMES.iter().find(|t| t.3 == v.theme).unwrap_or(&THEMES[0]).0;
-        let _ = CheckRadioButton(h, THEMES[0].0, THEMES[3].0, theme);
+        let _ = CheckRadioButton(h, THEMES[0].0, THEMES[THEMES.len() - 1].0, theme);
         THEMES.iter().for_each(|t| enable(t.0, v.taskbar));
         let theme = START_THEMES.iter().find(|t| t.3 == v.start_theme).unwrap_or(&START_THEMES[0]).0;
-        let _ = CheckRadioButton(h, START_THEMES[0].0, START_THEMES[3].0, theme);
+        let _ = CheckRadioButton(h, START_THEMES[0].0, START_THEMES[START_THEMES.len() - 1].0, theme);
         START_THEMES.iter().for_each(|t| enable(t.0, v.start_on));
         enable(FULL, v.taskbar);
         enable(FADE, v.taskbar);
@@ -620,8 +676,8 @@ fn fill(h: HWND) -> Result<()> {
             ui::add(h, WC_BUTTONW, b.name, first | kind as u32, at(b.place), b.id)?;
         }
         for page in [TASKBAR, START, FENCES] {
-            for (i, s) in SLIDERS.iter().filter(|s| s.page == page).enumerate() {
-                ui::slider(h, s.spoken, at(slider_place(page, i)[1]), s.id, s.range, s.step)?;
+            for s in SLIDERS.iter().filter(|s| s.page == page) {
+                ui::slider(h, s.spoken, at(slider_place(page, slot_of(s))[1]), s.id, s.range, s.step)?;
             }
         }
         // Below the sliders.
@@ -675,6 +731,11 @@ fn paint(h: HWND) {
     });
 }
 
+/// A press on a theme changes something. On Dark again too, if Windows is light: it then gets dark.
+fn chooses(chosen: Theme, pressed: Theme, v: &Values) -> bool {
+    chosen != pressed || pressed == Theme::Dark && !v.dark_mode
+}
+
 /// A slider has moved, or was only touched.
 fn slid(h: HWND, id: i32) {
     let (Some(v), Some(n)) = (SHOWN.get(), ui::position(h, id)) else { return };
@@ -724,11 +785,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     {
                         app::apply(Change::TaskbarLayout(l.2));
                     } else if let Some(t) = THEMES.iter().find(|t| t.0 == id)
-                        && SHOWN.get().is_some_and(|v| v.theme != t.3)
+                        && SHOWN.get().is_some_and(|v| chooses(v.theme, t.3, &v))
                     {
                         app::apply(Change::TaskbarTheme(t.3));
                     } else if let Some(t) = START_THEMES.iter().find(|t| t.0 == id)
-                        && SHOWN.get().is_some_and(|v| v.start_theme != t.3)
+                        && SHOWN.get().is_some_and(|v| chooses(v.start_theme, t.3, &v))
                     {
                         app::apply(Change::StartTheme(t.3));
                     } else if let Some(b) = FOLDER_BUTTONS.iter().find(|b| b.id == id)
@@ -819,12 +880,16 @@ mod tests {
         let place = |id| place_of(ROWS.iter().find(|r| r.id == id).unwrap());
         assert!(bottom(place(TASKBAR_ON)) < layout_place(0).y && bottom(layout_place(0)) < theme_place(0).y);
         assert!(bottom(theme_place(0)) < place(FADE).y && bottom(place(FADE)) < slider_card(TASKBAR, 1).y);
-        assert!(theme_place(0).x == place(TASKBAR_ON).x && theme_place(3).x + theme_place(3).w == place(TASKBAR_ON).x + place(TASKBAR_ON).w);
+        assert!(theme_place(0).x == place(TASKBAR_ON).x && theme_place(5).x + theme_place(5).w == place(TASKBAR_ON).x + place(TASKBAR_ON).w);
+        assert!((0..5).all(|i| theme_place(i).x + theme_place(i).w + 8 == theme_place(i + 1).x));
         assert!(layout_place(0).x == place(TASKBAR_ON).x && layout_place(2).x + layout_place(2).w == place(TASKBAR_ON).x + place(TASKBAR_ON).w);
         assert!(bottom(slider_card(TASKBAR, 3)) < place(FULL).y);
         for l in [Layout::Classic, Layout::Clear, Layout::Dock] {
-            let above = if l == Layout::Dock { place(FULL) } else { slider_card(TASKBAR, sliders_of(l).len()) };
-            assert!(bottom(above) < note_place(l).y && bottom(note_place(l)) < SIZE.1);
+            for theme in THEMES.map(|t| t.3) {
+                let count = sliders_on(TASKBAR, &Values { layout: l, theme, ..off() }).count();
+                let above = if l == Layout::Dock { place(FULL) } else { slider_card(TASKBAR, count) };
+                assert!(bottom(above) < note_place(l).y && bottom(note_place(l)) < SIZE.1, "{l:?} {theme:?}");
+            }
         }
     }
 
@@ -832,12 +897,14 @@ mod tests {
     fn everything_on_the_start_menu_page_fits() {
         let on = row_place(0);
         assert!(ROWS.iter().filter(|r| r.page == START).map(|r| (r.id, place_of(r))).eq([(START_ON, on)]));
-        let themes: Vec<_> = (0..4).map(start_theme_place).collect();
+        let themes: Vec<_> = (0..6).map(start_theme_place).collect();
         assert!(themes.windows(2).all(|p| p[0].x + p[0].w + 8 == p[1].x));
-        assert!(bottom(on) < themes[0].y && themes[0].x == on.x && themes[3].x + themes[3].w == on.x + on.w);
+        assert!(bottom(on) < themes[0].y && themes[0].x == on.x && themes[5].x + themes[5].w == on.x + on.w);
         let card = slider_card(START, 1);
         assert!(bottom(themes[0]) < card.y);
-        for (v, above) in [(off(), themes[0]), (Values { start_theme: Theme::Frosted, ..off() }, card)] {
+        for start_theme in START_THEMES.map(|t| t.3) {
+            let v = Values { start_theme, ..off() };
+            let above = if sliders_on(START, &v).count() > 0 { card } else { themes[0] };
             let note = start_note_place(&v);
             assert!(bottom(above) < note.y && bottom(note) < SIZE.1);
         }
@@ -930,16 +997,18 @@ mod tests {
     fn frosted_has_its_own_ranges() {
         let ranges = |v: &Values| SLIDERS.iter().filter(|s| s.page == TASKBAR).map(|s| range_of(s, v)).collect::<Vec<_>>();
         let v = Values { theme: Theme::Frosted, ..off() };
-        assert_eq!(ranges(&v), [((40, 90), 1), ((0, 2), 4), ((0, 12), 1)]);
-        assert_eq!(ranges(&Values { layout: Layout::Clear, ..v }), [((40, 100), 1), ((0, 20), 1), ((0, 12), 1)]);
+        assert_eq!(ranges(&v), [((20, 60), 1), ((40, 90), 1), ((0, 2), 4), ((0, 12), 1)]);
+        assert_eq!(ranges(&Values { layout: Layout::Clear, ..v }), [((20, 60), 1), ((40, 100), 1), ((0, 20), 1), ((0, 12), 1)]);
     }
 
     #[test]
     fn every_theme_can_be_chosen_once() {
-        for t in [Theme::Plain, Theme::Outline, Theme::Floating, Theme::Frosted] {
+        for t in [Theme::Plain, Theme::Outline, Theme::Floating, Theme::Frosted, Theme::Dark, Theme::Liquid] {
             assert_eq!(THEMES.iter().filter(|o| o.3 == t).count(), 1);
             assert_eq!(START_THEMES.iter().filter(|o| o.3 == t).count(), 1);
         }
+        // The window checks one of them by the first and the last id.
+        assert!([&THEMES, &START_THEMES].iter().all(|all| all.windows(2).all(|p| p[0].0 + 1 == p[1].0)));
         let mut ids: Vec<i32> = ROWS.iter().map(|r| r.id).chain(PAGES.iter().map(|p| p.0)).chain(LAYOUTS.iter().map(|l| l.0)).chain(THEMES.iter().chain(&START_THEMES).map(|t| t.0)).chain(FOLDER_BUTTONS.iter().map(|b| b.id)).chain(SLIDERS.iter().map(|s| s.id)).collect();
         let count = ids.len();
         ids.sort();
@@ -966,6 +1035,8 @@ mod tests {
                 Change::TaskbarCorners(n) => v.adjust.corners = n as i32,
                 Change::TaskbarSpace(n) => v.adjust.space = n as i32,
                 Change::StartOpacity(n) => v.start_opacity = n,
+                Change::TaskbarDarkness(n) => v.darkness = n,
+                Change::StartDarkness(n) => v.start_darkness = n,
                 _ => unreachable!(),
             }
             assert_eq!((s.value)(&v), n, "{}", s.name);
@@ -973,11 +1044,125 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_sliders_follow_the_theme() {
+        let ids = |page, v: &Values| sliders_on(page, v).map(|s| s.id).collect::<Vec<_>>();
+        let ranges = |v: &Values| sliders_on(TASKBAR, v).map(|s| range_of(s, v)).collect::<Vec<_>>();
+        // Dark, also while Windows is light.
+        for dark_mode in [true, false] {
+            let v = Values { theme: Theme::Dark, start_theme: Theme::Dark, dark_mode, ..off() };
+            assert_eq!(ids(TASKBAR, &v), [DARKNESS, CORNERS, SPACE]);
+            assert_eq!(ids(TASKBAR, &Values { layout: Layout::Clear, ..v }), [DARKNESS, CORNERS]);
+            assert_eq!(ids(TASKBAR, &Values { layout: Layout::Classic, ..v }), [DARKNESS]);
+            assert_eq!(ranges(&v), [((20, 60), 1), ((0, 20), 1), ((0, 12), 1)]);
+            assert_eq!(ids(START, &v), [START_DARKNESS]);
+        }
+        // Liquid with blur.
+        let v = Values { theme: Theme::Liquid, start_theme: Theme::Liquid, ..off() };
+        assert_eq!((ids(TASKBAR, &v), ranges(&v)), (vec![OPACITY, CORNERS, SPACE], vec![((40, 90), 1), ((0, 20), 1), ((0, 12), 1)]));
+        let clear = Values { layout: Layout::Clear, ..v };
+        assert_eq!((ids(TASKBAR, &clear), ranges(&clear)), (vec![OPACITY, CORNERS], vec![((40, 90), 1), ((0, 20), 1)]));
+        assert_eq!(ids(START, &v), [START_OPACITY]);
+        // Without blur.
+        for blur in [Blur::Off, Blur::Refused] {
+            let v = Values { blur, start_blur: blur, ..v };
+            let none = Values { theme: Theme::Plain, ..v };
+            assert_eq!((ids(TASKBAR, &v), ranges(&v)), (ids(TASKBAR, &none), ranges(&none)));
+            assert!(ids(START, &v).is_empty());
+        }
+    }
+
+    #[test]
+    fn every_slider_is_where_its_name_is_drawn() {
+        for theme in THEMES.map(|t| t.3) {
+            for layout in LAYOUTS.map(|l| l.2) {
+                let v = Values { theme, start_theme: theme, layout, ..off() };
+                for page in [TASKBAR, START, FENCES] {
+                    assert!(sliders_on(page, &v).enumerate().all(|(i, s)| slot_of(s) == i), "{theme:?} {layout:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_notes_tell_about_dark_and_liquid() {
+        const LIGHT: &str = "Dark needs Windows' dark mode. Press Dark again to turn it on.";
+        const DARK: &str = "Darkness reaches the icons and text too. Windows is in dark mode meanwhile.";
+        const OFF: &str = "Without Transparency effects in Windows, Liquid shows only its edge.";
+        const REFUSED: &str = "This version of Windows does not allow blur, so Liquid shows only its edge.";
+        let notes = |v: Values| [taskbar_note(&v), start_note(&v)];
+        let dark = Values { taskbar: true, start_on: true, theme: Theme::Dark, start_theme: Theme::Dark, ..off() };
+        assert_eq!(notes(Values { dark_mode: false, ..dark }), [LIGHT; 2]);
+        assert_eq!(notes(dark), [DARK; 2]);
+        let liquid = Values { theme: Theme::Liquid, start_theme: Theme::Liquid, ..dark };
+        assert_eq!(notes(Values { blur: Blur::Off, start_blur: Blur::Off, ..liquid }), [OFF; 2]);
+        assert_eq!(notes(Values { blur: Blur::Refused, start_blur: Blur::Refused, ..liquid }), [REFUSED; 2]);
+        let clear = Values { layout: Layout::Clear, ..liquid };
+        assert_eq!(taskbar_note(&clear), "In Clear, Liquid has no blur.");
+        // Why there is none anywhere comes first.
+        assert_eq!(taskbar_note(&Values { blur: Blur::Off, ..clear }), OFF);
+        let usual = notes(Values { taskbar: true, start_on: true, ..off() });
+        assert_eq!(notes(liquid), [usual[0], "Opacity fades the text and icons too."]);
+        // Nothing of that while the page is switched off, or the taskbar cannot be read.
+        for v in [Values { dark_mode: false, ..dark }, dark, Values { blur: Blur::Off, start_blur: Blur::Off, ..clear }, clear] {
+            assert_eq!(notes(Values { taskbar: false, start_on: false, ..v }), usual);
+            assert!(taskbar_note(&Values { taskbar_supported: false, ..v }).starts_with("Paddock cannot read"));
+        }
+    }
+
+    #[test]
+    fn dark_can_be_pressed_again_while_windows_is_light() {
+        let light = Values { dark_mode: false, ..off() };
+        assert!(chooses(Theme::Dark, Theme::Dark, &light) && !chooses(Theme::Dark, Theme::Dark, &off()));
+        assert!(chooses(Theme::Plain, Theme::Dark, &off()) && chooses(Theme::Dark, Theme::Plain, &light));
+        assert!(!chooses(Theme::Liquid, Theme::Liquid, &light));
+    }
+
+    #[test]
+    fn no_text_of_the_themes_is_cut() {
+        let themes = || THEMES.iter().map(|t| t.3);
+        for dpi in [96, 120] {
+            let fonts = Fonts::new(dpi);
+            let fits = |font: HFONT, s: &str, room: Rect| {
+                let text: Vec<u16> = s.encode_utf16().collect();
+                let mut size = windows::Win32::Foundation::SIZE::default();
+                unsafe {
+                    let dc = CreateCompatibleDC(None);
+                    let old = SelectObject(dc, font.into());
+                    assert!(GetTextExtentPoint32W(dc, &text, &mut size).as_bool());
+                    SelectObject(dc, old);
+                    let _ = DeleteDC(dc);
+                }
+                assert!(size.cx > 0 && size.cx <= scaled(room, dpi).w, "{s}: {} of {} at {dpi}", size.cx, scaled(room, dpi).w);
+            };
+            // Not under the line around it.
+            let inside = |r: Rect| Rect { w: r.w - 4, ..r };
+            for i in 0..THEMES.len() {
+                fits(fonts.body, THEMES[i].1, inside(theme_place(i as i32)));
+                fits(fonts.body, START_THEMES[i].1, inside(start_theme_place(i as i32)));
+            }
+            for s in &SLIDERS {
+                let [name, _, value] = slider_place(s.page, slot_of(s));
+                fits(fonts.body, s.name, name);
+                fits(fonts.body, "100 %", value);
+            }
+            for theme in themes() {
+                for blur in [Blur::Yes, Blur::Off, Blur::Refused] {
+                    for (layout, dark_mode) in LAYOUTS.map(|l| (l.2, true)).into_iter().chain([(Layout::Dock, false)]) {
+                        let v = Values { taskbar: true, start_on: true, theme, start_theme: theme, blur, start_blur: blur, layout, dark_mode, ..off() };
+                        fits(fonts.small, taskbar_note(&v), note_place(layout));
+                        fits(fonts.small, start_note(&v), start_note_place(&v));
+                    }
+                }
+            }
+        }
+    }
+
     fn off() -> Values {
         Values {
             double_click: false, classic_menu: false, desktop_menu: false, replace_icons: false, autostart: false, animations: false, auto_hide: false, seconds: 5, percent: 30,
             auto_collapse: false, move_items: false, taskbar: false, layout: Layout::Dock, adjust: Adjust::default(), taskbar_supported: true,
-            theme: Theme::Plain, blur: Blur::Yes, fade: false, start_on: false, start_theme: Theme::Plain, start_opacity: 80, start_blur: Blur::Yes, folders: false, folder_look: FolderLook::Glass, folder_view: View::Details, tighter_rows: false, folders_fit: Fit::Yes, tidied: false, tidying: false,
+            theme: Theme::Plain, darkness: 30, dark_mode: true, blur: Blur::Yes, fade: false, start_on: false, start_theme: Theme::Plain, start_opacity: 80, start_darkness: 30, start_blur: Blur::Yes, folders: false, folder_look: FolderLook::Glass, folder_view: View::Details, tighter_rows: false, folders_fit: Fit::Yes, tidied: false, tidying: false,
         }
     }
 

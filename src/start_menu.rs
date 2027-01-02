@@ -82,6 +82,13 @@ pub fn panel_of(search: Rect, field: Option<Rect>, work: Rect, dpi: u32) -> Opti
     fits.then_some(p)
 }
 
+/// The results of a search fill the search window. Whether they will reach past what Dark's drawing
+/// covers around this panel: then there is no black behind their sides yet when they show.
+pub fn results_reach_past(panel: Rect, search: Rect, dpi: u32) -> bool {
+    let (m, line) = (scale(MARGIN, dpi), line_width(Theme::Dark, dpi));
+    search.x + m < panel.x - line || search.x + search.w - m > panel.x + panel.w + line
+}
+
 /// The drawing, the box its part is in, and where its window goes: the panel covers what is inside.
 /// `look` has no parts yet.
 pub fn drawing_of(look: Drawing, panel: Rect, work: Rect) -> (Drawing, Rect, Rect) {
@@ -250,6 +257,20 @@ mod tests {
         assert_eq!(panel(Some(Rect { y: 150, ..field })), None);
         assert_eq!(panel(Some(Rect { x: 576, ..field })), None);
         assert_eq!(panel(Some(Rect { w: 0, h: 0, ..field })), None);
+    }
+
+    #[test]
+    fn on_some_monitors_the_results_reach_past_start() {
+        // Measured at 100 and at 125 %.
+        assert!(!results_reach_past(PANEL, SEARCH, 96));
+        let search = Rect { x: -1460, y: 82, w: 1000, h: 938 };
+        assert!(results_reach_past(Rect { x: -1362, y: 97, w: 803, h: 908 }, search, 120));
+        // The results themselves.
+        assert!(!results_reach_past(Rect { x: -1445, y: 97, w: 970, h: 908 }, search, 120));
+        // Rounded differently: the line covers 1 on each side.
+        assert!(!results_reach_past(Rect { x: PANEL.x + 1, w: PANEL.w - 2, ..PANEL }, SEARCH, 96));
+        assert!(results_reach_past(Rect { x: PANEL.x + 2, w: PANEL.w - 2, ..PANEL }, SEARCH, 96));
+        assert!(results_reach_past(Rect { w: PANEL.w - 2, ..PANEL }, SEARCH, 96));
     }
 
     fn look(theme: Theme, dpi: u32) -> Drawing {

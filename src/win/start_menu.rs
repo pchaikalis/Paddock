@@ -11,7 +11,7 @@ use super::paint::{self, Layer};
 use super::steps::next_frame;
 use super::taskbar::{place, rect};
 use crate::layout::Rect;
-use crate::start_menu::{Notice, Seen, Which, drawing_of, in_front, panel_of};
+use crate::start_menu::{Notice, Seen, Which, drawing_of, in_front, panel_of, results_reach_past};
 use crate::taskbar::Theme;
 use crate::taskbar_theme::{Drawing, paint as draw};
 use std::cell::RefCell;
@@ -282,6 +282,8 @@ struct Stage {
     drawn: Option<(Drawing, Rect)>,
     /// Its picture, only while Liquid's light runs.
     sheet: Option<Layer>,
+    /// The window for the search stays solid: its results will be wider than Dark's black is now.
+    search_waits: bool,
     /// Percent of the strength now.
     now: u32,
     start: Instant,
@@ -359,8 +361,9 @@ impl Stage {
 
     /// Start itself, in percent of the theme's strength.
     fn fade_start(&self, percent: u32) {
-        let opacity = 100 - (100 - self.style.opacity) * percent / 100;
         for o in &self.hosts {
+            let percent = if self.search_waits && o.which == Which::Search { 0 } else { percent };
+            let opacity = 100 - (100 - self.style.opacity) * percent / 100;
             unsafe {
                 if !GetPropW(o.h, MARK).is_invalid() {
                     let _ = SetLayeredWindowAttributes(o.h, COLORREF(0), strength(opacity), LWA_ALPHA);
@@ -424,6 +427,7 @@ impl Stage {
 
     fn clear(&mut self) {
         (self.drawn, self.sheet, self.look, self.now) = (None, None, None, 0);
+        self.search_waits = false;
         // First of all, so that nothing unblurred, or no longer black, shows through.
         if self.fades() {
             self.fade_start(0);
@@ -443,6 +447,26 @@ impl Stage {
         if cloaked(search) {
             return false;
         }
+        self.surround(panel, rect(place(search)), work, dpi, turn)
+    }
+
+    /// Draws around the panel. False if that cannot be done.
+    fn surround(&mut self, panel: Rect, search: Rect, work: Rect, dpi: u32, turn: f32) -> bool {
+        let waits = self.style.theme == Theme::Dark && results_reach_past(panel, search, dpi);
+        // Solid before the black gets narrower, and see-through only when it is wide enough.
+        if waits && !self.search_waits {
+            self.search_waits = true;
+            self.fade_start(self.now);
+        }
+        let done = self.draw_around(panel, work, dpi, turn);
+        if done && !waits && self.search_waits {
+            self.search_waits = false;
+            self.fade_start(self.now);
+        }
+        done
+    }
+
+    fn draw_around(&mut self, panel: Rect, work: Rect, dpi: u32, turn: f32) -> bool {
         let (drawing, all, at) = drawing_of(look_of(&self.style, dpi, turn), panel, work);
         if self.drawn.as_ref().is_some_and(|d| d.0 == drawing && d.1 == at) {
             return true;
@@ -544,7 +568,7 @@ fn run(style: Style, says: Receiver<Say>, wake: &OwnedHandle) {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let _hooks = [EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND].map(|e| Hook::new(on_event, e, 0, 0));
-    let mut stage = Stage { style, hosts: Vec::new(), others: Vec::new(), seen: Seen::new(), finder: Finder::default(), look: None, line: None, blur: None, drawn: None, sheet: None, now: 0, start: Instant::now() };
+    let mut stage = Stage { style, hosts: Vec::new(), others: Vec::new(), seen: Seen::new(), finder: Finder::default(), look: None, line: None, blur: None, drawn: None, sheet: None, search_waits: false, now: 0, start: Instant::now() };
     // Of a run that was killed.
     restore();
     for h in core_windows() {
@@ -613,7 +637,7 @@ mod tests {
     /// Five seconds old, and without Start's windows: the panel is never found.
     fn stage(theme: Theme) -> Stage {
         let start = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
-        Stage { style: style(theme), hosts: Vec::new(), others: Vec::new(), seen: Seen::new(), finder: Finder::default(), look: None, line: None, blur: None, drawn: None, sheet: None, now: 0, start }
+        Stage { style: style(theme), hosts: Vec::new(), others: Vec::new(), seen: Seen::new(), finder: Finder::default(), look: None, line: None, blur: None, drawn: None, sheet: None, search_waits: false, now: 0, start }
     }
 
     #[test]
@@ -666,6 +690,63 @@ mod tests {
     fn the_black_is_there_before_start_gets_see_through() {
         let strength = |theme| stage(theme).line_strength();
         assert_eq!([strength(Theme::Dark), strength(Theme::Liquid), strength(Theme::Frosted)], [255, 0, 0]);
+    }
+
+    /// Windows of ours in place of Start's two, off the screen and as if Start were open.
+    fn with_hosts(theme: Theme) -> (Stage, [HWND; 2]) {
+        let mut s = stage(theme);
+        let both = [Which::Start, Which::Search].map(|which| {
+            let h = make(None, true).unwrap();
+            unsafe { SetPropW(h, MARK, Some(HANDLE(1 as _))) }.unwrap();
+            let process = unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None).unwrap().0) };
+            s.hosts.push(Host { h, which, process, _moves: Hook::new(on_event, EVENT_OBJECT_LOCATIONCHANGE, std::process::id(), 0) });
+            h
+        });
+        (s, both)
+    }
+
+    /// Start, its results and the search window, as measured at 125 %, but off the screen.
+    const WORK: Rect = Rect { x: -21920, y: 0, w: 1920, h: 1020 };
+    const NARROW: Rect = Rect { x: -21362, y: 97, w: 803, h: 908 };
+    const WIDE: Rect = Rect { x: -21445, y: 97, w: 970, h: 908 };
+    const WINDOW: Rect = Rect { x: -21460, y: 82, w: 1000, h: 938 };
+
+    #[test]
+    fn wider_results_get_see_through_only_over_black() {
+        let (mut s, both) = with_hosts(Theme::Dark);
+        assert!(s.surround(NARROW, WINDOW, WORK, 120, 0.0));
+        s.set_strength(100);
+        assert_eq!(both.map(alpha_of), [Some(178), Some(255)]);
+        // The user types. First with a window that cannot be painted.
+        let gone = make(None, true).unwrap();
+        unsafe { DestroyWindow(gone) }.unwrap();
+        let line = s.line.replace(gone);
+        assert!(!s.surround(WIDE, WINDOW, WORK, 120, 0.0));
+        assert_eq!(alpha_of(both[1]), Some(255));
+        s.line = line;
+        s.drawn = None;
+        assert!(s.surround(WIDE, WINDOW, WORK, 120, 0.0));
+        assert_eq!(alpha_of(both[1]), Some(178));
+        // Back to Start: solid before the black gets narrower, so also when that fails.
+        let line = s.line.replace(gone);
+        assert!(!s.surround(NARROW, WINDOW, WORK, 120, 0.0));
+        assert_eq!(both.map(alpha_of), [Some(178), Some(255)]);
+        s.line = line;
+        s.clear();
+        assert_eq!(both.map(alpha_of), [Some(255); 2]);
+        both.iter().for_each(|h| unsafe { DestroyWindow(*h) }.unwrap());
+    }
+
+    #[test]
+    fn otherwise_both_windows_get_see_through_together() {
+        for (theme, panel, alpha) in [(Theme::Dark, WIDE, 178), (Theme::Frosted, NARROW, 204), (Theme::Liquid, NARROW, 204)] {
+            let (mut s, both) = with_hosts(theme);
+            assert!(s.surround(panel, WINDOW, WORK, 120, 0.0));
+            s.set_strength(100);
+            assert_eq!(both.map(alpha_of), [Some(alpha); 2], "{theme:?}");
+            s.clear();
+            both.iter().for_each(|h| unsafe { DestroyWindow(*h) }.unwrap());
+        }
     }
 
     #[test]
@@ -798,6 +879,7 @@ mod tests {
             press(900);
             let (open, places) = (both.map(alpha_of), shown().iter().map(|h| rect(place(*h))).collect::<Vec<_>>());
             let found = Finder::default().panel(both[1], Some(both[0]));
+            let window = rect(place(both[1]));
             press(100);
             let (closed, left) = (both.map(alpha_of), shown().len());
             sleep(Duration::from_millis(500));
@@ -806,9 +888,10 @@ mod tests {
             press(100);
             let (soon_closed, soon_left) = (both.map(alpha_of), shown().len());
             assert!(t.stop());
-            assert_eq!((open, closed, left), ([Some(alpha); 2], [Some(255); 2], 0), "{theme:?}");
             assert_eq!((soon_closed, soon_left), ([Some(255); 2], 0), "{theme:?}");
             let (panel, work, dpi) = found.expect("no panel");
+            let results = if theme == Theme::Dark && results_reach_past(panel, window, dpi) { 255 } else { alpha };
+            assert_eq!((open, closed, left), ([Some(alpha), Some(results)], [Some(255); 2], 0), "{theme:?}");
             let line = drawing_of(look_of(&style, dpi, 0.0), panel, work).2;
             assert!(places.contains(&line) && places.contains(&panel) == blurred, "{theme:?}");
             assert_eq!(places.len(), 1 + blurred as usize, "{theme:?}");

@@ -177,6 +177,18 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1
 
 It makes `target\installer\Paddock-Setup-<version>.exe` and its checksum.
 
+### Releases
+
+A pushed version tag makes GitHub test and build Paddock and save a draft release; see
+[the checks before a release](docs/release-check.md#publish-a-release). Releases after 1.1.0 carry a proof of where
+they were built. With the [GitHub CLI](https://cli.github.com) you can check a download:
+
+```
+gh attestation verify Paddock-Setup-<version>.exe --repo pchaikalis/Paddock
+```
+
+Version 1.1.0 and older were built on a PC and have only a checksum.
+
 ## How it works
 
 Fences are windows that belong to the desktop, so they stay visible with Win+D and behind normal

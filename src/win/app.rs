@@ -1880,10 +1880,11 @@ impl App {
     /// None: as Windows shows it.
     fn wanted_start_menu(&self) -> Option<start_menu::Style> {
         let t = &self.settings.start_menu;
-        let theme = t.theme_now(can(t.theme));
+        let can = can(t.theme);
+        let theme = t.theme_now(can);
         let smooth = self.settings.animations && steps::windows_animates();
         let wanted = t.on && theme != Theme::Plain && !ui::high_contrast();
-        wanted.then(|| start_menu::Style { theme, accent: ui::Look::now().accent, dark: ui::dark_taskbar(), opacity: t.opacity, smooth })
+        wanted.then(|| start_menu::Style { theme, accent: ui::Look::now().accent, dark: ui::dark_taskbar(), opacity: t.opacity_now(can), blur: can.blur, smooth })
     }
 
     /// At the start of the program: the last run may have been killed.

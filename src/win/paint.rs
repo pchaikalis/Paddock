@@ -170,11 +170,11 @@ impl Picture {
     }
 }
 
-/// Shows all of a drawing at `r`.
-pub fn put(hwnd: HWND, r: Rect, layer: &Layer, strength: u8) {
+/// Shows all of a drawing at `r`. False if Windows refuses.
+pub fn put(hwnd: HWND, r: Rect, layer: &Layer, strength: u8) -> bool {
     let (at, size) = (POINT { x: r.x, y: r.y }, SIZE { cx: r.w, cy: r.h });
     unsafe {
-        let _ = UpdateLayeredWindow(hwnd, None, Some(&at), Some(&size), Some(layer.dc), Some(&POINT::default()), COLORREF(0), Some(&solid(strength)), ULW_ALPHA);
+        UpdateLayeredWindow(hwnd, None, Some(&at), Some(&size), Some(layer.dc), Some(&POINT::default()), COLORREF(0), Some(&solid(strength)), ULW_ALPHA).is_ok()
     }
 }
 

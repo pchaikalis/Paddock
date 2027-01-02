@@ -6,6 +6,7 @@ use crate::motion::ease;
 use crate::taskbar::{Can, DARKNESS, Shape, Theme, known_theme};
 use crate::taskbar_theme::{Drawing, line_width, room};
 use serde::{Deserialize, Serialize};
+use std::f64::consts::TAU;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -121,6 +122,8 @@ pub fn in_front(front: Option<Option<Which>>, open: bool, shown: bool) -> Option
 /// The panel slides in. When Windows does not tell that it stands, it does after this time.
 pub const SETTLE_MS: u64 = 300;
 pub const APPEAR_MS: u64 = 120;
+/// Liquid's light runs once around the panel.
+pub const LIGHT_MS: u64 = 520;
 
 /// Whether Start is open, and since when its panel stands.
 #[derive(Debug, Default)]
@@ -128,6 +131,8 @@ pub struct Seen {
     stands: Option<u64>,
     /// It is only expected.
     slides: bool,
+    /// Since when it stood before the user went to the search results and back. The light counts from then.
+    first: Option<u64>,
 }
 
 impl Seen {
@@ -138,7 +143,10 @@ impl Seen {
     pub fn note(&mut self, n: Notice, now: u64) {
         match n {
             Notice::Shown(Which::Search) if self.stands.is_none() => (self.stands, self.slides) = (Some(now + SETTLE_MS), true),
-            Notice::Shown(Which::Start) if self.is_open() && !self.slides => (self.stands, self.slides) = (Some(now + SETTLE_MS), true),
+            Notice::Shown(Which::Start) if self.is_open() && !self.slides => {
+                self.first = self.first.or(self.stands);
+                (self.stands, self.slides) = (Some(now + SETTLE_MS), true);
+            }
             Notice::Hidden(Which::Search) | Notice::Left => *self = Seen::new(),
             Notice::Moved(Which::Start) if self.slides => (self.stands, self.slides) = (self.stands.map(|t| t.min(now)), false),
             _ => {}
@@ -157,10 +165,23 @@ impl Seen {
         }
     }
 
-    /// When the strength changes next.
-    pub fn next(&self, now: u64, smooth: bool) -> Option<u64> {
+    /// Of Liquid's light, in radians: from -2 PI to 0. 0 before the panel stands, and once it has
+    /// run since Start was opened.
+    pub fn turn(&self, now: u64, smooth: bool) -> f32 {
+        match self.stands {
+            Some(t) if smooth && now >= t => (-TAU * (1.0 - ease(now - self.first.unwrap_or(t), LIGHT_MS))) as f32,
+            _ => 0.0,
+        }
+    }
+
+    /// When the strength changes next. `light`: also while Liquid's light runs.
+    pub fn next(&self, now: u64, smooth: bool, light: bool) -> Option<u64> {
         let t = self.stands?;
-        if now < t { Some(t) } else { (smooth && now < t + APPEAR_MS).then_some(now) }
+        if now < t {
+            return Some(t);
+        }
+        let runs = light && now < self.first.unwrap_or(t) + LIGHT_MS;
+        (smooth && (now < t + APPEAR_MS || runs)).then_some(now)
     }
 }
 
@@ -168,6 +189,7 @@ impl Seen {
 mod tests {
     use super::*;
     use crate::model::Settings;
+    use std::f32::consts::TAU;
     use Notice::*;
     use Which::*;
 
@@ -285,20 +307,20 @@ mod tests {
     #[test]
     fn it_shows_when_the_panel_stands() {
         let mut s = open();
-        assert_eq!((s.strength(150, true), s.next(150, true)), (0, Some(300)));
+        assert_eq!((s.strength(150, true), s.next(150, true, false)), (0, Some(300)));
         s.note(Moved(Start), 200);
         assert_eq!((s.strength(200, true), s.strength(320, true)), (0, 100));
         assert!((1..100).contains(&s.strength(240, true)));
-        assert_eq!(s.next(240, true), Some(240));
+        assert_eq!(s.next(240, true, false), Some(240));
         assert_eq!(s.strength(200, false), 100);
-        assert_eq!((s.next(320, true), s.next(200, false)), (None, None));
+        assert_eq!((s.next(320, true, false), s.next(200, false, false)), (None, None));
     }
 
     #[test]
     fn search_alone_shows_without_start() {
         let mut s = Seen::new();
         s.note(Shown(Search), 0);
-        assert_eq!((s.strength(299, true), s.strength(420, true), s.next(420, true)), (0, 100, None));
+        assert_eq!((s.strength(299, true), s.strength(420, true), s.next(420, true, false)), (0, 100, None));
     }
 
     #[test]
@@ -308,12 +330,48 @@ mod tests {
         for n in [Moved(Start), Hidden(Start)] {
             s.note(n, 1000);
             assert!(s.is_open());
-            assert_eq!((s.strength(1000, true), s.next(1000, true)), (100, None));
+            assert_eq!((s.strength(1000, true), s.next(1000, true, false)), (100, None));
         }
         let mut s = open();
         s.note(Moved(Start), 50);
         s.note(Hidden(Start), 50);
-        assert_eq!((s.strength(420, true), s.next(420, true)), (100, None));
+        assert_eq!((s.strength(420, true), s.next(420, true, false)), (100, None));
+    }
+
+    #[test]
+    fn the_light_runs_once_each_time_start_opens() {
+        let mut s = Seen::new();
+        s.note(Shown(Search), 0);
+        assert_eq!(s.turn(100, true), 0.0);
+        s.note(Moved(Start), 200);
+        assert!((s.turn(200, true) + TAU).abs() < 0.01 && s.turn(300, true) > s.turn(210, true));
+        assert_eq!((s.next(400, true, true), s.next(400, true, false)), (Some(400), None));
+        assert_eq!((s.turn(720, true), s.next(720, true, true)), (0.0, None));
+        // The user types, and goes back.
+        s.note(Hidden(Start), 800);
+        s.note(Shown(Start), 900);
+        assert_eq!(s.turn(1300, true), 0.0);
+        s.note(Hidden(Search), 2000);
+        s.note(Shown(Search), 3000);
+        assert!(s.turn(3310, true) < -1.0);
+        assert_eq!(s.turn(3310, false), 0.0);
+    }
+
+    #[test]
+    fn the_light_goes_on_when_the_user_types_and_returns_while_it_runs() {
+        let mut s = open();
+        s.note(Moved(Start), 200);
+        let undisturbed = s.turn(500, true);
+        s.note(Hidden(Start), 250);
+        assert_eq!(s.turn(500, true), undisturbed);
+        s.note(Shown(Start), 300);
+        // Nothing shows while Start slides in again.
+        assert_eq!((s.turn(350, true), s.next(350, true, true)), (0.0, Some(600)));
+        s.note(Moved(Start), 400);
+        assert_eq!((s.turn(500, true), s.next(719, true, true), s.next(720, true, true)), (undisturbed, Some(719), None));
+        // Closed in the middle of it.
+        s.note(Hidden(Search), 500);
+        assert_eq!((s.turn(510, true), s.next(510, true, true)), (0.0, None));
     }
 
     /// Notices come late: another program may have been in front for a moment only.
@@ -339,9 +397,9 @@ mod tests {
         s.note(Moved(Start), 200);
         s.note(Hidden(Start), 1000);
         s.note(Shown(Start), 2000);
-        assert_eq!((s.strength(2000, true), s.strength(2190, false), s.next(2000, true)), (0, 0, Some(2300)));
+        assert_eq!((s.strength(2000, true), s.strength(2190, false), s.next(2000, true, false)), (0, 0, Some(2300)));
         s.note(Moved(Start), 2200);
-        assert_eq!((s.strength(2320, true), s.next(2320, true)), (100, None));
+        assert_eq!((s.strength(2320, true), s.next(2320, true, false)), (100, None));
     }
 
     /// Windows closes it then, but tells so only when it is gone.
@@ -351,7 +409,7 @@ mod tests {
         s.note(Moved(Start), 200);
         s.note(Left, 1000);
         s.note(Hidden(Search), 1200);
-        assert_eq!((s.is_open(), s.strength(1000, true), s.next(1200, true)), (false, 0, None));
+        assert_eq!((s.is_open(), s.strength(1000, true), s.next(1200, true, false)), (false, 0, None));
     }
 
     #[test]
@@ -362,7 +420,7 @@ mod tests {
         assert!(!s.is_open());
         // The end of the slide.
         s.note(Moved(Start), 1180);
-        assert_eq!((s.strength(1180, true), s.strength(9000, false), s.next(1180, true)), (0, 0, None));
+        assert_eq!((s.strength(1180, true), s.strength(9000, false), s.next(1180, true, false)), (0, 0, None));
     }
 
     #[test]
@@ -371,7 +429,7 @@ mod tests {
         for (n, at) in [(Shown(Search), 0), (Hidden(Search), 40), (Moved(Start), 90), (Shown(Search), 100), (Hidden(Search), 200)] {
             s.note(n, at);
         }
-        assert_eq!((s.is_open(), s.strength(1000, true), s.next(1000, true)), (false, 0, None));
+        assert_eq!((s.is_open(), s.strength(1000, true), s.next(1000, true, false)), (false, 0, None));
         s.note(Moved(Start), 960);
         s.note(Shown(Search), 1000);
         assert_eq!((s.strength(1299, true), s.strength(1420, true)), (0, 100));

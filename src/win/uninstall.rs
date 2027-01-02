@@ -7,6 +7,7 @@ use crate::model::Settings;
 use crate::shelf::{self, Shelf};
 use crate::store::{self, Loaded};
 use crate::classic_menu;
+use crate::dark_mode;
 use crate::taskbar::{Alignment, leave_classic};
 use std::ffi::OsString;
 use std::path::Path;
@@ -107,6 +108,13 @@ fn uninstall(forget: bool) -> bool {
     if registry::align_taskbar(what).is_err() {
         s.taskbar.alignment_before = known;
     }
+    let known = s.dark_mode;
+    // In high contrast too: there is no later start that could do it.
+    if let Some(v) = give_back_dark_mode(&mut s, registry::light_taskbar())
+        && registry::set_light_taskbar(v).is_err()
+    {
+        s.dark_mode = known;
+    }
     if s.taskbar.changed && taskbar::restore(true) {
         s.taskbar.changed = false;
     }
@@ -137,6 +145,11 @@ fn uninstall(forget: bool) -> bool {
 /// What to do so that the taskbar buttons are where they were before Paddock moved them.
 fn give_back_alignment(s: &mut Settings, current: Option<u32>) -> Alignment {
     leave_classic(current, &mut s.taskbar.alignment_before)
+}
+
+/// What to write so that Windows has the mode it had before Paddock made it dark.
+fn give_back_dark_mode(s: &mut Settings, current: Option<u32>) -> dark_mode::Change {
+    s.dark_mode.leave(current)
 }
 
 /// What to write so that rows are as they were before Paddock made them tighter.
@@ -186,6 +199,19 @@ mod tests {
         // Chosen in Windows since then.
         s.taskbar.alignment_before = Some(Before::Missing);
         assert_eq!(give_back_alignment(&mut s, Some(1)), Alignment::Leave);
+    }
+
+    #[test]
+    fn dark_mode_is_given_back() {
+        let mut s = Settings::default();
+        assert_eq!(give_back_dark_mode(&mut s, Some(0)), None);
+        s.dark_mode.before = Some(Before::Value(1));
+        assert_eq!(give_back_dark_mode(&mut s, Some(0)), Some(Some(1)));
+        assert_eq!(s.dark_mode.before, None);
+        // Chosen in Windows since then.
+        s.dark_mode.before = Some(Before::Value(1));
+        assert_eq!(give_back_dark_mode(&mut s, Some(1)), None);
+        assert_eq!(s.dark_mode.before, None);
     }
 
     #[test]

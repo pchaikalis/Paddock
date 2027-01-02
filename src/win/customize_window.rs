@@ -277,6 +277,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
             WM_HSCROLL => {
                 let c = HWND(lp.0 as *mut _);
+                ui::repaint(c);
                 let n = SendMessageW(c, ui::TBM_GETPOS, None, None).0 as u32;
                 match GetDlgCtrlID(c) {
                     SEE_THROUGH => change(|s| s.opacity = n),

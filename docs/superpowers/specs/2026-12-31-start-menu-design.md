@@ -1,6 +1,7 @@
 # Start menu themes
 
 Settings get a page **Start menu**. The first thing on it are the themes the taskbar has: Plain, Outline, Floating, Frosted.
+[Dark and Liquid](2027-01-02-dark-and-liquid-themes-design.md) came later.
 
 ## Why
 
@@ -64,6 +65,14 @@ Added the same day, before building:
   "Start" can stay uncloaked between two of them.
 - Buttons at the left, a taskbar that hides itself, transparency off: the same rules fit. Light mode: Start was not seen, to be checked at the end.
 
+Added on 2 January 2027, measured at 100 %, for **a Start with a phone linked**:
+
+- A button (`ShowHideCompanion`) stands beside the search box, which is shorter by as much. So the panel, taken from the box, was 30 too
+  narrow at the right. With the phone's panel open, Start's panel moves to the left, out of the place of "Search", and no theme showed.
+- The child `TopLevelRoot` of Start is as wide as the panel less 1 on each side, with and without the phone's panel. The phone's panel is a
+  group beside it (class `NamedContainerAutomationPeer`), also less 1 on each side, with the same top and bottom as Start's panel.
+- Windows was not found to tell when the phone's panel opens or closes.
+
 ## Approaches
 
 1. **Draw around it, and change Start's opacity only for Frosted, only while it is open.** Chosen. Outline and Floating never
@@ -77,6 +86,10 @@ Added the same day, before building:
 - `src/start_menu.rs`, pure and tested: settings, `panel_of(search, dpi)`, what to show in which state.
 - `src/win/start_menu.rs`: one thread, only while the switch is on and a theme other than Plain is chosen. It waits for the
   notices above from these two programs, and has no timer while Start is closed.
+- Left and right of the panel come from `TopLevelRoot`, and from the search box only if that is missing. An open panel of a phone is a
+  second part, with its own line and blur. While Start is open and a phone is linked, both are looked for 5 times a second. If they have
+  changed, the theme goes, Start is solid, and it comes back when they stand still, after about 0.3 s. This takes 60 to 190 ms of
+  processor time in 5 s.
 - The drawing (`taskbar_theme::paint`, `room`) and the blur window are shared with the taskbar's themes. What both need moves
   to a place of its own. The taskbar's behavior does not change.
 - The panel's place is read every time it opens, and when "Start" comes or goes meanwhile. If "Search" is not there, has no size, is not on one monitor, or the panel
@@ -95,7 +108,8 @@ Added the same day, before building:
 Nothing is written before these are known. If one fails, the user is told and decides.
 
 - Scaling of 125 %, and Start on the other monitors, also when it opens there after another one.
-- Buttons at the left (Classic), the larger and smaller Start, the panel for a phone beside it, "Show all".
+- Buttons at the left (Classic), the larger and smaller Start, "Show all". The panel for a phone beside it was missed here, and the
+  themes did not fit it in 1.1.0 and 1.1.1. Added on 2 January 2027, see above. Not checked at 125 %.
 - Search opened by itself (Win + S, the search box on the taskbar).
 - A taskbar that hides itself, and one with a theme: the two drawings must not cover each other or the taskbar's buttons.
 - Light mode, and "Transparency effects" off.

@@ -235,6 +235,12 @@ pub fn slider(h: HWND, name: &str, r: Rect, id: i32, (min, max): (u32, u32), pag
     Ok(c)
 }
 
+/// For a slider whose knob has moved, also by hand: Windows paints only the place of its own knob,
+/// which is narrower than ours.
+pub fn repaint(slider: HWND) {
+    let _ = unsafe { InvalidateRect(Some(slider), None, true) };
+}
+
 pub fn set_range(h: HWND, id: i32, (min, max): (u32, u32)) {
     if let Ok(c) = unsafe { GetDlgItem(Some(h), id) } {
         unsafe {
@@ -243,10 +249,10 @@ pub fn set_range(h: HWND, id: i32, (min, max): (u32, u32)) {
                 return;
             }
             SendMessageW(c, TBM_SETRANGEMIN, Some(WPARAM(0)), Some(LPARAM(min as isize)));
-            // Only with a redraw does the thumb move, and then a part of the old one stays.
+            // Only with a redraw does the thumb move.
             SendMessageW(c, TBM_SETRANGEMAX, Some(WPARAM(1)), Some(LPARAM(max as isize)));
-            let _ = InvalidateRect(Some(c), None, true);
         }
+        repaint(c);
     }
 }
 
@@ -260,6 +266,7 @@ pub fn set_position(h: HWND, id: i32, value: u32) {
         && let Ok(c) = unsafe { GetDlgItem(Some(h), id) }
     {
         unsafe { SendMessageW(c, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(value as isize))) };
+        repaint(c);
     }
 }
 
@@ -349,7 +356,7 @@ pub fn draw(d: &NMCUSTOMDRAW, look: &Look, fonts: &Fonts, dpi: u32, under: Rgb, 
             let inside = if hot || down { look.hot } else { look.card };
             c.framed(whole, s(6), s(2), line, inside);
             let ink = if on && !off { look.accent } else { look.faint };
-            let place = if panel { Rect { x: (cx - s(44)) / 2, y: s(12), w: s(44), h: s(44) } } else { Rect { x: s(20), y: s(11), w: cx - 2 * s(20), h: s(16) } };
+            let place = if panel { Rect { x: (cx - s(44)) / 2, y: s(12), w: s(44), h: s(44) } } else { Rect { x: s(12), y: s(11), w: cx - 2 * s(12), h: s(16) } };
             draw_theme(&mut c, t, place, if panel { 2 } else { 1 }, dpi, look, inside, ink);
             c.text(fonts.body, label, Rect { x: 0, y: cy - s(26), w: cx, h: s(22) }, pale, DT_CENTER);
         }
@@ -414,6 +421,11 @@ fn draw_taskbar(c: &mut Canvas, l: Layout, screen: Rect, dpi: u32, bar: Rgb, ico
 fn draw_theme(c: &mut Canvas, t: Theme, r: Rect, rows: i32, dpi: u32, look: &Look, back: Rgb, icons: Rgb) {
     let s = |n| scale(n, dpi);
     let mix = |a: Rgb, b: Rgb, of_b: u32| std::array::from_fn(|i| ((a[i] as u32 * (100 - of_b) + b[i] as u32 * of_b) / 100) as u8);
+    let stripes = |c: &mut Canvas| {
+        for i in 0..3 {
+            c.round(Rect { x: r.x + s(4) + i * r.w / 3, y: r.y - s(5), w: s(8), h: r.h + s(10) }, s(2), icons);
+        }
+    };
     match t {
         Theme::Plain => c.round(r, s(4), look.line),
         Theme::Outline => c.framed(r, s(4), s(2), icons, look.line),
@@ -424,17 +436,31 @@ fn draw_theme(c: &mut Canvas, t: Theme, r: Rect, rows: i32, dpi: u32, look: &Loo
             c.framed(r, s(4), s(1), mix(look.line, look.text, 35), look.line);
         }
         Theme::Frosted => {
-            for i in 0..3 {
-                c.round(Rect { x: r.x + s(8) + i * r.w / 3, y: r.y - s(5), w: s(8), h: r.h + s(10) }, s(2), icons);
-            }
+            stripes(c);
             c.framed(r, s(4), s(1), mix(look.line, look.text, 45), mix(look.line, icons, 25));
+        }
+        Theme::Dark => c.framed(r, s(4), s(1), [0x60; 3], [0; 3]),
+        Theme::Liquid => {
+            stripes(c);
+            let glass = mix(look.line, icons, 25);
+            let (light, px) = (mix(glass, [255; 3], 85), s(1));
+            // The glass is a little lower than the light, which so gets thinner towards the ends.
+            c.framed(r, s(8), px, mix(look.line, [0; 3], 25), light);
+            c.round(Rect { x: r.x + px, y: r.y + 2 * px, w: r.w - 2 * px, h: r.h - 3 * px }, s(7), glass);
+            c.round(Rect { x: r.x + r.w - s(16), y: r.y + r.h - 2 * px, w: s(8), h: px }, 0, mix(glass, [255; 3], 45));
         }
     }
     let (dot, step) = (s(5), s(10));
     let start = |room: i32, count: i32| (room - (count - 1) * step - dot) / 2;
     for i in 0..3 * rows {
         let (x, y) = (r.x + start(r.w, 3) + i % 3 * step, r.y + start(r.h, rows) + i / 3 * step);
-        c.round(Rect { x, y, w: dot, h: dot }, s(1), if t == Theme::Frosted { look.text } else { icons });
+        let ink = match t {
+            Theme::Frosted | Theme::Liquid => look.text,
+            // The accent color can be too dark for black.
+            Theme::Dark => [0xD0; 3],
+            _ => icons,
+        };
+        c.round(Rect { x, y, w: dot, h: dot }, s(1), ink);
     }
 }
 
@@ -473,6 +499,87 @@ mod tests {
                 }
                 assert!(contrast(l.on_accent, l.accent) >= 4.5);
             }
+        }
+    }
+
+    unsafe extern "system" fn around_a_slider(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_NOTIFY if (*(lp.0 as *const NMHDR)).code == NM_CUSTOMDRAW => {
+                    draw(&*(lp.0 as *const NMCUSTOMDRAW), &Look::of(true, [255, 240, 0]), &Fonts::new(96), 96, [0; 3], Kind::Slider)
+                }
+                // As Paddock's windows do.
+                WM_HSCROLL => {
+                    repaint(HWND(lp.0 as *mut _));
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(h, msg, wp, lp),
+            }
+        }
+    }
+
+    /// What a slider at 14 of 20 shows after this, and what it shows when all of it is painted again.
+    /// Its window is on the screen, but cannot be seen or clicked: Windows paints no hidden one.
+    fn slider_after(act: impl Fn(HWND, HWND)) -> [Vec<u8>; 2] {
+        unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_BAR_CLASSES }).unwrap();
+            let inst = GetModuleHandleW(None).unwrap();
+            // The second test finds it registered.
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(around_a_slider), hInstance: inst.into(), lpszClassName: w!("PaddockSliderTest"), ..Default::default() });
+            let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let h = CreateWindowExW(ex, w!("PaddockSliderTest"), None, WS_POPUP, 0, 0, 200, 30, None, None, Some(inst.into()), None).unwrap();
+            SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA).unwrap();
+            let c = slider(h, "Corners", Rect { x: 0, y: 0, w: 200, h: 30 }, 7, (0, 20), 4).unwrap();
+            set_position(h, 7, 14);
+            let _ = ShowWindow(h, SW_SHOWNA);
+            let shown = || {
+                let _ = UpdateWindow(c);
+                let mut l = Layer::new(200, 30).unwrap();
+                let dc = GetDC(Some(c));
+                BitBlt(l.dc, 0, 0, 200, 30, Some(dc), 0, 0, SRCCOPY).unwrap();
+                ReleaseDC(Some(c), dc);
+                l.pixels().to_vec()
+            };
+            let whole = || {
+                let _ = InvalidateRect(Some(c), None, true);
+                shown()
+            };
+            let before = whole();
+            act(h, c);
+            let after = shown();
+            let right = whole();
+            assert!(before != right && before.iter().any(|v| *v > 0), "the knob has to move");
+            DestroyWindow(h).unwrap();
+            [after, right]
+        }
+    }
+
+    #[test]
+    fn a_slider_that_changed_leaves_nothing_of_its_old_knob() {
+        let changes: [fn(HWND, HWND); 3] = [|h, _| set_position(h, 7, 20), |h, _| set_position(h, 7, 2), |h, _| set_range(h, 7, (0, 40))];
+        for (i, change) in changes.into_iter().enumerate() {
+            let [after, right] = slider_after(change);
+            assert!(after == right, "{i}");
+        }
+    }
+
+    #[test]
+    fn a_slider_moved_by_hand_leaves_nothing_of_its_old_knob() {
+        let key: fn(HWND, HWND) = |_, c| unsafe {
+            SendMessageW(c, WM_KEYDOWN, Some(WPARAM(0x27)), None);
+        };
+        let drag: fn(HWND, HWND) = |_, c| unsafe {
+            let mut t = RECT::default();
+            SendMessageW(c, TBM_GETTHUMBRECT, None, Some(LPARAM(&mut t as *mut _ as isize)));
+            let at = |x: i32| Some(LPARAM((15 << 16 | x) as isize));
+            let x = (t.left + t.right) / 2;
+            SendMessageW(c, WM_LBUTTONDOWN, Some(WPARAM(1)), at(x));
+            SendMessageW(c, WM_MOUSEMOVE, Some(WPARAM(1)), at(x - 40));
+            SendMessageW(c, WM_LBUTTONUP, None, at(x - 40));
+        };
+        for (i, by_hand) in [key, drag].into_iter().enumerate() {
+            let [after, right] = slider_after(by_hand);
+            assert!(after == right, "{i}");
         }
     }
 }

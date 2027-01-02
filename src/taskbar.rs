@@ -1,7 +1,8 @@
 //! Looks for the Windows taskbar: which parts of it stay visible, and giving back what was changed.
 
 use crate::layout::{Rect, scale};
-use serde::{Deserialize, Serialize};
+use crate::motion::{FLOW_MS, INWARD_MS, SHAPE_MS, ease, swing};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -27,9 +28,28 @@ pub enum Theme {
     Floating,
     /// What is behind shows through, blurred.
     Frosted,
+    /// Windows' dark mode, with a black of the chosen darkness.
+    Dark,
+    /// A glass edge that swings.
+    Liquid,
 }
 
-/// What Frosted has instead of the layout's own adjustments.
+/// What Windows can show now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Can {
+    pub blur: bool,
+    /// Its taskbar and Start are dark.
+    pub dark: bool,
+}
+
+/// For `deserialize_with`: whatever this version does not know is Plain, or the whole file would count as damaged.
+pub fn known_theme<'de, D: Deserializer<'de>>(d: D) -> Result<Theme, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    // Serde would also take {"Dark": null}.
+    Ok(if v.is_string() { Theme::deserialize(v).unwrap_or_default() } else { Theme::Plain })
+}
+
+/// What Frosted and Liquid have instead of the layout's own adjustments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Frost {
@@ -60,6 +80,8 @@ pub struct Adjust {
 pub const OPACITY: (u32, u32) = (40, 100);
 /// When all is solid, nothing shows through.
 pub const FROST_OPACITY: (u32, u32) = (40, 90);
+/// Of the black in Dark, in percent.
+pub const DARKNESS: (u32, u32) = (20, 60);
 pub const CORNERS: (i32, i32) = (0, 20);
 pub const FROST_CORNERS: (i32, i32) = (0, 8);
 pub const SPACE: (i32, i32) = (0, 12);
@@ -93,8 +115,12 @@ pub struct TaskbarSettings {
     pub classic: Adjust,
     pub clear: Adjust,
     pub dock: Adjust,
+    #[serde(deserialize_with = "known_theme")]
     pub theme: Theme,
     pub frost: Frost,
+    pub liquid: Frost,
+    #[serde(deserialize_with = "crate::model::whole")]
+    pub darkness: u32,
     /// Fades while it is not in use.
     pub fade: bool,
     /// The shape or opacity may not be normal. Saved before they are changed, and cleared when all is undone.
@@ -106,7 +132,7 @@ pub struct TaskbarSettings {
 impl Default for TaskbarSettings {
     fn default() -> Self {
         let dock = Adjust::default();
-        TaskbarSettings { on: false, layout: Layout::Dock, classic: dock, clear: Adjust { corners: 8, ..dock }, dock, theme: Theme::Plain, frost: Frost::default(), fade: false, changed: false, alignment_before: None }
+        TaskbarSettings { on: false, layout: Layout::Dock, classic: dock, clear: Adjust { corners: 8, ..dock }, dock, theme: Theme::Plain, frost: Frost::default(), liquid: Frost { opacity: 70, corners: 20 }, darkness: 30, fade: false, changed: false, alignment_before: None }
     }
 }
 
@@ -128,32 +154,47 @@ impl TaskbarSettings {
         }
     }
 
-    /// What shows. In Clear, Frosted would need a window for every button. `blur`: Windows can do it.
-    pub fn theme_now(&self, blur: bool) -> Theme {
+    /// What shows. In Clear, Frosted would need a window for every button.
+    pub fn theme_now(&self, can: Can) -> Theme {
         match self.theme {
-            Theme::Frosted if !blur || self.layout == Layout::Clear => Theme::Plain,
+            Theme::Frosted if !can.blur || self.layout == Layout::Clear => Theme::Plain,
+            Theme::Dark if !can.dark => Theme::Plain,
             t => t,
         }
     }
 
+    /// What is behind Frosted and Liquid shows blurred. In Clear it would need a window for every button.
+    pub fn blurs(&self, can: Can) -> bool {
+        can.blur && self.layout != Layout::Clear
+    }
+
     /// The adjustments that count.
-    pub fn look_now(&self, blur: bool) -> Adjust {
-        match self.theme_now(blur) {
+    pub fn look_now(&self, can: Can) -> Adjust {
+        match self.theme_now(can) {
             Theme::Frosted => Adjust { opacity: self.frost.opacity, corners: self.frost.corners, ..self.now() },
+            // Without blur it has those of the layout.
+            Theme::Liquid if can.blur => Adjust { opacity: self.liquid.opacity, corners: self.liquid.corners, ..self.now() },
+            Theme::Dark => Adjust { opacity: 100, ..self.now() },
             _ => self.now(),
         }
     }
 
-    pub fn set_opacity(&mut self, n: u32, blur: bool) {
-        match self.theme_now(blur) {
+    pub fn set_opacity(&mut self, n: u32, can: Can) {
+        // It has a darkness instead, also while Plain shows in its place.
+        if self.theme == Theme::Dark {
+            return;
+        }
+        match self.theme_now(can) {
             Theme::Frosted => self.frost.opacity = n,
+            Theme::Liquid if can.blur => self.liquid.opacity = n,
             _ => self.now_mut().opacity = n,
         }
     }
 
-    pub fn set_corners(&mut self, n: i32, blur: bool) {
-        match self.theme_now(blur) {
+    pub fn set_corners(&mut self, n: i32, can: Can) {
+        match self.theme_now(can) {
             Theme::Frosted => self.frost.corners = frost_corners(n),
+            Theme::Liquid if can.blur => self.liquid.corners = n,
             _ => self.now_mut().corners = n,
         }
     }
@@ -161,6 +202,9 @@ impl TaskbarSettings {
     pub fn clamp(&mut self) {
         self.frost.opacity = self.frost.opacity.clamp(FROST_OPACITY.0, FROST_OPACITY.1);
         self.frost.corners = frost_corners(self.frost.corners);
+        self.liquid.opacity = self.liquid.opacity.clamp(FROST_OPACITY.0, FROST_OPACITY.1);
+        self.liquid.corners = self.liquid.corners.clamp(CORNERS.0, CORNERS.1);
+        self.darkness = self.darkness.clamp(DARKNESS.0, DARKNESS.1);
         for a in [&mut self.classic, &mut self.clear, &mut self.dock] {
             a.opacity = a.opacity.clamp(OPACITY.0, OPACITY.1);
             a.corners = a.corners.clamp(CORNERS.0, CORNERS.1);
@@ -425,6 +469,55 @@ pub fn between(pairs: &[(Shape, Shape)], part: f64) -> Vec<Shape> {
     pairs.iter().map(shape).filter(|s| s.rect.w > 0 && s.rect.h > 0).collect()
 }
 
+/// Liquid, in 96-DPI units: how far an end swings past its goal at most.
+const SWING: i32 = 6;
+/// A part that gets longer by this or more gets thinner by up to so much on both sides, for this long.
+const LONGER: i32 = 16;
+const THINNER: i32 = 2;
+const THIN_MS: u64 = 200;
+/// Free below the underline of a running program: a part that gets thinner must not cut it.
+const BELOW_UNDERLINE: i32 = 5;
+
+/// The shapes of Liquid, `passed` milliseconds after they have begun to move. An end that moves
+/// outward is never behind `between`, so no button is cut that is not cut there.
+pub fn flow(pairs: &[(Shape, Shape)], passed: u64, bar: (i32, i32), dpi: u32) -> Vec<Shape> {
+    if passed >= FLOW_MS {
+        return between(pairs, 1.0);
+    }
+    let upright = bar.1 > bar.0;
+    let length = bar.0.max(bar.1);
+    let (outward, inward) = (ease(passed, SHAPE_MS), ease(passed, INWARD_MS));
+    let mid = |a: i32, b: i32, part: f64| (a as f64 + (b - a) as f64 * part).round() as i32;
+    let past = |way: i32, room: i32| ((way as f64 * swing(passed)).round() as i32).min(scale(SWING, dpi)).min(room);
+    let goals: Vec<Span> = pairs.iter().map(|(_, b)| span(&b.rect, upright)).filter(|g| g.0 < g.1).collect();
+    let shape = |(a, b): &(Shape, Shape)| {
+        let (from, to) = (span(&a.rect, upright), span(&b.rect, upright));
+        // To the middle of the gap, or to the end of the taskbar.
+        let before = goals.iter().filter(|g| g.0 < to.0).map(|g| (to.0 - g.1).max(0) / 2).min().unwrap_or(to.0);
+        let after = goals.iter().filter(|g| g.1 > to.1).map(|g| (g.0 - to.1).max(0) / 2).min().unwrap_or(length - to.1);
+        // Rounded as in `between`.
+        let start = mid(from.0, to.0, outward);
+        let end = start + mid(from.1 - from.0, to.1 - to.0, outward);
+        let start = if to.0 <= from.0 { start - past(from.0 - to.0, before) } else { mid(from.0, to.0, inward) };
+        let end = if to.1 >= from.1 { end + past(to.1 - from.1, after) } else { mid(from.1, to.1, inward) };
+
+        let (old, new) = (span(&a.rect, !upright), span(&b.rect, !upright));
+        let longer = (to.1 - to.0) - (from.1 - from.0) >= scale(LONGER, dpi);
+        let thin = if longer && passed < THIN_MS {
+            // Rounded down: a row that is only partly the underline's stays too.
+            let most = (BELOW_UNDERLINE * dpi as i32 / 96 - new.0).clamp(0, scale(THINNER, dpi));
+            (most as f64 * (std::f64::consts::PI * passed as f64 / THIN_MS as f64).sin()).round() as i32
+        } else {
+            0
+        };
+        // It may be thinner already, from a movement before.
+        let (top, bottom) = (mid(old.0, new.0, outward).max(new.0 + thin), mid(old.1, new.1, outward).min(new.1 - thin));
+        let rect = if upright { Rect { x: top, y: start, w: bottom - top, h: end - start } } else { Rect { x: start, y: top, w: end - start, h: bottom - top } };
+        Shape { rect, radius: mid(a.radius, b.radius, outward), key: b.key }
+    };
+    pairs.iter().map(shape).filter(|s| s.rect.w > 0 && s.rect.h > 0).collect()
+}
+
 /// Makes one of those with no larger gap than this between them.
 fn join(mut spans: Vec<Span>, gap: i32) -> Vec<Span> {
     spans.sort();
@@ -480,7 +573,7 @@ pub fn leave_classic(current: Option<u32>, before: &mut Option<Before>) -> Align
 
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::Layout::*;
     use super::*;
 
@@ -498,25 +591,38 @@ mod tests {
         all.iter().map(|rect| Button { rect: *rect, key: 5 }).collect()
     }
 
+    const ALL: Can = Can { blur: true, dark: true };
+
+    /// As they can stand in the settings file, and how they are read.
+    pub const THEMES: [(&str, Theme); 6] = [
+        ("null", Theme::Plain),
+        ("3", Theme::Plain),
+        (r#"{"Dark":null}"#, Theme::Plain),
+        (r#"["Dark"]"#, Theme::Plain),
+        (r#""Glitter""#, Theme::Plain),
+        (r#""Dark""#, Theme::Dark),
+    ];
+
     #[test]
     fn frosted_keeps_the_adjustments_of_the_layouts() {
         let mut t = TaskbarSettings { on: true, theme: Theme::Frosted, ..Default::default() };
         t.dock = Adjust { opacity: 77, corners: 14, space: 3, full: true };
-        assert_eq!(t.look_now(true), Adjust { opacity: 70, corners: 8, space: 3, full: true });
-        t.set_opacity(55, true);
-        t.set_corners(5, true);
+        assert_eq!(t.look_now(ALL), Adjust { opacity: 70, corners: 8, space: 3, full: true });
+        t.set_opacity(55, ALL);
+        t.set_corners(5, ALL);
         assert_eq!((t.frost, t.dock.opacity, t.dock.corners), (Frost { opacity: 55, corners: 4 }, 77, 14));
         t.theme = Theme::Outline;
-        assert_eq!(t.look_now(true), t.dock);
+        assert_eq!(t.look_now(ALL), t.dock);
     }
 
     #[test]
     fn frosted_is_plain_where_it_is_not_possible() {
         let mut t = TaskbarSettings { theme: Theme::Frosted, layout: Clear, ..Default::default() };
-        assert_eq!((t.theme_now(true), t.look_now(true)), (Theme::Plain, t.clear));
+        assert_eq!((t.theme_now(ALL), t.look_now(ALL)), (Theme::Plain, t.clear));
         t.layout = Dock;
-        assert_eq!((t.theme_now(true), t.theme_now(false)), (Theme::Frosted, Theme::Plain));
-        t.set_opacity(60, false);
+        let no_blur = Can { blur: false, ..ALL };
+        assert_eq!((t.theme_now(ALL), t.theme_now(no_blur)), (Theme::Frosted, Theme::Plain));
+        t.set_opacity(60, no_blur);
         assert_eq!((t.dock.opacity, t.frost.opacity), (60, 70));
     }
 
@@ -527,6 +633,62 @@ mod tests {
         let mut t: TaskbarSettings = serde_json::from_str(r#"{"frost":{"opacity":100.0,"corners":7}}"#).unwrap();
         t.clamp();
         assert_eq!(t.frost, Frost { opacity: 90, corners: 8 });
+        assert_eq!((t.liquid, t.darkness), (Frost { opacity: 70, corners: 20 }, 30));
+        for (n, right) in [(5, 20), (99, 60)] {
+            let mut t: TaskbarSettings = serde_json::from_str(&format!(r#"{{"liquid":{{"opacity":100.0,"corners":99}},"darkness":{n}}}"#)).unwrap();
+            t.clamp();
+            assert_eq!((t.liquid, t.darkness), (Frost { opacity: 90, corners: 20 }, right));
+        }
+    }
+
+    #[test]
+    fn liquid_keeps_the_adjustments_of_the_layouts() {
+        let mut t = TaskbarSettings { theme: Theme::Liquid, ..Default::default() };
+        t.dock = Adjust { opacity: 77, corners: 14, space: 3, full: true };
+        assert_eq!(t.look_now(ALL), Adjust { opacity: 70, corners: 20, space: 3, full: true });
+        t.set_opacity(55, ALL);
+        t.set_corners(5, ALL);
+        assert_eq!((t.liquid, t.frost, t.dock.opacity), (Frost { opacity: 55, corners: 5 }, Frost::default(), 77));
+        t.layout = Layout::Clear;
+        assert_eq!((t.theme_now(ALL), t.look_now(ALL).opacity), (Theme::Liquid, 55));
+    }
+
+    #[test]
+    fn liquid_without_blur_has_the_look_of_the_layout() {
+        let can = Can { blur: false, ..ALL };
+        let mut t = TaskbarSettings { theme: Theme::Liquid, ..Default::default() };
+        assert_eq!((t.theme_now(can), t.look_now(can)), (Theme::Liquid, t.dock));
+        t.set_corners(4, can);
+        assert_eq!((t.dock.corners, t.liquid.corners), (4, 20));
+    }
+
+    #[test]
+    fn nothing_is_blurred_in_clear() {
+        let blurs = |layout, blur| TaskbarSettings { theme: Theme::Liquid, layout, ..Default::default() }.blurs(Can { blur, ..ALL });
+        assert_eq!([Dock, Classic, Clear].map(|l| blurs(l, true)), [true, true, false]);
+        assert_eq!([Dock, Classic, Clear].map(|l| blurs(l, false)), [false; 3]);
+    }
+
+    #[test]
+    fn dark_is_solid_and_needs_dark_mode() {
+        let mut t = TaskbarSettings { theme: Theme::Dark, ..Default::default() };
+        t.dock.opacity = 60;
+        assert_eq!((t.theme_now(ALL), t.look_now(ALL).opacity, t.darkness), (Theme::Dark, 100, 30));
+        let light = Can { dark: false, ..ALL };
+        assert_eq!((t.theme_now(light), t.look_now(light)), (Theme::Plain, t.dock));
+        // It has no opacity to change, also while it does not show.
+        for can in [ALL, light] {
+            t.set_opacity(90, can);
+            assert_eq!(t.dock.opacity, 60);
+        }
+    }
+
+    #[test]
+    fn an_unknown_theme_is_plain() {
+        for (json, theme) in THEMES {
+            let t: TaskbarSettings = serde_json::from_str(&format!(r#"{{"on":true,"theme":{json},"darkness":99.0}}"#)).unwrap();
+            assert_eq!((t.on, t.theme, t.darkness), (true, theme, 99), "{json}");
+        }
     }
 
     #[test]
@@ -719,6 +881,106 @@ mod tests {
                     assert!(covered, "{layout:?}, {way}, after {ms} ms, told after {late}");
                 }
             }
+        }
+    }
+
+    const fn tile(x: i32, w: i32) -> Shape {
+        Shape { rect: Rect { x, y: 2, w, h: 44 }, radius: 20, key: 0 }
+    }
+
+    #[test]
+    fn an_end_that_moves_outward_is_never_behind_today() {
+        let pairs = [(tile(800, 300), tile(778, 344))];
+        for t in 0..=450 {
+            let (new, old) = (flow(&pairs, t, BAR, 96)[0].rect, between(&pairs, ease(t, SHAPE_MS))[0].rect);
+            assert!(new.x <= old.x && new.x + new.w >= old.x + old.w, "{t}");
+            assert!(new.x >= 778 - 6 && new.y <= 4 && new.h >= 40, "{t}");
+        }
+        assert!((150..400).any(|t| flow(&pairs, t, BAR, 96)[0].rect.x < 778));
+        assert_eq!(flow(&pairs, 400, BAR, 96), [tile(778, 344)]);
+    }
+
+    #[test]
+    fn what_gets_shorter_never_goes_inside_its_goal() {
+        let pairs = [(tile(778, 344), tile(800, 300))];
+        for t in 0..=450 {
+            let r = flow(&pairs, t, BAR, 96)[0].rect;
+            assert!(r.x <= 800 && r.x + r.w >= 1100 && r.h == 44, "{t} {r:?}");
+        }
+        assert_eq!(flow(&pairs, 320, BAR, 96), [tile(800, 300)]);
+        // One that goes shrinks to its middle, and then there is nothing.
+        let pairs = pair(&[tile(100, 44)], &[], false);
+        assert_eq!(flow(&pairs, 0, BAR, 96), [tile(100, 44)]);
+        assert_eq!(flow(&pairs, 320, BAR, 96), []);
+    }
+
+    #[test]
+    fn a_swing_stays_away_from_its_neighbour_and_the_ends() {
+        let pairs = [(tile(62, 40), tile(2, 160)), (tile(900, 40), tile(840, 160)), (tile(1064, 40), tile(1004, 160)), (tile(1800, 40), tile(1740, 179))];
+        let all: Vec<Vec<Span>> = (0..=450).map(|t| flow(&pairs, t, BAR, 96).iter().map(|s| span(&s.rect, false)).collect()).collect();
+        assert_eq!(all.iter().map(|s| s[0].0).min(), Some(0));
+        assert_eq!(all.iter().map(|s| s[1].1).max(), Some(1002));
+        assert_eq!(all.iter().map(|s| s[2].0).min(), Some(1002));
+        assert_eq!(all.iter().map(|s| s[3].1).max(), Some(1920));
+        // Where there is room, 6 at most.
+        assert_eq!(all.iter().map(|s| s[1].0).min(), Some(834));
+    }
+
+    #[test]
+    fn a_new_goal_goes_on_from_where_it_is() {
+        let goals = [(tile(778, 344), 120), (tile(756, 388), 120), (tile(734, 432), 218), (tile(745, 410), 400)];
+        let mut at = tile(800, 300);
+        for (goal, until) in goals {
+            let pairs = [(at, goal)];
+            assert_eq!(flow(&pairs, 0, BAR, 96), [at]);
+            let mut outside = false;
+            for t in (0..=until).step_by(10).chain([until]) {
+                let next = flow(&pairs, t, BAR, 96)[0];
+                let (r, g) = (next.rect, goal.rect);
+                assert!((r.x - at.rect.x).abs() <= 30, "{goal:?} {t}");
+                let covers = r.x <= g.x && r.x + r.w >= g.x + g.w;
+                assert!(covers || !outside, "{goal:?} {t}");
+                assert!(r.y <= 4 && r.y + r.h >= 44, "{goal:?} {t}");
+                outside = covers;
+                at = next;
+            }
+        }
+        assert_eq!(at, tile(745, 410));
+    }
+
+    #[test]
+    fn a_part_gets_thinner_but_never_cuts_an_underline() {
+        // Its last row is 42 of 48. A tile of Clear has less room below than a dock.
+        for (y, thinnest) in [(2, 4), (4, 5)] {
+            let part = |x, w| shape(x, y, w, 48 - 2 * y, 8);
+            let top = |to, t| flow(&[(part(800, 44), to)], t, BAR, 96)[0].rect.y;
+            assert_eq!((0..=200).map(|t| top(part(790, 64), t)).max(), Some(thinnest));
+            assert!((200..=400).all(|t| top(part(790, 64), t) == y));
+            assert!((0..=400).all(|t| top(part(793, 58), t) == y), "15 longer is too little");
+            for t in 0..=400 {
+                let r = flow(&[(part(800, 44), part(790, 64))], t, BAR, 96)[0].rect;
+                assert!(r.y + r.h > 42, "{y} {t}");
+            }
+        }
+        for dpi in [96, 120, 144, 168, 240] {
+            let s = |n| scale(n, dpi);
+            for y in [2, 4].map(s) {
+                let part = |x, w| shape(s(x), y, s(w), s(48) - 2 * y, s(8));
+                for t in 0..=400 {
+                    let r = flow(&[(part(800, 44), part(790, 64))], t, (s(1920), s(48)), dpi)[0].rect;
+                    // Also a row that is only partly its.
+                    assert!((r.y + r.h) * 96 >= 43 * dpi as i32, "{dpi} {y} {t} {r:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn at_the_side_it_flows_along_the_height() {
+        let turned = |s: Shape| Shape { rect: Rect { x: s.rect.y, y: s.rect.x, w: s.rect.h, h: s.rect.w }, ..s };
+        let (from, to) = (tile(800, 100), tile(778, 144));
+        for t in (0..=400).step_by(10) {
+            assert_eq!(flow(&[(turned(from), turned(to))], t, (48, 1920), 96), [turned(flow(&[(from, to)], t, BAR, 96)[0])], "{t}");
         }
     }
 

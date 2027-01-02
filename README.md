@@ -26,19 +26,19 @@ showing a folder.*
 - **Customize** each fence: colors, title alignment, background opacity and corner radius.
 - **Fences at the bottom of the screen** keep their title at the bottom edge and open upwards.
 - **New fence and New portal** in the desktop's own right-click menu.
-- **Smooth movements** when fences open, close, fade and scroll, and when Dock and Clear follow the buttons.
+- **Smooth movements** when fences open, close, fade and scroll, and when Dock and Clear follow the buttons. With Liquid they swing.
 - **Taskbar layouts:** Classic, Clear or Dock, with your own opacity, corners and spacing.
-- **Taskbar themes:** Plain, Outline, Floating or Frosted, and a taskbar that fades while you do not use it.
-- **Start menu themes:** the same four around the Start menu and its search results.
+- **Taskbar themes:** Plain, Outline, Floating, Frosted, Dark or Liquid, and a taskbar that fades while you do not use it.
+- **Start menu themes:** the same six around the Start menu and its search results.
 - **Folder windows** in Glass or Mica, and one button that gives all your folders the same view and can put it back.
 - **Classic right-click menu** switches back to the menu from before Windows 11.
 - **Replace desktop icons** hides the normal icons, so only the fences are left.
 
 | | Measured with five fences |
 |---|---|
-| Memory | about 3 MB (private), 1.4 MB more with a taskbar layout, up to 0.5 MB more with a theme for it, and 1.5 MB more once Start was opened with a theme |
+| Memory | about 3 MB (private), 1.4 MB more with a taskbar layout, about 0.3 MB more with a theme for it and 0.5 MB once that has moved, and 1.5 MB more once Start was opened with a theme |
 | Processor, idle | close to zero |
-| Program size | about 1 MB, one file |
+| Program size | about 1.4 MB, one file |
 
 ## Install
 
@@ -97,15 +97,20 @@ and the accent color of Windows.
 | Outline | A line in your accent color around each part |
 | Floating | A soft shadow and a thin light edge |
 | Frosted | What is behind the taskbar shows through blurred. Only in Classic and Dock, and it needs "Transparency effects" in Windows |
+| Dark | Black over the taskbar, with a fine light line. It switches Windows to dark mode, and back when you no longer use Dark or close Paddock. Your apps keep their mode |
+| Liquid | Blurred glass with a bright edge. Its parts swing a little when they get longer. In Clear, and without "Transparency effects" in Windows, there is no blur |
 | Fade when not in use | The taskbar fades to a third. It is back when the mouse is on it, Start or another part of it is open, or a program asks for attention |
-| Opacity | 40 to 100 %, with Frosted 40 to 90 %. It fades the icons as well |
-| Corners | How round they are, in Clear and Dock. With Frosted 0, 4 or 8 |
+| Darkness | With Dark, in place of Opacity: 20 to 60 %. It darkens the icons as well |
+| Opacity | 40 to 100 %, with Frosted and Liquid 40 to 90 %. It fades the icons as well |
+| Corners | How round they are, in Clear and Dock. With Frosted 0, 4 or 8. Liquid has an opacity and corners of its own |
 | Space around the buttons | In Dock |
 | Full width | In Dock: one bar from edge to edge |
 
 Paddock only cuts the shape of the Windows taskbar, on every monitor, and draws a theme in windows of its own that
 let every click through. Nothing runs inside Explorer. The color
-stays the one set in Windows, under Settings > Personalization > Colors.
+stays the one set in Windows, under Settings > Personalization > Colors. Only Dark changes it: it lays black over the taskbar and
+turns on "Dark" for the Windows mode there. If you choose light in Windows meanwhile, it stays light and Plain is shown until you
+press Dark again.
 
 | Start menu | What it does |
 |---|---|
@@ -114,10 +119,14 @@ stays the one set in Windows, under Settings > Personalization > Colors.
 | Outline | A line in your accent color around the panel |
 | Floating | A soft shadow and a thin light edge |
 | Frosted | What is behind Start shows through blurred. It needs "Transparency effects" in Windows |
-| Opacity | With Frosted, 60 to 90 %. It fades the text and icons as well |
+| Dark | Start gets darker, with a fine light line around it. It switches Windows to dark mode, as on the taskbar |
+| Liquid | Blurred like Frosted, with a bright edge. Its light runs around the panel once when Start opens. Without "Transparency effects" only the edge shows |
+| Darkness | With Dark, 20 to 60 %. It darkens the text and icons as well |
+| Opacity | With Frosted and Liquid, 60 to 90 %. It fades the text and icons as well |
 
 The theme appears when the panel has come to rest, on the monitor where Start opens, and goes before it closes. It is drawn
-in windows of its own that let every click through. Nothing runs inside Start.
+in windows of its own that let every click through. If a phone is linked and its panel is open beside Start, the theme is around both.
+Nothing runs inside Start.
 
 | Folders | What it does |
 |---|---|
@@ -215,8 +224,8 @@ Uninstall it in Windows Settings > Apps > Installed apps. Paddock closes first, 
 fences and return to the desktop. If one cannot, you are told which, and nothing is removed.
 
 This also removes "Start with Windows", the entries in the desktop's right-click menu and, if Paddock
-turned it on, the classic menu (from the next sign-in). The taskbar and folder windows return to normal, and
-folders get their earlier views back. Tighter rows is turned off if Paddock turned it on. You are asked whether to delete your fences and
+turned it on, the classic menu (from the next sign-in). The taskbar and folder windows return to normal, Windows gets
+its light mode back if Dark had changed it, and folders get their earlier views back. Tighter rows is turned off if Paddock turned it on. You are asked whether to delete your fences and
 settings as well.
 
 If you use `paddock.exe` without the installer, run `paddock.exe --uninstall` before you delete it. Add
@@ -244,6 +253,9 @@ Personalization > Taskbar.
 
 **The Start menu stays see-through.** This can happen if Paddock was ended by force. Start Paddock again: it puts that
 right. Or sign out and in.
+
+**Windows stays in dark mode.** This can happen if Paddock was ended by force. Start Paddock again and choose Exit, or
+choose the mode in Windows Settings > Personalization > Colors.
 
 **Folder windows keep their Glass or Mica.** This can happen if Paddock was ended by force. Close them and open them
 again, or start Paddock and choose Exit.
@@ -278,7 +290,12 @@ reg delete "HKCU\Software\Classes\DesktopBackground\Shell\Paddock.NewPortal" /f
 - The edges of a taskbar layout are cut hard, without smoothing. Outline and Floating cover them.
 - Frosted uses a function of Windows that Microsoft does not document. If a version of Windows refuses it, Plain is shown
   and the settings say so. In high contrast there are no themes and the taskbar does not fade.
-- Frosted makes the text and icons of Start paler too. In high contrast there is no theme for Start.
+- Dark darkens icons and text as much as the background. The darker, the harder small text is to read.
+- Liquid does not bend what is behind it, as real glass would. In Clear it has no blur, and with round corners the ends of the line
+  under the active program touch the edge.
+- Frosted and Liquid make the text and icons of Start paler too. In high contrast there is no theme for Start.
+- When a linked phone's panel opens or closes beside Start, the theme goes and is back after about 0.3 seconds. While Start is open
+  with a phone linked, Paddock looks for that panel five times a second, which takes 1 to 4 % of one processor core.
 - If you press the Windows key in the search results on a second monitor, the line stays there for about a tenth of a second.
 - Themes for Start were tested with one version of Windows 11 (build 26300). If Paddock does not find the panel, Start
   stays as it is.

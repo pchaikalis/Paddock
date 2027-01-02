@@ -7,8 +7,8 @@ use super::steps::next_frame;
 use super::taskbar_theme::{self, Style, Themes};
 use super::worker::{Done, Outbox};
 use crate::layout::Rect;
-use crate::motion::{SHAPE_MS, ease};
-use crate::taskbar::{HEAD_START, loose, Adjust, Before, Button, Cut, keys, Layout, Part, Shape, between, cut, during, leave_classic, pair, part_of, reach, sliding};
+use crate::motion::{FLOW_MS, SHAPE_MS, ease};
+use crate::taskbar::{HEAD_START, loose, Adjust, Before, Button, Cut, keys, Layout, Part, Shape, Theme, between, cut, during, flow, leave_classic, pair, part_of, reach, sliding};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -34,6 +34,13 @@ pub struct Wanted {
     pub smooth: bool,
     /// None: nothing is drawn, and it does not fade.
     pub theme: Option<Style>,
+}
+
+impl Wanted {
+    /// The shapes move as Liquid does.
+    fn flows(&self) -> bool {
+        self.smooth && self.theme.is_some_and(|t| t.theme == Theme::Liquid)
+    }
 }
 
 /// Nothing but the look of the same shapes is new, so what moves can go on.
@@ -381,6 +388,8 @@ struct Goal {
     at_once: bool,
     /// These are parts of the taskbar that can have a theme.
     themed: bool,
+    /// They move as Liquid does.
+    flow: bool,
 }
 
 /// Sets the shapes, step by step, in a thread of its own: reading the buttons takes too long for
@@ -447,8 +456,15 @@ impl Moving {
             self.arrived = true;
             return Some(RECT::default());
         }
-        let there = self.goal.at_once || passed >= SHAPE_MS;
-        let at = if there { self.goal.shapes.clone() } else { between(&self.pairs, ease(passed, SHAPE_MS)) };
+        let there = self.goal.at_once || passed >= if self.goal.flow { FLOW_MS } else { SHAPE_MS };
+        let at = if there {
+            self.goal.shapes.clone()
+        } else if self.goal.flow {
+            let r = rect(place(h));
+            flow(&self.pairs, passed, (r.w, r.h), unsafe { GetDpiForWindow(h) })
+        } else {
+            between(&self.pairs, ease(passed, SHAPE_MS))
+        };
         if there || at != self.at {
             change(|| show(h, &at));
             taskbar_theme::follow(h, self.goal.themed.then_some(&at));
@@ -596,8 +612,8 @@ impl Worker {
         if smooth != self.mover.is_some() {
             self.mover = if smooth { Mover::start() } else { None };
             for b in &mut self.bars {
-                // Whatever shows now, it is set again.
-                (b.sent, b.shown_box) = (0, RECT::default());
+                // Whatever shows now, also of the theme, it is set again.
+                (b.sent, b.shown_box, b.themed) = (0, RECT::default(), None);
             }
         }
         // Classic does not need to know where the buttons are.
@@ -631,6 +647,7 @@ impl Worker {
     /// reading them takes until their icons would be cut.
     fn loosen(&mut self, since: Instant) {
         let Wanted { layout, adjust, .. } = self.wanted;
+        let flow = self.wanted.flows();
         let Some(mover) = &self.mover else { return };
         for bar in self.bars.iter_mut().filter(|b| b.parts && b.sliding.is_none()) {
             let at = place(bar.h);
@@ -643,12 +660,13 @@ impl Worker {
             self.sent += 1;
             (bar.sent, bar.shown, bar.themed) = (self.sent, shapes.clone(), Some(shapes.clone()));
             // If it has crashed, the next look finds out.
-            mover.go(Goal { bar: bar.h.0 as isize, number: self.sent, shapes, since, upright: size.1 > size.0, at_once: false, themed: true });
+            mover.go(Goal { bar: bar.h.0 as isize, number: self.sent, shapes, since, upright: size.1 > size.0, at_once: false, themed: true, flow });
         }
     }
 
     fn check_bar(&mut self, i: usize) -> bool {
         let Wanted { layout, adjust, theme, .. } = self.wanted;
+        let flow = self.wanted.flows();
         let fades = theme.is_some_and(|t| t.fade) && self.themes.is_some();
         let bar = &mut self.bars[i];
         if unsafe { IsHungAppWindow(bar.h) }.as_bool() {
@@ -718,7 +736,7 @@ impl Worker {
             bar.parts = parts;
             if due(bar.sent == 0 || undone, shapes != bar.shown) {
                 self.sent += 1;
-                let goal = Goal { bar: bar.h.0 as isize, number: self.sent, shapes: shapes.clone(), since, upright: size.1 > size.0, at_once, themed: parts };
+                let goal = Goal { bar: bar.h.0 as isize, number: self.sent, shapes: shapes.clone(), since, upright: size.1 > size.0, at_once, themed: parts, flow };
                 (bar.sent, bar.themed) = (self.sent, parts.then(|| shapes.clone()));
                 bar.shown = shapes;
                 if !mover.go(goal) {
@@ -734,6 +752,9 @@ impl Worker {
             _ => shapes,
         };
         bar.seen = Some(new);
+        // The mover was there until now, and the drawing may still show what it told last. No taskbar
+        // has an empty box.
+        let untold = bar.shown_box == RECT::default();
         // Setting a shape causes notices, so only when something is different.
         if shapes != bar.shown || visible_box(bar.h) != bar.shown_box {
             change(|| show(bar.h, &shapes));
@@ -741,7 +762,7 @@ impl Worker {
             bar.shown = shapes;
         }
         let themed = (layout == Layout::Classic || hidden.is_none() && !bar.shown.is_empty()).then(|| bar.shown.clone());
-        if themed != bar.themed {
+        if untold || themed != bar.themed {
             taskbar_theme::follow(bar.h, themed.as_deref());
             bar.themed = themed;
         }
@@ -843,7 +864,7 @@ mod tests {
         assert!(!stays(true, secs(0)));
     }
 
-    const OUTLINE: Style = Style { theme: crate::taskbar::Theme::Outline, accent: [200, 100, 50], dark: true, opacity: 100, fade: false, smooth: false };
+    const OUTLINE: Style = Style { theme: crate::taskbar::Theme::Outline, accent: [200, 100, 50], dark: true, opacity: 100, darkness: 30, blur: true, fade: false, smooth: false };
 
     #[test]
     fn the_theme_does_not_wait_for_a_change_of_the_shape() {
@@ -864,6 +885,17 @@ mod tests {
         assert!(!only_style(&old, &Wanted { adjust: Adjust { corners: 3, ..old.adjust }, theme: Some(OUTLINE), ..old }));
         // Monitors or scaling have changed.
         assert!(!only_style(&old, &old));
+    }
+
+    #[test]
+    fn only_liquid_flows() {
+        use crate::taskbar::Theme::*;
+        let w = |theme, smooth| Wanted { layout: Layout::Dock, adjust: Adjust::default(), smooth, theme: Some(Style { theme, ..OUTLINE }) };
+        for theme in [Plain, Outline, Floating, Frosted, Dark, Liquid] {
+            assert_eq!(w(theme, true).flows(), theme == Liquid, "{theme:?}");
+            assert!(!w(theme, false).flows(), "{theme:?}");
+        }
+        assert!(!Wanted { theme: None, ..w(Liquid, true) }.flows());
     }
 
     fn drawing_of(bar: HWND) -> Option<HWND> {

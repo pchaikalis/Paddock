@@ -1,8 +1,9 @@
 //! The theme of the Windows Start menu: a click-through drawing around its panel while it is open.
 //! Start is in a layer above all normal windows, so only what is outside the panel shows, except
-//! with Frosted: that makes Start itself see-through, with a blurred window below. One thread
-//! waits for Windows' notices that Start opens or closes; it exists only while there is a theme.
-//! See docs/superpowers/specs/2026-12-31-start-menu-design.md.
+//! with Frosted, Dark and Liquid: those make Start itself see-through, with a blurred window or
+//! black below. One thread waits for Windows' notices that Start opens or closes; it exists only
+//! while there is a theme. See docs/superpowers/specs/2026-12-31-start-menu-design.md and
+//! 2027-01-02-dark-and-liquid-themes-design.md.
 
 use super::from_wide;
 use super::overlay::{Hook, STAY, corners, make, program_of, set_blur, strength};
@@ -10,7 +11,7 @@ use super::paint::{self, Layer};
 use super::steps::next_frame;
 use super::taskbar::{place, rect};
 use crate::layout::Rect;
-use crate::start_menu::{Notice, Seen, Which, drawing_of, in_front, panel_of};
+use crate::start_menu::{Child, Notice, PHONE_BUTTON, Seen, Which, drawing_of, in_front, panels_of, results_reach_past};
 use crate::taskbar::Theme;
 use crate::taskbar_theme::{Drawing, paint as draw};
 use std::cell::RefCell;
@@ -23,11 +24,10 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::*;
-use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BSTR, Interface, PCWSTR, Result, w};
+use windows::core::{Interface, PCWSTR, Result, w};
 
 pub const THREAD: &str = "start menu";
 
@@ -39,8 +39,10 @@ pub struct Style {
     pub theme: Theme,
     pub accent: [u8; 3],
     pub dark: bool,
-    /// Of Start with Frosted, in percent.
+    /// Of Start itself, in percent: 100 if it stays solid.
     pub opacity: u32,
+    /// What is behind Frosted and Liquid can show blurred.
+    pub blur: bool,
     pub smooth: bool,
 }
 
@@ -202,16 +204,24 @@ pub fn restore() {
     core_windows().into_iter().for_each(restore_one);
 }
 
-/// Finds the panel.
+/// Where the panels are, the part of their monitor above the taskbar, and the scaling there.
+type Places = (Vec<Rect>, Rect, u32);
+
+/// Finds the panels.
 #[derive(Default)]
 struct Finder {
-    /// Start's search box, for UI Automation.
-    field: Option<(IUIAutomation, IUIAutomationCondition, IUIAutomationCacheRequest)>,
+    /// UI Automation, for all that is in Start.
+    asks: Option<(IUIAutomation, IUIAutomationCondition, IUIAutomationCacheRequest)>,
+    /// A phone is linked, and its panel can open and close while Start shows.
+    phone: bool,
+    /// What it finds in tests, one after the other. The last one stays.
+    #[cfg(test)]
+    told: Vec<Option<Places>>,
 }
 
 impl Finder {
     fn open(&mut self) -> Result<&(IUIAutomation, IUIAutomationCondition, IUIAutomationCacheRequest)> {
-        if self.field.is_none() {
+        if self.asks.is_none() {
             unsafe {
                 let ui: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
                 if let Ok(ui) = ui.cast::<IUIAutomation2>() {
@@ -219,27 +229,44 @@ impl Finder {
                     let _ = ui.SetConnectionTimeout(300);
                     let _ = ui.SetTransactionTimeout(300);
                 }
-                let place = ui.CreateCacheRequest()?;
-                place.AddProperty(UIA_BoundingRectanglePropertyId)?;
-                let its = ui.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(BSTR::from("SearchBoxToggleButton")))?;
-                self.field = Some((ui, its, place));
+                let fields = ui.CreateCacheRequest()?;
+                for p in [UIA_BoundingRectanglePropertyId, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId, UIA_ToggleToggleStatePropertyId] {
+                    fields.AddProperty(p)?;
+                }
+                let all = ui.CreateTrueCondition()?;
+                self.asks = Some((ui, all, fields));
             }
         }
-        self.field.as_ref().ok_or_else(|| E_FAIL.into())
+        self.asks.as_ref().ok_or_else(|| E_FAIL.into())
     }
 
-    fn field_of(&mut self, start: HWND) -> Result<Rect> {
-        let (ui, its, place) = self.open()?;
-        unsafe { Ok(rect(ui.ElementFromHandle(start)?.FindFirstBuildCache(TreeScope_Children, its, place)?.CachedBoundingRectangle()?)) }
+    /// Asks Start only once.
+    fn children_of(&mut self, start: HWND) -> Result<Vec<Child>> {
+        let (ui, all, fields) = self.open()?;
+        unsafe {
+            let found = ui.ElementFromHandle(start)?.FindAllBuildCache(TreeScope_Children, all, fields)?;
+            let child = |i| {
+                let e = found.GetElement(i)?;
+                let id = String::from_utf16_lossy(&e.CachedAutomationId()?);
+                let on = id == PHONE_BUTTON && e.GetCachedPropertyValue(UIA_ToggleToggleStatePropertyId).and_then(|v| i32::try_from(&v)).is_ok_and(|v| v == ToggleState_On.0);
+                Ok(Child { id, class: String::from_utf16_lossy(&e.CachedClassName()?), at: rect(e.CachedBoundingRectangle()?), on })
+            };
+            (0..found.Length()?).map(child).collect()
+        }
     }
 
-    /// The panel as it is now, the part of its monitor above the taskbar, and the scaling there.
-    fn panel(&mut self, search: HWND, start: Option<HWND>) -> Option<(Rect, Rect, u32)> {
-        let field = match start.filter(|h| !cloaked(*h)) {
+    /// As they are now.
+    fn panels(&mut self, search: HWND, start: Option<HWND>) -> Option<Places> {
+        #[cfg(test)]
+        if !self.told.is_empty() {
+            return if self.told.len() > 1 { self.told.remove(0) } else { self.told[0].clone() };
+        }
+        let children = match start.filter(|h| !cloaked(*h)) {
             Some(h) if unsafe { IsHungAppWindow(h) }.as_bool() => return None,
-            Some(h) => Some(self.field_of(h).ok()?),
+            Some(h) => Some(self.children_of(h).ok()?),
             None => None,
         };
+        self.phone = children.iter().flatten().any(|c| c.id == PHONE_BUTTON);
         let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let (at, dpi) = unsafe {
             if !GetMonitorInfoW(MonitorFromWindow(search, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() {
@@ -248,15 +275,24 @@ impl Finder {
             (rect(place(search)), GetDpiForWindow(search))
         };
         let work = rect(m.rcWork);
-        Some((panel_of(at, field, work, dpi)?, work, dpi))
+        Some((panels_of(at, children.as_deref(), work, dpi)?, work, dpi))
     }
 }
 
 // ---- The thread ----
 
+/// What to draw, still without its part. Dark's black is behind Start, so it is opaque: how dark it
+/// gets is up to Start's own opacity.
+fn look_of(style: &Style, dpi: u32, turn: f32) -> Drawing {
+    Drawing { theme: style.theme, parts: Vec::new(), accent: style.accent, dpi, dark: style.dark, darkness: 100, turn, sheen: false }
+}
+
 /// While the panel is not where it is expected, it is looked for this often, for so long.
 const AGAIN_MS: u64 = 50;
 const GIVE_UP_MS: u64 = 1000;
+/// Windows does not tell that a phone's panel opens or closes. While Start shows and a phone is
+/// linked, it is looked for this often.
+const WATCH_MS: u64 = 200;
 
 struct Stage {
     style: Style,
@@ -267,10 +303,20 @@ struct Stage {
     finder: Finder,
     /// Where the panel is may have changed. Since when it is looked for.
     look: Option<u64>,
+    /// What was found the last time, and when.
+    found: Option<Places>,
+    asked: u64,
+    /// The phone's panel opens or closes: nothing shows until all stand still.
+    slides: bool,
     line: Option<HWND>,
-    blur: Option<HWND>,
+    /// One below each panel.
+    blurs: Vec<HWND>,
     /// What the line shows, and where.
     drawn: Option<(Drawing, Rect)>,
+    /// Its picture, only while Liquid's light runs.
+    sheet: Option<Layer>,
+    /// The window for the search stays solid: its results will be wider than Dark's black is now.
+    search_waits: bool,
     /// Percent of the strength now.
     now: u32,
     start: Instant,
@@ -279,6 +325,11 @@ struct Stage {
 impl Drop for Stage {
     fn drop(&mut self) {
         self.clear();
+        // Tests have stages of their own, and must leave the real Start alone.
+        #[cfg(test)]
+        if std::thread::current().name() != Some(THREAD) {
+            return;
+        }
         restore();
     }
 }
@@ -313,13 +364,32 @@ impl Stage {
         Some(which)
     }
 
-    fn frosted(&self) -> bool {
-        self.style.theme == Theme::Frosted
+    /// Start gets see-through.
+    fn fades(&self) -> bool {
+        self.style.opacity < 100
+    }
+
+    fn blurs(&self) -> bool {
+        self.style.blur && matches!(self.style.theme, Theme::Frosted | Theme::Liquid)
+    }
+
+    fn has_light(&self) -> bool {
+        self.style.theme == Theme::Liquid
+    }
+
+    /// Of Liquid's light. The other themes have none.
+    fn turn(&self, now: u64) -> f32 {
+        if self.has_light() { self.seen.turn(now, self.style.smooth) } else { 0.0 }
+    }
+
+    /// Of the drawing. Dark's black is there at once, so that nothing shows through Start.
+    fn line_strength(&self) -> u8 {
+        if self.style.theme == Theme::Dark { 255 } else { strength(self.now) }
     }
 
     fn prepare(&self) {
         for o in &self.hosts {
-            if self.frosted() {
+            if self.fades() {
                 can_fade(o.h);
             } else {
                 restore_one(o.h);
@@ -329,8 +399,9 @@ impl Stage {
 
     /// Start itself, in percent of the theme's strength.
     fn fade_start(&self, percent: u32) {
-        let opacity = 100 - (100 - self.style.opacity) * percent / 100;
         for o in &self.hosts {
+            let percent = if self.search_waits && o.which == Which::Search { 0 } else { percent };
+            let opacity = 100 - (100 - self.style.opacity) * percent / 100;
             unsafe {
                 if !GetPropW(o.h, MARK).is_invalid() {
                     let _ = SetLayeredWindowAttributes(o.h, COLORREF(0), strength(opacity), LWA_ALPHA);
@@ -358,6 +429,7 @@ impl Stage {
         let gone = self.seen.strength(now, self.style.smooth) == 0;
         if gone {
             self.clear();
+            self.slides = false;
         }
         if self.seen.is_open() && (gone || !was || n != Notice::Moved(Which::Start)) {
             self.look = Some(now);
@@ -393,69 +465,128 @@ impl Stage {
     }
 
     fn clear(&mut self) {
-        (self.drawn, self.look, self.now) = (None, None, 0);
-        // First of all, so that nothing unblurred shows through.
-        if self.frosted() {
+        (self.drawn, self.sheet, self.look, self.now) = (None, None, None, 0);
+        self.search_waits = false;
+        // First of all, so that nothing unblurred, or no longer black, shows through.
+        if self.fades() {
             self.fade_start(0);
         }
-        for h in self.line.take().into_iter().chain(self.blur.take()) {
+        for h in self.line.take().into_iter().chain(self.blurs.drain(..)) {
             unsafe {
                 let _ = DestroyWindow(h);
             }
         }
     }
 
-    /// Looks where the panel is, and draws around it. False if it is not to be found now.
-    fn update(&mut self) -> bool {
+    /// Looks where the panels are. True if they are where they were the last time.
+    fn find(&mut self) -> bool {
+        let start = self.host(Which::Start);
+        let found = self.host(Which::Search).and_then(|h| self.finder.panels(h, start));
+        self.asked = self.time();
+        let same = found == self.found;
+        self.found = found;
+        same
+    }
+
+    /// Looks where the panels are, and draws around them. False if they are not to be found now.
+    fn update(&mut self, turn: f32) -> bool {
+        let same = self.find();
         let Some(search) = self.host(Which::Search) else { return false };
-        let Some((panel, work, dpi)) = self.finder.panel(search, self.host(Which::Start)) else { return false };
+        let Some((panels, work, dpi)) = self.found.clone() else { return false };
         // It has been closed meanwhile, and the notice is still on its way.
-        if cloaked(search) {
+        if cloaked(search) || self.slides && !same {
             return false;
         }
-        let (drawing, all, at) = drawing_of(self.style.theme, panel, work, self.style.accent, dpi);
+        self.slides = false;
+        self.surround(&panels, rect(place(search)), work, dpi, turn)
+    }
+
+    /// Draws around the panels. False if that cannot be done.
+    fn surround(&mut self, panels: &[Rect], search: Rect, work: Rect, dpi: u32, turn: f32) -> bool {
+        let waits = self.style.theme == Theme::Dark && results_reach_past(panels, search, dpi);
+        // Solid before the black gets narrower, and see-through only when it is wide enough.
+        if waits && !self.search_waits {
+            self.search_waits = true;
+            self.fade_start(self.now);
+        }
+        let done = self.draw_around(panels, work, dpi, turn);
+        if done && !waits && self.search_waits {
+            self.search_waits = false;
+            self.fade_start(self.now);
+        }
+        done
+    }
+
+    fn draw_around(&mut self, panels: &[Rect], work: Rect, dpi: u32, turn: f32) -> bool {
+        let (drawing, all, at) = drawing_of(look_of(&self.style, dpi, turn), panels, work);
         if self.drawn.as_ref().is_some_and(|d| d.0 == drawing && d.1 == at) {
             return true;
         }
-        if self.frosted() && !self.place_blur(panel) {
+        if self.blurs() && !self.place_blurs(panels) {
             return false;
         }
         let Some(h) = self.line.or_else(|| make(None, true).ok()) else { return false };
         self.line = Some(h);
-        let Some(mut sheet) = Layer::new(at.w, at.h) else { return false };
-        draw(&drawing, all, at, sheet.pixels());
-        paint::put(h, at, &sheet, strength(self.now));
-        self.drawn = Some((drawing, at));
-        unsafe {
-            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, STAY | SWP_SHOWWINDOW);
-        }
-        true
+        let Some(put) = self.show(h, drawing, all, at) else { return false };
+        let shown = unsafe { SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, STAY | SWP_SHOWWINDOW) }.is_ok();
+        // Without the black, Start must stay solid.
+        self.style.theme != Theme::Dark || put && shown
     }
 
-    fn place_blur(&mut self, panel: Rect) -> bool {
-        if self.blur.is_none() {
-            self.blur = make(None, true).ok();
+    /// Paints it. None if there is no memory for it, false if Windows does not take the picture.
+    fn show(&mut self, h: HWND, drawing: Drawing, all: Rect, at: Rect) -> Option<bool> {
+        let same_size = self.drawn.as_ref().is_some_and(|d| (d.1.w, d.1.h) == (at.w, at.h));
+        let mut sheet = self.sheet.take().filter(|_| same_size).or_else(|| Layer::new(at.w, at.h))?;
+        draw(&drawing, all, at, sheet.pixels());
+        let put = paint::put(h, at, &sheet, self.line_strength());
+        self.sheet = (drawing.turn != 0.0).then_some(sheet);
+        self.drawn = Some((drawing, at));
+        Some(put)
+    }
+
+    /// Moves Liquid's light on, and paints once more when it has run.
+    fn move_light(&mut self, turn: f32) {
+        if let Some(h) = self.line
+            && let Some((d, at)) = &self.drawn
+            && d.turn != turn
+        {
+            // Only Floating's window is larger than what it is around.
+            let (drawing, at) = (Drawing { turn, ..d.clone() }, *at);
+            self.show(h, drawing, at, at);
         }
-        let Some(h) = self.blur else { return false };
-        corners(h, 2);
-        unsafe {
-            let _ = SetLayeredWindowAttributes(h, COLORREF(0), strength(self.now), LWA_ALPHA);
-            set_blur(h, self.style.dark) && SetWindowPos(h, Some(HWND_TOPMOST), panel.x, panel.y, panel.w, panel.h, SWP_NOACTIVATE | SWP_SHOWWINDOW).is_ok()
+    }
+
+    fn place_blurs(&mut self, panels: &[Rect]) -> bool {
+        for h in self.blurs.drain(panels.len().min(self.blurs.len())..) {
+            unsafe {
+                let _ = DestroyWindow(h);
+            }
         }
+        while self.blurs.len() < panels.len() {
+            let Ok(h) = make(None, true) else { return false };
+            self.blurs.push(h);
+        }
+        self.blurs.iter().zip(panels).all(|(&h, p)| {
+            corners(h, 2);
+            unsafe {
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), strength(self.now), LWA_ALPHA);
+                set_blur(h, self.style.dark) && SetWindowPos(h, Some(HWND_TOPMOST), p.x, p.y, p.w, p.h, SWP_NOACTIVATE | SWP_SHOWWINDOW).is_ok()
+            }
+        })
     }
 
     fn set_strength(&mut self, percent: u32) {
         self.now = percent;
-        if self.frosted() {
-            if let Some(h) = self.blur {
-                unsafe {
-                    let _ = SetLayeredWindowAttributes(h, COLORREF(0), strength(percent), LWA_ALPHA);
-                }
+        for h in &self.blurs {
+            unsafe {
+                let _ = SetLayeredWindowAttributes(*h, COLORREF(0), strength(percent), LWA_ALPHA);
             }
+        }
+        if self.fades() {
             self.fade_start(percent);
         }
         if let Some(h) = self.line {
-            paint::fade(h, strength(percent));
+            paint::fade(h, self.line_strength());
         }
     }
 
@@ -463,19 +594,27 @@ impl Stage {
     fn step(&mut self) -> Option<u64> {
         let now = self.time();
         let percent = self.seen.strength(now, self.style.smooth);
-        let next = self.seen.next(now, self.style.smooth);
+        let next = self.seen.next(now, self.style.smooth, self.has_light());
         if !self.seen.is_open() || next.is_some_and(|t| t > now) {
             return next;
         }
+        // The phone's panel has come or gone. Start moves with it.
+        if self.look.is_none() && self.finder.phone && now >= self.asked + WATCH_MS && !self.find() {
+            self.clear();
+            (self.slides, self.look) = (true, Some(now));
+            return Some(now + AGAIN_MS);
+        }
         if let Some(since) = self.look {
-            if self.update() {
+            if self.update(self.turn(now)) {
                 self.look = None;
             } else {
                 // Rather nothing than a line at the wrong place.
                 self.clear();
-                if now < since + GIVE_UP_MS {
+                let early = now < since + GIVE_UP_MS;
+                // The phone's panel can take longer.
+                if early || self.finder.phone {
                     self.look = Some(since);
-                    return Some(now + AGAIN_MS);
+                    return Some(now + if early { AGAIN_MS } else { WATCH_MS });
                 }
                 return None;
             }
@@ -484,7 +623,8 @@ impl Stage {
         if self.drawn.is_some() && percent != self.now {
             self.set_strength(percent);
         }
-        next
+        self.move_light(self.turn(now));
+        next.or_else(|| self.finder.phone.then_some(self.asked + WATCH_MS))
     }
 }
 
@@ -494,7 +634,7 @@ fn run(style: Style, says: Receiver<Say>, wake: &OwnedHandle) {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let _hooks = [EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND].map(|e| Hook::new(on_event, e, 0, 0));
-    let mut stage = Stage { style, hosts: Vec::new(), others: Vec::new(), seen: Seen::new(), finder: Finder::default(), look: None, line: None, blur: None, drawn: None, now: 0, start: Instant::now() };
+    let mut stage = Stage { style, hosts: Vec::new(), others: Vec::new(), seen: Seen::new(), finder: Finder::default(), look: None, found: None, asked: 0, slides: false, line: None, blurs: Vec::new(), drawn: None, sheet: None, search_waits: false, now: 0, start: Instant::now() };
     // Of a run that was killed.
     restore();
     for h in core_windows() {
@@ -548,22 +688,222 @@ mod tests {
     use std::thread::sleep;
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-    const STYLE: Style = Style { theme: Theme::Outline, accent: [255, 90, 0], dark: true, opacity: 80, smooth: true };
+    const STYLE: Style = Style { theme: Theme::Outline, accent: [255, 90, 0], dark: true, opacity: 100, blur: true, smooth: true };
+
+    /// At its usual opacity.
+    fn style(theme: Theme) -> Style {
+        let opacity = match theme {
+            Theme::Dark => 70,
+            Theme::Frosted | Theme::Liquid => 80,
+            _ => 100,
+        };
+        Style { theme, opacity, ..STYLE }
+    }
 
     /// Five seconds old, and without Start's windows: the panel is never found.
     fn stage(theme: Theme) -> Stage {
         let start = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
-        Stage { style: Style { theme, ..STYLE }, hosts: Vec::new(), others: Vec::new(), seen: Seen::new(), finder: Finder::default(), look: None, line: None, blur: None, drawn: None, now: 0, start }
+        Stage { style: style(theme), hosts: Vec::new(), others: Vec::new(), seen: Seen::new(), finder: Finder::default(), look: None, found: None, asked: 0, slides: false, line: None, blurs: Vec::new(), drawn: None, sheet: None, search_waits: false, now: 0, start }
     }
 
     #[test]
     fn start_stays_solid_when_the_panel_is_not_found() {
-        let mut s = stage(Theme::Frosted);
+        for theme in [Theme::Frosted, Theme::Dark, Theme::Liquid] {
+            let mut s = stage(theme);
+            s.seen.note(Notice::Shown(Which::Search), 0);
+            s.look = Some(0);
+            // It gives up. Whatever wakes it later must not fade Start with nothing below.
+            assert_eq!((s.step(), s.look, s.now), (None, None, 0), "{theme:?}");
+            assert_eq!((s.step(), s.now), (None, 0), "{theme:?}");
+        }
+    }
+
+    /// Drawn around a small panel, 200 ms after it stands. Its window stays hidden.
+    fn drawn(theme: Theme) -> Stage {
+        let mut s = stage(theme);
+        s.seen.note(Notice::Shown(Which::Search), 4500);
+        let h = make(None, true).unwrap();
+        s.line = Some(h);
+        let (panel, work) = (Rect { x: 100, y: 100, w: 200, h: 100 }, Rect { x: 0, y: 0, w: 800, h: 600 });
+        let (drawing, all, at) = drawing_of(look_of(&s.style, 96, s.turn(s.time())), &[panel], work);
+        assert_eq!(s.show(h, drawing, all, at), Some(true));
+        s
+    }
+
+    #[test]
+    fn the_picture_is_there_only_while_the_light_runs() {
+        let mut s = drawn(Theme::Liquid);
+        let first = s.sheet.as_ref().unwrap().dc;
+        let before = s.drawn.as_ref().unwrap().0.turn;
+        s.start -= Duration::from_millis(20);
+        assert!(s.step().is_some());
+        // Painted again, in the same picture.
+        assert!(s.drawn.as_ref().unwrap().0.turn > before);
+        assert_eq!(s.sheet.as_ref().unwrap().dc, first);
+        s.start -= Duration::from_secs(1);
+        assert_eq!(s.step(), None);
+        assert!(s.sheet.is_none() && s.drawn.as_ref().unwrap().0.turn == 0.0);
+        // Closed in the middle of it.
+        let mut s = drawn(Theme::Liquid);
+        s.note(Notice::Hidden(Which::Search));
+        assert!(s.sheet.is_none() && s.line.is_none() && s.step().is_none());
+        // The others have no light.
+        let mut s = drawn(Theme::Dark);
+        assert!(s.sheet.is_none() && s.step().is_none());
+    }
+
+    #[test]
+    fn the_black_has_its_full_strength_at_once_and_the_others_fade_in() {
+        let strength = |theme| stage(theme).line_strength();
+        assert_eq!([strength(Theme::Dark), strength(Theme::Liquid), strength(Theme::Frosted)], [255, 0, 0]);
+    }
+
+    /// Windows of ours in place of Start's two, off the screen and as if Start were open.
+    fn with_hosts(theme: Theme) -> (Stage, [HWND; 2]) {
+        let mut s = stage(theme);
+        let both = [Which::Start, Which::Search].map(|which| {
+            let h = make(None, true).unwrap();
+            unsafe { SetPropW(h, MARK, Some(HANDLE(1 as _))) }.unwrap();
+            let process = unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None).unwrap().0) };
+            s.hosts.push(Host { h, which, process, _moves: Hook::new(on_event, EVENT_OBJECT_LOCATIONCHANGE, std::process::id(), 0) });
+            h
+        });
+        (s, both)
+    }
+
+    /// Start, its results and the search window, as measured at 125 %, but off the screen.
+    const WORK: Rect = Rect { x: -21920, y: 0, w: 1920, h: 1020 };
+    const NARROW: Rect = Rect { x: -21362, y: 97, w: 803, h: 908 };
+    const WIDE: Rect = Rect { x: -21445, y: 97, w: 970, h: 908 };
+    const WINDOW: Rect = Rect { x: -21460, y: 82, w: 1000, h: 938 };
+
+    #[test]
+    fn wider_results_get_see_through_only_over_black() {
+        let (mut s, both) = with_hosts(Theme::Dark);
+        assert!(s.surround(&[NARROW], WINDOW, WORK, 120, 0.0));
+        s.set_strength(100);
+        assert_eq!(both.map(alpha_of), [Some(178), Some(255)]);
+        // The user types. First with a window that cannot be painted.
+        let gone = make(None, true).unwrap();
+        unsafe { DestroyWindow(gone) }.unwrap();
+        let line = s.line.replace(gone);
+        assert!(!s.surround(&[WIDE], WINDOW, WORK, 120, 0.0));
+        assert_eq!(alpha_of(both[1]), Some(255));
+        s.line = line;
+        s.drawn = None;
+        assert!(s.surround(&[WIDE], WINDOW, WORK, 120, 0.0));
+        assert_eq!(alpha_of(both[1]), Some(178));
+        // Back to Start: solid before the black gets narrower, so also when that fails.
+        let line = s.line.replace(gone);
+        assert!(!s.surround(&[NARROW], WINDOW, WORK, 120, 0.0));
+        assert_eq!(both.map(alpha_of), [Some(178), Some(255)]);
+        s.line = line;
+        s.clear();
+        assert_eq!(both.map(alpha_of), [Some(255); 2]);
+        both.iter().for_each(|h| unsafe { DestroyWindow(*h) }.unwrap());
+    }
+
+    #[test]
+    fn otherwise_both_windows_get_see_through_together() {
+        for (theme, panel, alpha) in [(Theme::Dark, WIDE, 178), (Theme::Frosted, NARROW, 204), (Theme::Liquid, NARROW, 204)] {
+            let (mut s, both) = with_hosts(theme);
+            assert!(s.surround(&[panel], WINDOW, WORK, 120, 0.0));
+            s.set_strength(100);
+            assert_eq!(both.map(alpha_of), [Some(alpha); 2], "{theme:?}");
+            s.clear();
+            both.iter().for_each(|h| unsafe { DestroyWindow(*h) }.unwrap());
+        }
+    }
+
+    /// Off the screen, as if a phone were linked. `told`: where the panels are found, one after the other.
+    fn with_phone(theme: Theme, told: &[&[Rect]]) -> (Stage, [HWND; 2]) {
+        let (mut s, both) = with_hosts(theme);
+        s.finder.phone = true;
+        s.finder.told = told.iter().map(|p| (!p.is_empty()).then(|| (p.to_vec(), WORK, 96))).collect();
         s.seen.note(Notice::Shown(Which::Search), 0);
-        s.look = Some(0);
-        // It gives up. Whatever wakes it later must not fade Start with nothing blurred below.
-        assert_eq!((s.step(), s.look, s.now), (None, None, 0));
-        assert_eq!((s.step(), s.now), (None, 0));
+        s.look = Some(s.time());
+        (s, both)
+    }
+
+    fn passes(s: &mut Stage, ms: u64) {
+        s.start -= Duration::from_millis(ms);
+    }
+
+    fn end(mut s: Stage, both: [HWND; 2]) {
+        s.clear();
+        both.iter().for_each(|h| unsafe { DestroyWindow(*h) }.unwrap());
+    }
+
+    const ALONE: Rect = Rect { x: -21300, y: 97, w: 834, h: 866 };
+    const WITH_PHONE: [Rect; 2] = [Rect { x: -21441, ..ALONE }, Rect { x: -20603, w: 278, ..ALONE }];
+
+    #[test]
+    fn the_theme_follows_a_phones_panel_while_start_is_open() {
+        for (theme, blurred) in [(Theme::Frosted, true), (Theme::Liquid, true), (Theme::Dark, false)] {
+            let halfway = [Rect { x: -21400, ..ALONE }];
+            let (mut s, both) = with_phone(theme, &[&[ALONE], &[ALONE], &halfway, &[], &WITH_PHONE, &WITH_PHONE]);
+            let blurs = |s: &Stage| s.blurs.iter().map(|h| rect(place(*h))).collect::<Vec<_>>();
+            let parts = |s: &Stage| s.drawn.as_ref().map_or(0, |d| d.0.parts.len());
+            // It looks again by itself, and nothing changes.
+            let now = s.time();
+            assert!(s.step().is_some_and(|t| t >= now + WATCH_MS));
+            passes(&mut s, WATCH_MS);
+            assert!(s.step().is_some());
+            assert_eq!((parts(&s), s.now, s.blurs.len()), (1, 100, blurred as usize), "{theme:?}");
+            // It opens: nothing at a wrong place, and Start is solid.
+            passes(&mut s, WATCH_MS);
+            for _ in 0..3 {
+                assert!(s.step().is_some());
+                assert!(s.drawn.is_none() && s.line.is_none() && s.blurs.is_empty(), "{theme:?}");
+                assert_eq!(both.map(alpha_of), [Some(255); 2], "{theme:?}");
+                passes(&mut s, AGAIN_MS);
+            }
+            assert!(s.step().is_some());
+            assert_eq!((parts(&s), s.now), (2, 100), "{theme:?}");
+            assert_eq!(blurs(&s), if blurred { WITH_PHONE.to_vec() } else { Vec::new() }, "{theme:?}");
+            // The user types: the results have one panel, and that is a notice from Windows.
+            s.finder.told = vec![Some((vec![ALONE], WORK, 96))];
+            s.finder.phone = false;
+            s.note(Notice::Hidden(Which::Start));
+            assert_eq!(s.step(), None);
+            assert_eq!((parts(&s), blurs(&s)), (1, if blurred { vec![ALONE] } else { Vec::new() }), "{theme:?}");
+            end(s, both);
+        }
+    }
+
+    #[test]
+    fn it_goes_on_looking_only_with_a_phone_and_while_start_is_open() {
+        for (phone, again) in [(false, false), (true, true)] {
+            // Found, and not found for long.
+            for told in [&[ALONE][..], &[]] {
+                let (mut s, both) = with_phone(Theme::Outline, &[told]);
+                s.finder.phone = phone;
+                s.look = Some(0);
+                let now = s.time();
+                assert_eq!(s.step().is_some_and(|t| t >= now + WATCH_MS), again);
+                passes(&mut s, WATCH_MS);
+                assert_eq!(s.step().is_some(), again);
+                // It opens late.
+                if told.is_empty() {
+                    s.finder.told = vec![Some((WITH_PHONE.to_vec(), WORK, 96))];
+                    s.step();
+                    assert_eq!(s.drawn.is_some(), again);
+                }
+                s.note(Notice::Hidden(Which::Search));
+                assert_eq!(s.step(), None);
+                end(s, both);
+            }
+        }
+    }
+
+    #[test]
+    fn without_blur_liquid_leaves_start_solid() {
+        let mut s = stage(Theme::Liquid);
+        assert!(s.fades() && s.blurs());
+        s.style = Style { opacity: 100, blur: false, ..s.style };
+        assert!(!s.fades() && !s.blurs() && s.has_light());
+        let s = stage(Theme::Dark);
+        assert!(s.fades() && !s.blurs());
     }
 
     #[test]
@@ -677,21 +1017,36 @@ mod tests {
     fn start_is_solid_again_after_frosted() {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let both = [host(Which::Start), host(Which::Search)];
-        assert!(cloaked(both[1]), "Start is open");
-        let before = both.map(style_of);
-        let t = StartMenu::start(Style { theme: Theme::Frosted, ..STYLE }).unwrap();
-        sleep(Duration::from_millis(300));
-        assert_eq!(both.map(alpha_of), [Some(255); 2]);
-        press(900);
-        let (open, places) = (both.map(alpha_of), shown().iter().map(|h| rect(place(*h))).collect::<Vec<_>>());
-        let panel = Finder::default().panel(both[1], Some(both[0])).map(|p| p.0);
-        press(100);
-        let (closed, left) = (both.map(alpha_of), shown().len());
-        assert!(t.stop());
-        assert_eq!((open, closed, left), ([Some(204); 2], [Some(255); 2], 0));
-        assert!(places.len() == 2 && places.contains(&panel.expect("no panel")));
-        assert_eq!((both.map(style_of), both.map(alpha_of)), (before, [None; 2]));
-        assert!(both.iter().all(|h| unsafe { GetPropW(*h, MARK) }.is_invalid()));
+        for (theme, alpha, blurred) in [(Theme::Frosted, 204, true), (Theme::Dark, 178, false), (Theme::Liquid, 204, true)] {
+            assert!(cloaked(both[1]), "Start is open");
+            let (style, before) = (style(theme), both.map(style_of));
+            let t = StartMenu::start(style).unwrap();
+            sleep(Duration::from_millis(300));
+            assert_eq!(both.map(alpha_of), [Some(255); 2], "{theme:?}");
+            press(900);
+            let (open, places) = (both.map(alpha_of), shown().iter().map(|h| rect(place(*h))).collect::<Vec<_>>());
+            let found = Finder::default().panels(both[1], Some(both[0]));
+            let window = rect(place(both[1]));
+            press(100);
+            let (closed, left) = (both.map(alpha_of), shown().len());
+            sleep(Duration::from_millis(500));
+            // Closed again at once, perhaps while the light runs.
+            press(250);
+            press(100);
+            let (soon_closed, soon_left) = (both.map(alpha_of), shown().len());
+            assert!(t.stop());
+            assert_eq!((soon_closed, soon_left), ([Some(255); 2], 0), "{theme:?}");
+            let (panels, work, dpi) = found.expect("no panel");
+            let results = if theme == Theme::Dark && results_reach_past(&panels, window, dpi) { 255 } else { alpha };
+            assert_eq!((open, closed, left), ([Some(alpha), Some(results)], [Some(255); 2], 0), "{theme:?}");
+            let line = drawing_of(look_of(&style, dpi, 0.0), &panels, work).2;
+            // With a phone's panel open there are two.
+            assert!(places.contains(&line) && panels.iter().all(|p| places.contains(p) == blurred), "{theme:?}");
+            assert_eq!(places.len(), 1 + if blurred { panels.len() } else { 0 }, "{theme:?}");
+            assert_eq!((both.map(style_of), both.map(alpha_of)), (before, [None; 2]), "{theme:?}");
+            assert!(both.iter().all(|h| unsafe { GetPropW(*h, MARK) }.is_invalid()));
+            sleep(Duration::from_millis(500));
+        }
     }
 
     #[test]
@@ -706,8 +1061,8 @@ mod tests {
         press(900);
         let all = shown();
         let front = program_of(unsafe { GetForegroundWindow() });
-        let (panel, work, dpi) = Finder::default().panel(search, Some(host(Which::Start))).expect("no panel");
-        let at = drawing_of(Theme::Outline, panel, work, STYLE.accent, dpi).2;
+        let (panels, work, dpi) = Finder::default().panels(search, Some(host(Which::Start))).expect("no panel");
+        let at = drawing_of(look_of(&STYLE, dpi, 0.0), &panels, work).2;
         let places: Vec<_> = all.iter().map(|h| rect(place(*h))).collect();
         press(100);
         let left = shown().len();

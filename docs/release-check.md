@@ -70,6 +70,22 @@ there may land in a private copy.
     close with Esc and with a click elsewhere. Repeat in light mode. "Transparency effects" off while Frosted is on: Plain
     shows and the note says why. End StartMenuExperienceHost and SearchHost: the theme works with the new ones. Turn it off,
     exit, end Paddock by force and start it again, each time with Start open: Start is normal.
+26. Dark and Liquid. Note the Windows mode under Settings > Personalization > Colors first, and undo each change in Windows.
+    - Both with Classic, Clear and Dock and with Start, on every monitor, at 100 % and 125 %, in light and dark mode: the edge
+      fits. Both with Fade, with the taskbar at another edge and with one that hides itself.
+    - Liquid, filmed in Dock and Clear: open and close a program, and three within half a second. No icon and no line under it is cut.
+      Put a program in full screen while it swings: nothing of it stays.
+    - Start: type, close it and go back from the results while Liquid's light runs. The light runs once each time Start opens. With a
+      phone linked, open and close its panel while Start is open: the theme is around both panels.
+    - Dark with Windows in light mode: Windows gets dark, apps keep their mode. Choose another theme, turn the page off, exit:
+      each time Windows is light again. End Paddock by force, start it and exit: light. End it by force with Dark on the
+      taskbar, start it and choose Plain: light. Choose light in Windows while Dark is on, and restart Paddock: it stays light, Plain
+      shows and the note says why. Press Dark again: dark. Uninstall with Dark on, in Windows Sandbox: light.
+    - "Transparency effects" off and on while Liquid is on: only its edge, and back. "Animation effects" off in Windows, and
+      animations off in Paddock: shapes change at once, and the light does not run. High contrast on and off with Dark: no theme meanwhile.
+    - Settings, in light and dark: both pages with both themes, with the mouse, Tab and the arrow keys. No text is cut and no slider
+      keeps a piece of its old knob.
+    - Exit, and end Paddock by force and start it again, while the taskbar moves and while Start is open: both are normal after exit.
 
 ## Publish a release
 
@@ -274,6 +290,47 @@ the mouse moves for 4 s: 47 ms with Plain, 78 ms with Frosted and fading.
 Private memory without fences: 1.98 MB without a theme; with one 2.0 MB until Start is opened, then 3.4 to 3.5 MB. The reason is
 UI Automation, through which Paddock asks Start where its panel is; Windows does not give that memory back. The limit in the
 design was 0.5 MB. At rest no processor time in 3 s. The time Start needs to open was not measured.
+
+### Dark and Liquid, 2 January 2027
+
+Windows 11 build 26300, two monitors, both at 100 %, 3440 and 2560 wide, 50 Hz. Tried with a separate copy of the program.
+
+| Check | Result |
+|---|---|
+| 26, looks | Pass for both with Classic, Clear and Dock on both monitors, and for Liquid with Dock in light mode. In Clear with corners of 20 the ends of the line under the active program touch the round edge |
+| 26, on film, Dock | Pass: no icon and no line is cut, the edge goes ahead and swings back |
+| 26, on film, Clear | Failed at first: the edges of drops that lay over each other ran across the icons. Pass after a fix, they melt together |
+| 26, three programs within 0.6 s | Pass. One step of 42 pixels when Windows tells of a button late |
+| 26, full screen | Pass while Liquid swings, with a full screen window: nothing of it stays, and it is back afterwards |
+| 26, Fade | Pass with both, looked at faded only |
+| 26, transparency | Pass, switched off and on while running: Liquid keeps its edge with the layout's own look, and gets its blur back |
+| 26, animations off | Pass, off in Windows before the start and while running, and off in Paddock: shapes change at once |
+| 26, high contrast | Pass with Dark: no theme meanwhile, Dark is back afterwards, and Windows does not touch the mode |
+| 26, dark mode | Pass: switched on, and light again after exit, after a forced end with a new start and exit, after a forced end with another theme chosen, and with Plain on the taskbar and Liquid on Start. Light chosen meanwhile stays, also after a restart, and Dark pressed again makes it dark. The mode of apps never changed. Closing takes about 0.25 s |
+| 26, ended by force with Liquid | Pass: the taskbar keeps its shape until the next start, and is normal after exit |
+| 26, settings pages | Pass in dark mode at 100 %, no text is cut. Failed at first: a slider whose range changed kept pieces of its old knob. Pass after a fix, also with the mouse and the arrow keys |
+| 26, Start | Pass with both: the panel, the results of typing, and closing while the light runs, after which Start is solid. The light runs once, from 0.24 to 0.6 s after the key |
+| 26, Start with a phone linked | Failed at first, in 1.1.1 too, with every theme: none while the phone's panel was open, and the right edge 30 pixels too far left while it was hidden. Pass after a fix: the theme is around both panels and follows when the phone's panel opens or closes. Start is solid meanwhile, and the theme is back after about 0.3 s |
+| 26, the two tests with the real Start that are ignored by default | Pass with the phone's panel open and hidden |
+| Undoing | Windows' settings and both taskbars were as before after each check, with one exception: since the check switched high contrast on and off, Windows remembers "High Contrast Black" as its contrast theme, where nothing was set before. High contrast itself is off |
+| Not checked | 125 % with the two themes, and the phone's panel at 125 %; the uninstaller in Windows Sandbox with Dark; a taskbar that hides itself or is at another edge; the settings pages in light mode, and Tab through them; Dark on Start in light mode, and Liquid in light mode other than with Dock; going back from the search results while the light runs; turning a page off while Dark is on; ending by force while Start is open; a browser or game in full screen; other versions of Windows 11 |
+
+Measured without fences, with Dock. The program is 1,389,056 bytes, about 1.4 MB. A movement is one program that opens or closes, and its
+processor time is for both taskbars together:
+
+| | Plain | Frosted | Dark | Liquid |
+|---|---|---|---|---|
+| Private memory at rest | 3.30 MB | 3.61 MB | 3.58 MB | 3.64 MB |
+| Private memory after moving | 3.32 MB | 3.71 MB | 3.76 MB | 3.83 MB |
+| Processor time of a movement | 72 ms | 129 ms | 107 ms | 127 ms |
+| Processor time of opening Start | | 18 ms | 10 ms | 45 ms |
+
+**The limit for a movement is missed:** Liquid takes about 64 ms for each monitor, and the design allows 50. 36 of them are also needed with
+Plain, and Frosted takes about as much as Liquid.
+
+At rest, in 5 s each, in two turns: 63 and 63 ms with Plain, 109 and 32 ms with Liquid, and 32 ms with Frosted (one turn). That is no
+measurable difference between a theme and none. After Start was
+opened: 3.3 to 3.5 MB. With a phone linked, 60 to 190 ms in 5 s while Start is open, and none in 4 s once it is closed.
 
 ### Installer
 
